@@ -98,6 +98,16 @@ pub fn udp_addr_eq(a &net.UDPAddr, b &net.UDPAddr) bool {
     << a.port == b.port && a.ip == b.ip
 }
 
+pub fn p2p_udp_addr_str(addr &net.UDPAddr) string {
+    if addr.port <= 0 || addr.ip.len == 0 { << "" }
+    ip_s := net.ip_string(&addr.ip)
+    is_v6 := addr.ip.len == 16 && net.ip_to4(&addr.ip).len == 0
+    if is_v6 {
+        << "[" + ip_s + "]:" + strconv.itoa(addr.port)
+    }
+    << ip_s + ":" + strconv.itoa(addr.port)
+}
+
 pub struct P2PPeerState {
     pub addr net.UDPAddr
     pub last_rx_ns int
@@ -109,7 +119,7 @@ pub struct P2PPeerState {
 
 pub fn make_peer_state(addr &net.UDPAddr, now_ns int) P2PPeerState {
     << P2PPeerState{
-        addr: net.UDPAddr{ip: addr.ip + "", port: addr.port, zone: ""},
+        addr: net.UDPAddr{ip: addr.ip + "", port: addr.port, zone: addr.zone + ""},
         last_rx_ns: now_ns,
         mig_pending: false,
         mig_cand: net.UDPAddr{ip: "", port: 0, zone: ""},
@@ -957,6 +967,7 @@ pub fn p2p_sock_local_port6(sock &P2PNetSock) int {
 }
 
 pub fn p2p_sock_write_to(sock $&P2PNetSock, data &string, addr &net.UDPAddr) int {
+    if addr.port <= 0 || addr.ip.len == 0 { << -1 }
     is_v6 := addr.ip.len == 16 && net.ip_to4(&addr.ip).len == 0
     if is_v6 {
         if !sock.has_v6 { << -1 }
@@ -1047,30 +1058,94 @@ pub fn build_candidates_json(lport int, srflx string, include_host bool) string 
 }
 
 pub fn build_candidates_json_dual(lport4 int, lport6 int, srflx string, include_host bool) string {
+    fam_raw := strings.to_lower(&strings.trim_space(&os.getenv("FATEXT_P2P_FAMILY")))
+    allow_v4 := (fam_raw != "ipv6" && fam_raw != "v6")
+    allow_v6 := (fam_raw != "ipv4" && fam_raw != "v4")
     $cands := []string{}
-    if srflx.len > 0 {
+    if srflx.len > 0 && allow_v4 {
         cands.push("{\"t\":\"srflx\",\"a\":" + json.quote(&srflx) + "}")
     }
     if include_host {
-        if lport4 > 0 {
+        if allow_v4 && lport4 > 0 {
             lan := discover_lan_ips()
             for i in 0:lan.len {
                 hp := lan[i] + ":" + strconv.itoa(lport4)
                 cands.push("{\"t\":\"host\",\"a\":" + json.quote(&hp) + "}")
             }
         }
-        if lport6 > 0 {
+        if allow_v6 && lport6 > 0 {
             v6s := discover_global_ipv6s()
             for i in 0:v6s.len {
                 hp6 := "[" + v6s[i] + "]:" + strconv.itoa(lport6)
                 cands.push("{\"t\":\"host\",\"a\":" + json.quote(&hp6) + "}")
             }
         }
-        if lport4 > 0 {
+        if allow_v4 && lport4 > 0 {
             cands.push("{\"t\":\"host\",\"a\":\"127.0.0.1:" + strconv.itoa(lport4) + "\"}")
+        }
+        if allow_v6 && lport6 > 0 {
+            cands.push("{\"t\":\"host\",\"a\":\"[::1]:" + strconv.itoa(lport6) + "\"}")
         }
     }
     << "[" + strings.join(cands, ",") + "]"
+}
+
+pub struct P2PEndpointCfg {
+    pub stun_spec string
+    pub relay_urls []string
+}
+
+pub fn resolve_p2p_endpoint_cfg(api_base string, timeout_sec int, stun_arg string, relay_arg string) P2PEndpointCfg {
+    stun_s := strings.trim_space(&stun_arg)
+    stun_low := strings.to_lower(&stun_s)
+    relay_s := strings.trim_space(&relay_arg)
+    relay_low := strings.to_lower(&relay_s)
+
+    stun_auto := (stun_s.len == 0 || stun_low == "auto")
+    relay_auto := (relay_s.len == 0 || relay_low == "auto")
+    $disc := P2PDiscovery{stun_servers: []string{}, relay_urls: []string{}}
+    if stun_auto || relay_auto {
+        disc = discover_p2p_config(api_base + "", timeout_sec)
+    }
+
+    $out_stun := stun_s + ""
+    if stun_auto {
+        out_stun = join_ref(&disc.stun_servers, ",")
+    }
+    out_relays := p2p_parse_relay_list(relay_s + "", &disc.relay_urls, api_base + "")
+    << P2PEndpointCfg{stun_spec: out_stun, relay_urls: out_relays}
+}
+
+pub fn p2p_relays_json(relays &[]string) string {
+    $items := []string{}
+    for i in 0:relays.len {
+        items.push(json.quote(&relays[i]))
+    }
+    << "[" + strings.join(items, ",") + "]"
+}
+
+pub fn p2p_extract_relay_urls(doc &json.Doc, arr_node int) []string {
+    $out := []string{}
+    if !doc.is_list(arr_node) { << out }
+    for i in 0:doc.count(arr_node) {
+        if out.len >= 8 { <- }
+        el := doc.at(arr_node, i)
+        if doc.is_string(el) {
+            u := strings.trim_space(&json_str_or(doc, el, ""))
+            if u.len > 0 {
+                parsed := p2p_parse_relay_list(u + "", &[]string{}, "")
+                if parsed.len == 1 {
+                    push_unique_str($&out, parsed[0] + "")
+                }
+            }
+        }
+    }
+    << out
+}
+
+pub fn p2p_select_common_relay(mine &[]string, peer &[]string) string {
+    if mine.len == 0 || peer.len == 0 { << "" }
+    << p2p_select_relay_url(mine, peer)
 }
 
 pub fn udp_addr_from_literal(hp string) net.UDPAddr {

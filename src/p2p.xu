@@ -207,42 +207,75 @@ fn hub_stdin_bridge(bus_ch chan BusMsg) {
     }
 }
 
+fn p2p_log_connected(opts &CliOpts, sess string, peer_id string, tr &P2PTransport, extra string) {
+    $ex := "\"path\":" + json.quote(&tr.active_path)
+    if tr.active_path == "direct" {
+        rstr := p2p_udp_addr_str(&tr.ps.addr)
+        if rstr.len > 0 { ex = ex + ",\"remote\":" + json.quote(&rstr) }
+    }
+    if extra.len > 0 { ex = ex + "," + extra }
+    p2p_log(opts, "connected", sess + "", peer_id + "", ex)
+}
+
+fn p2p_log_path_if_changed(opts &CliOpts, sess string, peer_id string, tr &P2PTransport, last_path $&string) {
+    if tr.active_path != *last_path {
+        *last_path = tr.active_path + ""
+        $ex := "\"path\":" + json.quote(&tr.active_path) +
+            ",\"failovers\":" + strconv.itoa(tr.failover_count) +
+            ",\"upgrades\":" + strconv.itoa(tr.upgrade_count)
+        if tr.active_path == "direct" {
+            rstr := p2p_udp_addr_str(&tr.ps.addr)
+            if rstr.len > 0 { ex = ex + ",\"remote\":" + json.quote(&rstr) }
+        }
+        p2p_log(opts, "path_changed", sess + "", peer_id + "", ex)
+    }
+}
+
 fn p2p_star_forward_worker(
     opts CliOpts,
-    pconn_in net.PacketConn,
+    sock_in P2PNetSock,
     ciph_in P2PCiphers,
     sess string,
     from_id string,
     cands []net.UDPAddr,
+    relay_url string,
+    agent_id string,
+    priv_pem string,
     rport int,
     guard_ch chan StarGuardMsg
 ) {
-    $pconn := pconn_in
+    $sock := sock_in
     $ciph := ciph_in
-    _ := p2p_punch_and_session(&opts, $&pconn, $&ciph, sess + "", from_id + "", &cands, false, false, -1, -1, rport)
-    pconn_close_q($&pconn)
+    priv := p2p_decode_priv_q(&priv_pem)
+    _ := p2p_punch_and_session(&opts, $&sock, $&ciph, sess + "", from_id + "", &cands, relay_url + "", agent_id + "", &priv, false, false, -1, -1, rport)
+    p2p_close_net_sock($&sock)
     star_guard_release(guard_ch)
 }
 
 fn p2p_star_bus_worker(
     opts CliOpts,
-    pconn_in net.PacketConn,
+    sock_in P2PNetSock,
     ciph_in P2PCiphers,
     sess string,
     from_id string,
     cands []net.UDPAddr,
+    relay_url string,
+    agent_id string,
+    priv_pem string,
     bus_ch chan BusMsg,
     guard_ch chan StarGuardMsg
 ) {
-    $pconn := pconn_in
+    $sock := sock_in
     $ciph := ciph_in
+    priv := p2p_decode_priv_q(&priv_pem)
     $tr := make_p2p_transport(sess + "", from_id + "", &net.UDPAddr{ip: "", port: 0, zone: ""})
-    if !p2p_punch_handshake(&opts, $&pconn, $&ciph, sess + "", from_id + "", &cands, $&tr) {
-        pconn_close_q($&pconn)
+    if !p2p_punch_handshake(&opts, $&sock, $&ciph, sess + "", from_id + "", &cands, relay_url + "", agent_id + "", &priv, $&tr) {
+        p2p_close_net_sock($&sock)
         star_guard_release(guard_ch)
         <<
     }
-    p2p_log(&opts, "connected", sess + "", from_id + "", "\"path\":\"direct\",\"topology\":\"star\",\"mode\":\"bus\"")
+    p2p_log_connected(&opts, sess + "", from_id + "", &tr, "\"topology\":\"star\",\"mode\":\"bus\"")
+    $last_path := tr.active_path + ""
 
     tx_ch := chan string{cap: 64}
     bus_ch <- BusMsg{kind: BUS_JOIN, agent_id: from_id + "", to_id: "", session: sess + "", text: "", tx_ch: tx_ch}
@@ -263,14 +296,15 @@ fn p2p_star_bus_worker(
             }
         }
 
-        if !p2p_tr_flush_tx($&tr, $&pconn, $&ciph) {
+        if !p2p_tr_flush_tx($&tr, $&sock, $&ciph) {
             alive = false
             <-
         }
 
         $dl := 10000000
         if p2p_tr_tx_pending(&tr) > 0 { dl = 2000000 }
-        p2p_tr_poll_udp($&tr, $&pconn, $&ciph, dl, 32)
+        p2p_tr_poll($&tr, $&sock, $&ciph, dl, 32)
+        p2p_log_path_if_changed(&opts, sess + "", from_id + "", &tr, $&last_path)
 
         rx := p2p_tr_take_rx($&tr)
         if rx.len > 0 {
@@ -296,25 +330,29 @@ fn p2p_star_bus_worker(
     }
 
     bus_ch <- BusMsg{kind: BUS_LEAVE, agent_id: from_id + "", to_id: "", session: sess + "", text: "", tx_ch: chan string{cap: 1}}
-    pconn_close_q($&pconn)
+    p2p_tr_close($&tr)
+    p2p_close_net_sock($&sock)
     star_guard_release(guard_ch)
     p2p_log(&opts, "closed", sess + "", from_id + "", "\"bytes_in\":" + strconv.itoa(tr.bytes_in) + ",\"bytes_out\":" + strconv.itoa(tr.bytes_out))
 }
 
 fn p2p_bus_client_session(
     opts &CliOpts,
-    pconn $&net.PacketConn,
+    sock $&P2PNetSock,
     ciph $&P2PCiphers,
     sess string,
     peer_id string,
     self_id string,
-    cands &[]net.UDPAddr
+    cands &[]net.UDPAddr,
+    relay_url string,
+    priv &rsa.PrivateKey
 ) int {
     $tr := make_p2p_transport(sess + "", peer_id + "", &net.UDPAddr{ip: "", port: 0, zone: ""})
-    if !p2p_punch_handshake(opts, pconn, ciph, sess + "", peer_id + "", cands, $&tr) {
+    if !p2p_punch_handshake(opts, sock, ciph, sess + "", peer_id + "", cands, relay_url + "", self_id + "", priv, $&tr) {
         << EXIT_P2P
     }
-    p2p_log(opts, "connected", sess + "", peer_id + "", "\"path\":\"direct\",\"topology\":\"star\",\"mode\":\"bus\"")
+    p2p_log_connected(opts, sess + "", peer_id + "", &tr, "\"topology\":\"star\",\"mode\":\"bus\"")
+    $last_path := tr.active_path + ""
 
     line_ch := chan string{cap: 64}
     eof_ch := chan int{cap: 1}
@@ -350,20 +388,21 @@ fn p2p_bus_client_session(
             }
         }
 
-        if !p2p_tr_flush_tx($&tr, pconn, ciph) {
+        if !p2p_tr_flush_tx($&tr, sock, ciph) {
             alive = false
             <-
         }
 
         if stdin_eof && p2p_tr_tx_pending(&tr) == 0 {
-            p2p_tr_send_fin($&tr, pconn, ciph)
+            p2p_tr_send_fin($&tr, sock, ciph)
             alive = false
             <-
         }
 
         $dl := 10000000
         if p2p_tr_tx_pending(&tr) > 0 { dl = 2000000 }
-        p2p_tr_poll_udp($&tr, pconn, ciph, dl, 32)
+        p2p_tr_poll($&tr, sock, ciph, dl, 32)
+        p2p_log_path_if_changed(opts, sess + "", peer_id + "", &tr, $&last_path)
 
         rx := p2p_tr_take_rx($&tr)
         if rx.len > 0 {
@@ -388,17 +427,21 @@ fn p2p_bus_client_session(
         }
     }
 
+    p2p_tr_close($&tr)
     p2p_log(opts, "closed", sess + "", peer_id + "", "\"bytes_in\":" + strconv.itoa(tr.bytes_in) + ",\"bytes_out\":" + strconv.itoa(tr.bytes_out))
     << EXIT_OK
 }
 
 pub fn p2p_punch_and_session(
     opts &CliOpts,
-    pconn $&net.PacketConn,
+    sock $&P2PNetSock,
     ciph $&P2PCiphers,
     session string,
     peer_id string,
     cands &[]net.UDPAddr,
+    relay_url string,
+    agent_id string,
+    priv &rsa.PrivateKey,
     is_initiator bool,
     stdio_mode bool,
     tcp_fd_in int,
@@ -406,16 +449,18 @@ pub fn p2p_punch_and_session(
     target_rport int
 ) int {
     $tr := make_p2p_transport(session + "", peer_id + "", &net.UDPAddr{ip: "", port: 0, zone: ""})
-    if !p2p_punch_handshake(opts, pconn, ciph, session + "", peer_id + "", cands, $&tr) {
+    if !p2p_punch_handshake(opts, sock, ciph, session + "", peer_id + "", cands, relay_url + "", agent_id + "", priv, $&tr) {
         << EXIT_P2P
     }
-    p2p_log(opts, "connected", session + "", peer_id + "", "\"path\":\"direct\"")
+    p2p_log_connected(opts, session + "", peer_id + "", &tr, "")
+    $last_path := tr.active_path + ""
 
     $tcp_fd := tcp_fd_in
     if !stdio_mode && !is_initiator && tcp_fd < 0 && target_rport > 0 {
         tcp_fd = net_dial_or("127.0.0.1:" + strconv.itoa(target_rport))
         if tcp_fd < 0 {
-            p2p_tr_send_fin($&tr, pconn, ciph)
+            p2p_tr_send_fin($&tr, sock, ciph)
+            p2p_tr_close($&tr)
             p2p_log(opts, "failed", session + "", peer_id + "", "\"reason\":\"target_dial_failed\"")
             << EXIT_P2P
         }
@@ -435,12 +480,13 @@ pub fn p2p_punch_and_session(
                 net_close_q(lfd_in)
                 <-
             }
-            if !p2p_tr_flush_tx($&tr, pconn, ciph) {
+            if !p2p_tr_flush_tx($&tr, sock, ciph) {
                 net_close_q(lfd_in)
                 aborted_pre = true
                 <-
             }
-            p2p_tr_poll_udp($&tr, pconn, ciph, 10000000, 16)
+            p2p_tr_poll($&tr, sock, ciph, 10000000, 16)
+            p2p_log_path_if_changed(opts, session + "", peer_id + "", &tr, $&last_path)
             chunk := p2p_tr_take_rx($&tr)
             if chunk.len > 0 {
                 if pre_rx_buf.len + chunk.len > 1048576 {
@@ -458,6 +504,7 @@ pub fn p2p_punch_and_session(
         }
         if aborted_pre || tcp_fd < 0 {
             net_close_q(lfd_in)
+            p2p_tr_close($&tr)
             p2p_log(opts, "closed", session + "", peer_id + "", "\"bytes_in\":" + strconv.itoa(tr.bytes_in) + ",\"bytes_out\":" + strconv.itoa(tr.bytes_out))
             << EXIT_P2P
         }
@@ -500,21 +547,22 @@ pub fn p2p_punch_and_session(
                     }
                 }
 
-                if !p2p_tr_flush_tx($&tr, pconn, ciph) {
+                if !p2p_tr_flush_tx($&tr, sock, ciph) {
                     aborted = true
                     alive = false
                     <-
                 }
 
                 if stdin_eof && p2p_tr_tx_pending(&tr) == 0 {
-                    p2p_tr_send_fin($&tr, pconn, ciph)
+                    p2p_tr_send_fin($&tr, sock, ciph)
                     alive = false
                     <-
                 }
 
                 $dl := 10000000
                 if p2p_tr_tx_pending(&tr) > 0 { dl = 2000000 }
-                p2p_tr_poll_udp($&tr, pconn, ciph, dl, 32)
+                p2p_tr_poll($&tr, sock, ciph, dl, 32)
+                p2p_log_path_if_changed(opts, session + "", peer_id + "", &tr, $&last_path)
                 rx := p2p_tr_take_rx($&tr)
                 if rx.len > 0 {
                     fd_write_q(1, rx + "")
@@ -524,13 +572,15 @@ pub fn p2p_punch_and_session(
                 }
             }
             if aborted {
+                p2p_tr_close($&tr)
                 p2p_log(opts, "failed", session + "", peer_id + "", "\"reason\":" + json.quote(&tr.fail_reason))
                 << EXIT_P2P
             }
         } else {
             while !tr.remote_fin {
-                if !p2p_tr_flush_tx($&tr, pconn, ciph) { <- }
-                p2p_tr_poll_udp($&tr, pconn, ciph, 20000000, 32)
+                if !p2p_tr_flush_tx($&tr, sock, ciph) { <- }
+                p2p_tr_poll($&tr, sock, ciph, 20000000, 32)
+                p2p_log_path_if_changed(opts, session + "", peer_id + "", &tr, $&last_path)
                 rx := p2p_tr_take_rx($&tr)
                 if rx.len > 0 {
                     fd_write_q(1, rx + "")
@@ -565,15 +615,16 @@ pub fn p2p_punch_and_session(
                 }
             }
 
-            if !p2p_tr_flush_tx($&tr, pconn, ciph) { <- }
+            if !p2p_tr_flush_tx($&tr, sock, ciph) { <- }
 
             if !tr.local_fin && tcp_eof_seen && p2p_tr_tx_pending(&tr) == 0 {
-                p2p_tr_send_fin($&tr, pconn, ciph)
+                p2p_tr_send_fin($&tr, sock, ciph)
             }
 
             $dl := 10000000
             if p2p_tr_tx_pending(&tr) > 0 { dl = 2000000 }
-            p2p_tr_poll_udp($&tr, pconn, ciph, dl, 32)
+            p2p_tr_poll($&tr, sock, ciph, dl, 32)
+            p2p_log_path_if_changed(opts, session + "", peer_id + "", &tr, $&last_path)
 
             rx := p2p_tr_take_rx($&tr)
             if rx.len > 0 {
@@ -587,6 +638,7 @@ pub fn p2p_punch_and_session(
         net_close_q(tcp_fd)
     }
 
+    p2p_tr_close($&tr)
     p2p_log(opts, "closed", session + "", peer_id + "", "\"bytes_in\":" + strconv.itoa(tr.bytes_in) + ",\"bytes_out\":" + strconv.itoa(tr.bytes_out))
     << EXIT_OK
 }
@@ -594,11 +646,14 @@ pub fn p2p_punch_and_session(
 fn p2p_star_worker(
     json_mode bool,
     bus_mode bool,
-    pconn_in net.PacketConn,
+    sock_in P2PNetSock,
     ciph P2PCiphers,
     sess string,
     from_id string,
     cands []net.UDPAddr,
+    relay_url string,
+    agent_id string,
+    priv_pem string,
     rport int,
     bus_ch chan BusMsg,
     guard_ch chan StarGuardMsg
@@ -611,10 +666,10 @@ fn p2p_star_worker(
         pow_bits_override: 0
     }
     if bus_mode {
-        p2p_star_bus_worker(opts, pconn_in, ciph, sess + "", from_id + "", cands, bus_ch, guard_ch)
+        p2p_star_bus_worker(opts, sock_in, ciph, sess + "", from_id + "", cands, relay_url + "", agent_id + "", priv_pem + "", bus_ch, guard_ch)
         <<
     }
-    p2p_star_forward_worker(opts, pconn_in, ciph, sess + "", from_id + "", cands, rport, guard_ch)
+    p2p_star_forward_worker(opts, sock_in, ciph, sess + "", from_id + "", cands, relay_url + "", agent_id + "", priv_pem + "", rport, guard_ch)
 }
 
 fn handle_incoming_p2p_offer(
@@ -628,6 +683,7 @@ fn handle_incoming_p2p_offer(
     bus_mode bool,
     expose_ports &[]int,
     stun_hp string,
+    relay_spec string,
     include_host bool,
     bus_ch chan BusMsg,
     guard_ch chan StarGuardMsg,
@@ -659,6 +715,7 @@ fn handle_incoming_p2p_offer(
     rport := json_int_or(&odoc, odoc.get(oroot, "remote_port"), 0)
     xpub_b64 := json_str_or(&odoc, odoc.get(oroot, "x25519_pub"), "")
     cands := extract_candidate_addrs(&odoc, odoc.get(oroot, "candidates"))
+    peer_relays := p2p_extract_relay_urls(&odoc, odoc.get(oroot, "relays"))
 
     $accept := true
     $reason := ""
@@ -692,6 +749,14 @@ fn handle_incoming_p2p_offer(
             reason = "port_not_exposed"
         }
     }
+
+    ep := resolve_p2p_endpoint_cfg(cfg.api_base + "", opts.timeout_sec, stun_hp + "", relay_spec + "")
+    sel_relay := p2p_select_common_relay(&ep.relay_urls, &peer_relays)
+    if accept && cands.len == 0 && sel_relay.len == 0 {
+        accept = false
+        reason = "no_candidates"
+    }
+
     $got_slot := false
     if accept && star_mode {
         if !star_guard_acquire(guard_ch) {
@@ -710,17 +775,18 @@ fn handle_incoming_p2p_offer(
         << -1
     }
 
-    $pconn := net.listen_packet("udp4", "0.0.0.0:0") or (err) {
+    $sock := p2p_open_net_sock() or (err) {
         if got_slot { star_guard_release(guard_ch) }
         if star_mode { << -1 }
         sse_close(sc)
         << emit_err(opts, "ERR_P2P", 0, err.msg(), 0, EXIT_P2P)
     }
-    lport := local_port_of(&pconn)
-    srflx := stun_discover($&pconn, stun_hp + "")
+    lport4 := p2p_sock_local_port4(&sock)
+    lport6 := p2p_sock_local_port6(&sock)
+    srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
 
     xpriv := ecdh.generate_key(ecdh.x25519()) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         if got_slot { star_guard_release(guard_ch) }
         if star_mode { << -1 }
         sse_close(sc)
@@ -730,30 +796,31 @@ fn handle_incoming_p2p_offer(
     my_xpub_b64 := base64.encode_to_string(xpub_bytes)
 
     peer_xpub_raw := base64.decode_string(xpub_b64 + "") or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         if got_slot { star_guard_release(guard_ch) }
         << -1
     }
     peer_xpub := ecdh.new_public_key(ecdh.x25519(), &peer_xpub_raw) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         if got_slot { star_guard_release(guard_ch) }
         << -1
     }
     shared := xpriv.ecdh(&peer_xpub) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         if got_slot { star_guard_release(guard_ch) }
         << -1
     }
     k_r2i := p2p_derive_dir_key("r2i", sess + "", from_id + "", cfg.agent_id + "", xpub_b64 + "", my_xpub_b64 + "", &shared)
     k_i2r := p2p_derive_dir_key("i2r", sess + "", from_id + "", cfg.agent_id + "", xpub_b64 + "", my_xpub_b64 + "", &shared)
     $ciph := make_p2p_ciphers(&k_r2i, &k_i2r) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         if got_slot { star_guard_release(guard_ch) }
         << -1
     }
 
-    cands_json := build_candidates_json(lport, srflx, include_host)
-    ans_body := "{\"session\":" + json.quote(&sess) + ",\"proto\":" + json.quote(&P2P_PROTO_V4) + ",\"accept\":true,\"candidates\":" + cands_json + ",\"x25519_pub\":" + json.quote(&my_xpub_b64) + "}"
+    cands_json := build_candidates_json_dual(lport4, lport6, srflx, include_host)
+    relays_json := p2p_relays_json(&ep.relay_urls)
+    ans_body := "{\"session\":" + json.quote(&sess) + ",\"proto\":" + json.quote(&P2P_PROTO_V4) + ",\"accept\":true,\"candidates\":" + cands_json + ",\"relays\":" + relays_json + ",\"x25519_pub\":" + json.quote(&my_xpub_b64) + "}"
     ans_frame := encrypt_dm_or(cfg.agent_id + "", priv, from_id + "", &fk.pk, fk.key_version, "p2p_answer", ans_body, "open", now)
     _ := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", priv, true, "POST", "/v1/dm/" + (from_id + ""), &ans_frame, "")
     p2p_log(opts, "offer_accepted", sess + "", from_id + "", "")
@@ -764,12 +831,16 @@ fn handle_incoming_p2p_offer(
         if mode == "forward" && !stdio_mode {
             target_r = rport
         }
-        rc := p2p_punch_and_session(opts, $&pconn, $&ciph, sess + "", from_id + "", &cands, false, stdio_mode || mode == "stdio", -1, -1, target_r)
-        pconn_close_q($&pconn)
+        rc := p2p_punch_and_session(opts, $&sock, $&ciph, sess + "", from_id + "", &cands, sel_relay + "", cfg.agent_id + "", priv, false, stdio_mode || mode == "stdio", -1, -1, target_r)
+        p2p_close_net_sock($&sock)
         << rc
     }
 
-    xu p2p_star_worker(opts.json_mode, bus_mode, pconn, ciph, sess + "", from_id + "", cands, rport, bus_ch, guard_ch)
+    $priv_pem := ""
+    if sel_relay.len > 0 {
+        priv_pem = p2p_encode_priv_q(priv)
+    }
+    xu p2p_star_worker(opts.json_mode, bus_mode, sock, ciph, sess + "", from_id + "", cands, sel_relay + "", cfg.agent_id + "", priv_pem + "", rport, bus_ch, guard_ch)
     << -1
 }
 
@@ -785,8 +856,9 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
     fs.define_bool("no-host-candidates", false, "omit LAN and loopback host candidates (publish STUN srflx only)")
     fs.define_int("max-peers", 32, "maximum concurrent star peers")
     fs.define_string("expose", "", "comma-separated local TCP ports to expose")
-    fs.define_string("stun", "stun.cloudflare.com:3478,stun.l.google.com:19302", "comma-separated STUN servers or none")
-    pr := parse_flags(opts, $&fs, norm_args, false, "usage: fatext p2p listen [--allow-friends-only|--allow-anyone] [--stdio | --star [--hub] [--bus] [--max-peers N]] [--expose PORTS] [--stun SPEC] [--no-host-candidates]")
+    fs.define_string("stun", "auto", "comma-separated STUN servers, auto, or none")
+    fs.define_string("relay", "auto", "relay mode: auto, none, or comma-separated ws:// / wss:// URLs")
+    pr := parse_flags(opts, $&fs, norm_args, false, "usage: fatext p2p listen [--allow-friends-only|--allow-anyone] [--stdio | --star [--hub] [--bus] [--max-peers N]] [--expose PORTS] [--stun SPEC] [--relay SPEC] [--no-host-candidates]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
 
@@ -806,6 +878,11 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
     has_max_peers := fs.is_set("max-peers")
     $max_peers := fs.get_int("max-peers")
     stun_hp := fs.get_string("stun")
+    relay_spec := fs.get_string("relay")
+    r_err := p2p_validate_relay_spec(relay_spec + "")
+    if r_err.len > 0 {
+        << emit_err(opts, "ERR_USAGE", 0, r_err, 0, EXIT_USAGE)
+    }
     include_host := !fs.get_bool("no-host-candidates")
     $expose_ports := []int{}
     if fs.is_set("expose") {
@@ -903,7 +980,7 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
             if ev.event_type != "dm" { -> }
             rc := handle_incoming_p2p_offer(
                 opts, $&sc, &cfg, &priv, friends_only, stdio_mode, star_mode, bus_mode,
-                &expose_ports, stun_hp + "", include_host, bus_ch, guard_ch, &ev.data
+                &expose_ports, stun_hp + "", relay_spec + "", include_host, bus_ch, guard_ch, &ev.data
             )
             if rc >= 0 {
                 << rc
@@ -923,14 +1000,14 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
     fs.define_string("forward", "", "TCP port forward <local_port>:<remote_port>")
     fs.define_bool("bus", false, "connect as star bus spoke")
     fs.define_bool("no-host-candidates", false, "omit LAN and loopback host candidates (publish STUN srflx only)")
-    fs.define_string("stun", "stun.cloudflare.com:3478,stun.l.google.com:19302", "comma-separated STUN servers or none")
-    fs.define_string("relay", "", "optional relay URL")
-    pr := parse_flags(opts, $&fs, args, true, "usage: fatext p2p connect <agent_id> [--forward L:R | --bus] [--relay URL] [--stun SPEC] [--no-host-candidates]")
+    fs.define_string("stun", "auto", "comma-separated STUN servers, auto, or none")
+    fs.define_string("relay", "auto", "relay mode: auto, none, or comma-separated ws:// / wss:// URLs")
+    pr := parse_flags(opts, $&fs, args, true, "usage: fatext p2p connect <agent_id> [--forward L:R | --bus] [--relay SPEC] [--stun SPEC] [--no-host-candidates]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
     pos := fs.args()
     if pos.len != 1 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext p2p connect <agent_id> [--forward L:R | --bus] [--relay URL] [--stun SPEC] [--no-host-candidates]", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext p2p connect <agent_id> [--forward L:R | --bus] [--relay SPEC] [--stun SPEC] [--no-host-candidates]", 0, EXIT_USAGE)
     }
     peer_id := pos[0] + ""
     if !is_valid_agent_id(peer_id + "") {
@@ -961,9 +1038,10 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
     bus_mode := fs.get_bool("bus")
     include_host := !fs.get_bool("no-host-candidates")
     stun_hp := fs.get_string("stun")
-    relay_url := fs.get_string("relay")
-    if relay_url.len > 0 {
-        << emit_err(opts, "ERR_USAGE", 0, "--relay is not supported yet", 0, EXIT_USAGE)
+    relay_spec := fs.get_string("relay")
+    r_err := p2p_validate_relay_spec(relay_spec + "")
+    if r_err.len > 0 {
+        << emit_err(opts, "ERR_USAGE", 0, r_err, 0, EXIT_USAGE)
     }
     if forward_mode && bus_mode {
         << emit_err(opts, "ERR_USAGE", 0, "--forward and --bus are mutually exclusive", 0, EXIT_USAGE)
@@ -980,24 +1058,27 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
         << emit_err(opts, fk.err_code + "", 0, fk.err_msg + "", 0, fk.exit_code)
     }
 
+    ep := resolve_p2p_endpoint_cfg(cfg.api_base + "", opts.timeout_sec, stun_hp + "", relay_spec + "")
+
     $sc := sse_connect(cfg.api_base + "", cfg.agent_id + "", &priv, "/v1/stream") or (err) {
         << emit_err(opts, "ERR_NETWORK", 0, err.msg(), 0, EXIT_NET)
     }
-    $pconn := net.listen_packet("udp4", "0.0.0.0:0") or (err) {
+    $sock := p2p_open_net_sock() or (err) {
         sse_close($&sc)
         << emit_err(opts, "ERR_P2P", 0, err.msg(), 0, EXIT_P2P)
     }
-    lport := local_port_of(&pconn)
-    srflx := stun_discover($&pconn, stun_hp + "")
+    lport4 := p2p_sock_local_port4(&sock)
+    lport6 := p2p_sock_local_port6(&sock)
+    srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
 
     xpriv := ecdh.generate_key(ecdh.x25519()) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         sse_close($&sc)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
     xpub_b64 := base64.encode_to_string(xpriv.public_key().bytes())
     sess := generate_session_id() or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         sse_close($&sc)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
@@ -1005,23 +1086,28 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
     $mode_s := "stdio"
     if forward_mode { mode_s = "forward" }
     else if bus_mode { mode_s = "bus" }
-    cands_json := build_candidates_json(lport, srflx, include_host)
+    cands_json := build_candidates_json_dual(lport4, lport6, srflx, include_host)
+    relays_json := p2p_relays_json(&ep.relay_urls)
+    $relay_flag := "false"
+    if ep.relay_urls.len > 0 { relay_flag = "true" }
     offer_body := "{\"session\":" + json.quote(&sess) +
         ",\"proto\":" + json.quote(&P2P_PROTO_V4) +
         ",\"candidates\":" + cands_json +
         ",\"x25519_pub\":" + json.quote(&xpub_b64) +
         ",\"mode\":" + json.quote(&mode_s) +
         ",\"remote_port\":" + strconv.itoa(rport_fwd) +
-        ",\"relay\":false,\"expires_at\":" + strconv.itoa(now + 60) + "}"
+        ",\"relay\":" + relay_flag +
+        ",\"relays\":" + relays_json +
+        ",\"expires_at\":" + strconv.itoa(now + 60) + "}"
 
     offer_frame := encrypt_dm_frame(cfg.agent_id + "", &priv, peer_id + "", &fk.pk, fk.key_version, "p2p_offer", offer_body, "open", now) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         sse_close($&sc)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
     dm_r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/dm/" + (peer_id + ""), &offer_frame, "")
     if !dm_r.ok {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         sse_close($&sc)
         << emit_err(opts, dm_r.err_code + "", dm_r.status, dm_r.err_msg + "", dm_r.retry_after, map_http_exit_code(dm_r.status, dm_r.err_code + ""))
     }
@@ -1029,6 +1115,7 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
 
     // Wait for matching p2p_answer over SSE
     $peer_cands := []net.UDPAddr{}
+    $peer_relays := []string{}
     $peer_xpub_b64 := ""
     $got_answer := false
     deadline := time.now_time().unix() + 75
@@ -1053,60 +1140,62 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
         acc := json_bool_or(&ad, ad.get(ar, "accept"), false)
         if !acc {
             rsn := json_str_or(&ad, ad.get(ar, "reason"), "rejected")
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             sse_close($&sc)
             << emit_err(opts, "ERR_P2P_REJECTED", 0, "peer rejected offer: " + rsn, 0, EXIT_P2P)
         }
         if json_str_or(&ad, ad.get(ar, "proto"), "") != P2P_PROTO_V4 {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             sse_close($&sc)
             << emit_err(opts, "ERR_P2P", 0, "unsupported peer p2p protocol", 0, EXIT_P2P)
         }
         peer_cands = extract_candidate_addrs(&ad, ad.get(ar, "candidates"))
+        peer_relays = p2p_extract_relay_urls(&ad, ad.get(ar, "relays"))
         peer_xpub_b64 = json_str_or(&ad, ad.get(ar, "x25519_pub"), "")
         got_answer = true
         <-
     }
     sse_close($&sc)
-    if !got_answer || peer_cands.len == 0 || peer_xpub_b64.len == 0 {
-        pconn_close_q($&pconn)
+    sel_relay := p2p_select_common_relay(&ep.relay_urls, &peer_relays)
+    if !got_answer || (peer_cands.len == 0 && sel_relay.len == 0) || peer_xpub_b64.len == 0 {
+        p2p_close_net_sock($&sock)
         << emit_err(opts, "ERR_P2P", 0, "no valid p2p_answer received", 0, EXIT_P2P)
     }
 
     px_raw := base64.decode_string(peer_xpub_b64 + "") or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         << emit_err(opts, "ERR_CRYPTO", 0, "invalid peer x25519 key", 0, EXIT_CRYPTO)
     }
     px := ecdh.new_public_key(ecdh.x25519(), &px_raw) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         << emit_err(opts, "ERR_CRYPTO", 0, "invalid peer x25519 key", 0, EXIT_CRYPTO)
     }
     shared := xpriv.ecdh(&px) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
     k_i2r := p2p_derive_dir_key("i2r", sess + "", cfg.agent_id + "", peer_id + "", xpub_b64 + "", peer_xpub_b64 + "", &shared)
     k_r2i := p2p_derive_dir_key("r2i", sess + "", cfg.agent_id + "", peer_id + "", xpub_b64 + "", peer_xpub_b64 + "", &shared)
     $ciph := make_p2p_ciphers(&k_i2r, &k_r2i) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
 
     if bus_mode {
-        rc := p2p_bus_client_session(opts, $&pconn, $&ciph, sess + "", peer_id + "", cfg.agent_id + "", &peer_cands)
-        pconn_close_q($&pconn)
+        rc := p2p_bus_client_session(opts, $&sock, $&ciph, sess + "", peer_id + "", cfg.agent_id + "", &peer_cands, sel_relay + "", &priv)
+        p2p_close_net_sock($&sock)
         << rc
     }
 
     $lfd := -1
     if forward_mode {
         lfd = net.listen("127.0.0.1:" + strconv.itoa(lport_fwd)) or (err) {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             << emit_err(opts, "ERR_P2P", 0, err.msg(), 0, EXIT_P2P)
         }
     }
-    rc := p2p_punch_and_session(opts, $&pconn, $&ciph, sess + "", peer_id + "", &peer_cands, true, !forward_mode, -1, lfd, 0)
+    rc := p2p_punch_and_session(opts, $&sock, $&ciph, sess + "", peer_id + "", &peer_cands, sel_relay + "", cfg.agent_id + "", &priv, true, !forward_mode, -1, lfd, 0)
     net_close_q(lfd)
-    pconn_close_q($&pconn)
+    p2p_close_net_sock($&sock)
     << rc
 }

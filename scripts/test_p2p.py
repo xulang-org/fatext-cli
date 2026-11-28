@@ -2106,6 +2106,192 @@ def t20_daemon_high_rtt_shaped_link(ctx):
         sim.stop()
 
 
+def t24_daemon_persistence_and_outbox_dedup(ctx):
+    api = ctx["api"]
+    td = ctx["td"]
+    ha = os.path.join(td, "ha24")
+    hb = os.path.join(td, "hb24")
+    aid = init_agent(ha, "p2p-24a", api)
+    bid = init_agent(hb, "p2p-24b", api)
+    befriend(ha, aid, hb, bid, api)
+
+    echo_port, stop_echo = _start_echo_server()
+    lport = free_tcp_port()
+    env_fast = {
+        "FATEXT_P2P_PING_MS": "250",
+        "FATEXT_P2P_IDLE_TIMEOUT_MS": "1200",
+        "FATEXT_P2P_RECONNECT_MS": "250",
+        "FATEXT_P2P_ANSWER_TIMEOUT_MS": "1000",
+        "FATEXT_P2P_OUTBOX_TICK_MS": "100",
+        "FATEXT_P2P_OUTBOX_RETRY_MS": "200",
+    }
+    try:
+        # 1. Start A & B, configure expose + persist peer + forward, verify config JSONs (0600)
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=hb, api_url=api, extra_env=env_fast)[0], 0, "t24 start B1")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=ha, api_url=api, extra_env=env_fast)[0], 0, "t24 start A1")
+        _wait_daemon_sse(ha, api)
+        _wait_daemon_sse(hb, api)
+
+        rc_exp, _, err_exp = run_cli(["--json", "p2p", "expose", "add", str(echo_port)], home=hb, api_url=api)
+        assert_eq(rc_exp, 0, f"t24 expose add err={err_exp}")
+        assert_eq(run_cli(["--json", "p2p", "dial", bid, "--persist"], home=ha, api_url=api)[0], 0, "t24 dial persist")
+        rc_fwd, _, err_fwd = run_cli(["--json", "p2p", "forward", "add", bid, f"{lport}:{echo_port}"], home=ha, api_url=api)
+        assert_eq(rc_fwd, 0, f"t24 forward add err={err_fwd}")
+
+        cfg_a_path = os.path.join(ha, "p2p-daemon-config.json")
+        cfg_b_path = os.path.join(hb, "p2p-daemon-config.json")
+        assert_true(os.path.exists(cfg_a_path), "t24 A config exists")
+        assert_true(os.path.exists(cfg_b_path), "t24 B config exists")
+        assert_eq(os.stat(cfg_a_path).st_mode & 0o777, 0o600, "t24 A config 0600")
+        assert_eq(os.stat(cfg_b_path).st_mode & 0o777, 0o600, "t24 B config 0600")
+        with open(cfg_a_path, "r", encoding="utf-8") as f:
+            cfg_a = json.load(f)
+        with open(cfg_b_path, "r", encoding="utf-8") as f:
+            cfg_b = json.load(f)
+        assert_true(any(p.get("agent_id") == bid and p.get("persistent") for p in cfg_a.get("peers", [])), "t24 A config has peer")
+        assert_true(any(fw.get("local_port") == lport and fw.get("remote_port") == echo_port and fw.get("peer") == bid for fw in cfg_a.get("forwards", [])), "t24 A config has forward")
+        assert_true(echo_port in cfg_b.get("exposes", []), "t24 B config has expose")
+
+        # 2. Restart both daemons without --expose/--peer/--forward -> auto-restore and functional
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=ha, api_url=api)[0], 0, "t24 stop A1")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=hb, api_url=api)[0], 0, "t24 stop B1")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=hb, api_url=api, extra_env=env_fast)[0], 0, "t24 start B2")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=ha, api_url=api, extra_env=env_fast)[0], 0, "t24 start A2")
+        _wait_daemon_sse(hb, api)
+        _wait_daemon_sse(ha, api)
+
+        st_b2 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=hb, api_url=api)[1])
+        st_a2 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=ha, api_url=api)[1])
+        assert_true(echo_port in st_b2.get("expose_ports", []), f"t24 B2 restored expose: {st_b2}")
+        assert_true(st_b2.get("restored", {}).get("exposes", 0) >= 1, f"t24 B2 restored count: {st_b2}")
+        assert_eq(st_a2.get("forwards_count"), 1, f"t24 A2 restored forwards_count: {st_a2}")
+        assert_true(st_a2.get("restored", {}).get("peers", 0) >= 1, f"t24 A2 restored peers: {st_a2}")
+        assert_true(st_a2.get("restored", {}).get("forwards", 0) >= 1, f"t24 A2 restored forwards: {st_a2}")
+
+        _wait_peer_connected(ha, bid, api, timeout=12.0)
+        with socket.create_connection(("127.0.0.1", lport), timeout=5.0) as cs:
+            cs.sendall(b"RESTORED_FWD_OK")
+            cs.shutdown(socket.SHUT_WR)
+            assert_eq(cs.recv(4096), b"RESTORED_FWD_OK", "t24 restored forward works after restart")
+
+        # 3. Restart A with --no-restore -> skips auto-restore without erasing config file
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=ha, api_url=api)[0], 0, "t24 stop A2")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--no-restore", "--stun", "none"], home=ha, api_url=api, extra_env=env_fast)[0], 0, "t24 start A3 no-restore")
+        _wait_daemon_sse(ha, api)
+        st_a3 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=ha, api_url=api)[1])
+        assert_eq(st_a3.get("forwards_count"), 0, f"t24 A3 no-restore forwards_count=0: {st_a3}")
+        assert_eq(st_a3.get("peers_total"), 0, f"t24 A3 no-restore peers_total=0: {st_a3}")
+        assert_eq(st_a3.get("restored"), {"peers": 0, "exposes": 0, "forwards": 0}, f"t24 A3 no-restore counts=0: {st_a3}")
+        assert_true(os.path.exists(cfg_a_path), "t24 config preserved after --no-restore")
+
+        # 4. Outbox persistence & retry across offline peer + daemon restart
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=hb, api_url=api)[0], 0, "t24 stop B2 (go offline)")
+        rc_q, out_q, err_q = run_cli(
+            ["--json", "p2p", "send", bid, "offline-survive-restart", "--topic", "durable", "--id", "outbox-msg-1", "--queue"],
+            home=ha, api_url=api,
+        )
+        assert_eq(rc_q, 0, f"t24 send --queue err={err_q}")
+        qres = json.loads(out_q)
+        assert_true(qres.get("queued") is True, f"t24 queued=true: {qres}")
+        assert_eq(qres.get("id"), "outbox-msg-1", "t24 queued msg id")
+
+        ob_path = os.path.join(ha, "p2p-outbox.json")
+        assert_true(os.path.exists(ob_path), "t24 p2p-outbox.json exists")
+        assert_eq(os.stat(ob_path).st_mode & 0o777, 0o600, "t24 p2p-outbox.json 0600")
+        with open(ob_path, "r", encoding="utf-8") as f:
+            ob_data = json.load(f)
+        assert_true(any(m.get("msg_id") == "outbox-msg-1" and m.get("peer") == bid for m in ob_data.get("messages", [])), f"t24 outbox entry persisted: {ob_data}")
+
+        # Restart A while B is still offline; verify outbox survives restart on disk
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=ha, api_url=api)[0], 0, "t24 stop A3 with pending outbox")
+        with open(ob_path, "r", encoding="utf-8") as f:
+            ob_after_stop = json.load(f)
+        assert_true(any(m.get("msg_id") == "outbox-msg-1" for m in ob_after_stop.get("messages", [])), "t24 outbox survives daemon stop")
+
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=hb, api_url=api, extra_env=env_fast)[0], 0, "t24 start B3")
+        _wait_daemon_sse(hb, api)
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=ha, api_url=api, extra_env=env_fast)[0], 0, "t24 start A4")
+        _wait_daemon_sse(ha, api)
+
+        deadline = time.time() + 10.0
+        got_durable = False
+        while time.time() < deadline:
+            rc_r, out_r, _ = run_cli(["--json", "p2p", "recv", "--topic", "durable"], home=hb, api_url=api)
+            if rc_r == 0:
+                msgs = json.loads(out_r).get("messages", [])
+                if any(m.get("id") == "outbox-msg-1" and m.get("text") == "offline-survive-restart" for m in msgs):
+                    got_durable = True
+                    break
+            time.sleep(0.05)
+        assert_true(got_durable, "t24 queued outbox message delivered after daemon restart")
+
+        # Verify ACK cleans up p2p-outbox.json
+        deadline_ack = time.time() + 5.0
+        ob_cleared = False
+        while time.time() < deadline_ack:
+            st_a4 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=ha, api_url=api)[1])
+            with open(ob_path, "r", encoding="utf-8") as f:
+                ob_now = json.load(f)
+            if st_a4.get("outbox_pending") == 0 and ob_now.get("messages") == []:
+                ob_cleared = True
+                break
+            time.sleep(0.05)
+        assert_true(ob_cleared, "t24 outbox cleared after ACK")
+
+        # 5. Idempotent CORE_INBOUND_MSG deduplication across duplicate sends & outbox replay
+        assert_eq(run_cli(["--json", "p2p", "send", bid, "first-copy", "--topic", "dedup", "--id", "dedup-msg-42"], home=ha, api_url=api)[0], 0, "t24 send dedup-1")
+        assert_eq(run_cli(["--json", "p2p", "send", bid, "first-copy", "--topic", "dedup", "--id", "dedup-msg-42"], home=ha, api_url=api)[0], 0, "t24 send dedup-2")
+
+        # Also replay dedup-msg-42 via persisted outbox across A restart
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=ha, api_url=api)[0], 0, "t24 stop A4 for replay test")
+        now_ms = int(time.time() * 1000)
+        replay_ob = {
+            "version": 1,
+            "messages": [{
+                "msg_id": "dedup-msg-42",
+                "peer": bid,
+                "topic": "dedup",
+                "text": "first-copy",
+                "ts": int(time.time()),
+                "attempts": 0,
+                "next_retry_ms": now_ms,
+                "created_ms": now_ms,
+            }],
+        }
+        with open(ob_path, "w", encoding="utf-8") as f:
+            json.dump(replay_ob, f)
+        os.chmod(ob_path, 0o600)
+
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=ha, api_url=api, extra_env=env_fast)[0], 0, "t24 start A5 replay")
+        _wait_daemon_sse(ha, api)
+        deadline_rep = time.time() + 8.0
+        rep_acked = False
+        while time.time() < deadline_rep:
+            st_a5 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=ha, api_url=api)[1])
+            if st_a5.get("outbox_pending") == 0:
+                rep_acked = True
+                break
+            time.sleep(0.05)
+        assert_true(rep_acked, "t24 replayed duplicate msg ACKed and removed from outbox")
+
+        assert_eq(run_cli(["--json", "p2p", "send", bid, "second-unique", "--topic", "dedup", "--id", "dedup-msg-43"], home=ha, api_url=api)[0], 0, "t24 send unique dedup-msg-43")
+
+        deadline_dd = time.time() + 5.0
+        dd_msgs = []
+        while time.time() < deadline_dd:
+            dd_msgs = json.loads(run_cli(["--json", "p2p", "recv", "--topic", "dedup"], home=hb, api_url=api)[1]).get("messages", [])
+            if any(m.get("id") == "dedup-msg-43" for m in dd_msgs):
+                break
+            time.sleep(0.05)
+        assert_eq([m.get("id") for m in dd_msgs], ["dedup-msg-42", "dedup-msg-43"], f"t24 dedup expected exactly 2 unique messages, got {dd_msgs}")
+        st_b3 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=hb, api_url=api)[1])
+        assert_true(st_b3.get("dedup_cache_size", 0) >= 2, f"t24 B3 dedup_cache_size >= 2: {st_b3}")
+    finally:
+        _stop_daemon_safe(ha, api)
+        _stop_daemon_safe(hb, api)
+        stop_echo.set()
+
+
 TESTS = [
     ("T01_stun_discovery_and_failover", t01_stun_discovery_and_failover),
     ("T02_port_restricted_nat_and_noise", t02_port_restricted_nat_and_noise),
@@ -2127,6 +2313,7 @@ TESTS = [
     ("T18_daemon_persistent_auto_reconnect", t18_daemon_persistent_auto_reconnect),
     ("T19_daemon_simultaneous_dial_and_hangup", t19_daemon_simultaneous_dial_and_hangup),
     ("T20_daemon_high_rtt_shaped_link", t20_daemon_high_rtt_shaped_link),
+    ("T24_daemon_persistence_and_outbox_dedup", t24_daemon_persistence_and_outbox_dedup),
 ]
 
 

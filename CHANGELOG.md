@@ -2,6 +2,16 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [1.1.1] - 2026-11-28
+
+### Fixed
+- Prevent handshake FIFO queue bloat on high-RTT / rate-limited UDP paths by replacing fixed `50ms` `PUNCH` bursts with exponential backoff (`50ms` -> `800ms`, clamped to `FATEXT_P2P_PUNCH_TIMEOUT_MS`) (`src/p2p_transport.xu`).
+- Upgrade `P2PRtoState` to RFC 6298 `SRTT + RTTVAR` estimation (`P2P_RTO_INIT_NS = 600ms`, `P2P_RTO_MAX_NS = 8000ms`, `P2P_MAX_RETRIES = 14`), trigger an immediate post-handshake keepalive `PING`, and feed `P2P_PKT_PONG` RTT samples into `rto_on_ack` (`src/p2p_proto.xu`, `src/p2p_transport.xu`).
+- Add SACK-aware AIMD congestion control (`cwnd` starting at `8` tracking unacked in-flight `pipe`, slow start, congestion avoidance, `3/4` per-RTT debounced decrease on 3-SACK fast retransmit, and `1–2` collapse on RTO timeout backoff), tune `stun_discover_one` per-attempt deadline to `600ms`, and raise `MSTREAM_CONNECTING` stream timeout to `20s` (`src/p2p_proto.xu`, `src/p2p_transport.xu`, `src/p2p_daemon.xu`).
+
+### Tested
+- Add `pps_limit` FIFO pacing simulator and `T20_daemon_high_rtt_shaped_link` (`450ms ± 80ms` one-way delay, `5%` loss, `12 pps` cap) to `scripts/test_p2p.py`.
+
 ## [1.1.0] - 2026-11-27
 
 ### Breaking / Protocol

@@ -69,7 +69,7 @@ pub fn make_p2p_transport(session string, peer_id string, init_addr &net.UDPAddr
         last_ping_ns: 0,
         ping_ns: p2p_env_ms("FATEXT_P2P_PING_MS", 5000, 100, 60000) * 1000000,
         idle_timeout_ns: p2p_env_ms("FATEXT_P2P_IDLE_TIMEOUT_MS", 30000, 500, 300000) * 1000000,
-        cwnd: 4,
+        cwnd: 8,
         ssthresh: P2P_WIN_SIZE,
         cwnd_ack_cnt: 0,
         last_cc_ns: 0,
@@ -249,9 +249,10 @@ pub fn p2p_tr_on_ack(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCipher
             $cc_gap := tr.rto.srtt_ns
             if cc_gap < 100000000 { cc_gap = 100000000 }
             if tr.last_cc_ns == 0 || (now_rt - tr.last_cc_ns) >= cc_gap {
-                tr.ssthresh = tr.cwnd / 2
-                if tr.ssthresh < 4 { tr.ssthresh = 4 }
-                tr.cwnd = tr.ssthresh
+                $next_cwnd := (tr.cwnd * 3) / 4
+                if next_cwnd < 8 { next_cwnd = 8 }
+                tr.ssthresh = next_cwnd
+                tr.cwnd = next_cwnd
                 tr.cwnd_ack_cnt = 0
                 tr.last_cc_ns = now_rt
             }

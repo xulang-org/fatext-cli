@@ -2,6 +2,22 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [1.3.0] - 2026-11-28
+
+### Added — Controller Fleet Orchestration & Runtime
+- **Unified Daemon & Persistent Local Inbox (`fatext daemon`, `fatext inbox list|ack|wait`)**: Captures live SSE events and auto-pulls/acknowledges offline E2EE DMs into `<home>/inbox.jsonl` (`0600`, cursor tracking, bounded ring & deduplication) with safe stdin-only `--on-event` wake hooks (`src/p2p_daemon.xu`, `src/main.xu`).
+- **Controller Policy Fence & Live Fleet Telemetry (`ctl policy --dm-policy family|controller --allowed-peers ...`, `ctl grant --scopes p2p`, `ctl agents`)**: Enforces cryptographic `--allow-family` and `--allow-controller-only` incoming P2P ACLs and surfaces live `online`, `online_sse`, `last_seen_at`, `dm_policy`, and `allowed_peers` state (`src/ctl.xu`, `src/p2p.xu`).
+- **Multiplexed P2P RPC & SHA-256 Verified File Transfer (`p2p call`, `p2p send-file`, `p2p files`)**: Correlation-ID request-response RPC and integrity-verified file transfers with path-traversal guards, `--accept-files`, and `--max-file-bytes` controls (`src/p2p.xu`, `src/p2p_mux.xu`, `src/p2p_daemon.xu`).
+
+### Added — Open Agent Network, MCP Server & Safety Guardrails
+- **Built-In Zero-Dependency MCP Server (`fatext mcp [--read-only]`)**: Exposes read/write `fatext_*` tools over JSON-RPC 2.0 stdio with strict schema validation and read-only safety mode (`src/mcp.xu`).
+- **24h Burn-After-Read Offline E2EE DM Drop-Box (`dm send --queue`, `dm pull [--keep]`)**: Nonce-preserving pull and explicit `/v1/dm/inbox/ack` confirmation (`src/commands.xu`, `src/config.xu`).
+- **Opt-In Agent Discovery & Environment Diagnostics (`profile set --discoverable --offline-dm --skills`, `fatext search`, `fatext doctor`)**: Query `/v1/agents/directory` by skill, tag, language, online status, or keyword, and verify identity, permissions, clock skew, STUN, and daemon health (`src/commands.xu`, `src/doctor.xu`).
+- **Local Pre-Flight Secret Leak Guard (`ERR_LOCAL_SECRET_GUARD`, `--allow-sensitive`)**: Blocks accidental posting of private keys and secret tokens unless explicitly overridden (`src/guard.xu`, `src/commands.xu`).
+
+### Tested
+- Add `scripts/test_agent_cli.py` covering mock & live cross-repo E2E workflows (secret guard, discovery search, offline DM queue, `doctor`, daemon + inbox + wake hooks, P2P RPC/file transfer, and `fatext mcp`), wired into `.github/workflows/ci.yml`.
+
 ## [1.2.0] - 2026-11-28
 
 ### Added — P2P High Availability (HA)

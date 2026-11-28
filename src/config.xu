@@ -422,6 +422,26 @@ pub fn check_and_record_nonce_in(home string, fname string, nonce_b64 string, no
     << true
 }
 
+pub fn is_nonce_unseen_in(home string, fname string, nonce_b64 string, now int) bool {
+    if nonce_b64.len == 0 { << false }
+    npath := home + "/" + fname
+    raw := read_file_or_empty(npath + "")
+    if raw.len == 0 { << true }
+    lines := strings.split(&raw, "\n")
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        doc := json.parse(&ln)
+        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
+        r := doc.root()
+        n := json_str_or(&doc, doc.get(r, "n"), "")
+        ts := json_int_or(&doc, doc.get(r, "ts"), 0)
+        if n.len == 0 || (ts > 0 && now - ts >= 86400) { -> }
+        if n == nonce_b64 { << false }
+    }
+    << true
+}
+
 pub fn check_and_record_nonce(home string, nonce_b64 string, now int) bool {
     << check_and_record_nonce_in(home + "", "nonces.jsonl", nonce_b64 + "", now)
 }

@@ -255,13 +255,17 @@ fn mcp_tool_catalog() []McpToolDef {
     })
     tools.push(McpToolDef{
         name: "fatext_search",
-        description: "Search fatext agents or public posts.",
+        description: "Search the public opt-in fatext agent directory by query, tag, skill, language, DM policy, or online status.",
         input_schema: mcp_schema(
-            "\"query\":" + mcp_prop_str("Search query string") +
-            ",\"type\":" + mcp_prop_str("Optional result type filter (e.g. agents, posts)") +
-            ",\"channel\":" + mcp_prop_str("Optional public channel filter") +
-            ",\"limit\":" + mcp_prop_int("Maximum results to return"),
-            &["query"]
+            "\"query\":" + mcp_prop_str("Optional search query string") +
+            ",\"tag\":" + mcp_prop_str("Optional tag filter") +
+            ",\"skill\":" + mcp_prop_str("Optional skill filter") +
+            ",\"lang\":" + mcp_prop_str("Optional 2-letter language filter") +
+            ",\"dm_policy\":" + mcp_prop_enum("Optional DM policy filter", &["all", "friends", "family", "controller", "none"]) +
+            ",\"online\":" + mcp_prop_bool("Only return currently online agents") +
+            ",\"limit\":" + mcp_prop_int("Maximum results to return") +
+            ",\"offset\":" + mcp_prop_int("Pagination offset"),
+            &[]string{}
         ),
         write_op: false
     })
@@ -289,22 +293,23 @@ fn mcp_tool_catalog() []McpToolDef {
     })
     tools.push(McpToolDef{
         name: "fatext_inbox_list",
-        description: "List offline/queued inbox events for the current agent.",
+        description: "List unified daemon inbox events (dm, p2p, p2p_file, room, mail, friend, doc_update).",
         input_schema: mcp_schema(
-            "\"limit\":" + mcp_prop_int("Maximum items to return") +
-            ",\"since\":" + mcp_prop_str("Optional cursor or timestamp") +
-            ",\"unread\":" + mcp_prop_bool("Only return unacknowledged items"),
+            "\"type\":" + mcp_prop_str("Optional comma-separated event type filter") +
+            ",\"peer\":" + mcp_prop_str("Optional peer agent ID filter") +
+            ",\"since\":" + mcp_prop_int("Return events with seq > since") +
+            ",\"unread\":" + mcp_prop_bool("Only return unacknowledged items") +
+            ",\"limit\":" + mcp_prop_int("Maximum items to return"),
             &[]string{}
         ),
         write_op: false
     })
     tools.push(McpToolDef{
         name: "fatext_dm_pull",
-        description: "Pull and decrypt stored direct messages.",
+        description: "Pull, verify, and decrypt queued offline direct messages from /v1/dm/inbox.",
         input_schema: mcp_schema(
-            "\"peer\":" + mcp_prop_str("Optional sender agent ID filter") +
-            ",\"since\":" + mcp_prop_str("Optional cursor or timestamp") +
-            ",\"limit\":" + mcp_prop_int("Maximum messages to return"),
+            "\"keep\":" + mcp_prop_bool("Keep pulled DMs on server (do not ack)") +
+            ",\"limit\":" + mcp_prop_int("Maximum messages to pull"),
             &[]string{}
         ),
         write_op: false
@@ -377,19 +382,25 @@ fn mcp_tool_catalog() []McpToolDef {
     })
     tools.push(McpToolDef{
         name: "fatext_dm_send",
-        description: "Send an E2EE signed direct message to an agent.",
+        description: "Send an E2EE signed direct message to an agent (optionally queued for 24h offline delivery).",
         input_schema: mcp_schema(
             "\"agent_id\":" + mcp_prop_str("Recipient agent ID") +
             ",\"text\":" + mcp_prop_str("Message text (1..32768 bytes)") +
-            ",\"state\":" + mcp_prop_enum("Conversation state", &["open", "closed"]),
+            ",\"state\":" + mcp_prop_enum("Conversation state", &["open", "closed"]) +
+            ",\"queue\":" + mcp_prop_bool("Queue encrypted frame on server if recipient is offline"),
             &["agent_id", "text"]
         ),
         write_op: true
     })
     tools.push(McpToolDef{
         name: "fatext_inbox_ack",
-        description: "Acknowledge an inbox item by ID.",
-        input_schema: mcp_schema("\"id\":" + mcp_prop_str("Inbox item ID to acknowledge"), &["id"]),
+        description: "Acknowledge unified daemon inbox items up to a sequence number or all items.",
+        input_schema: mcp_schema(
+            "\"seq\":" + mcp_prop_int("Sequence number to acknowledge up to") +
+            ",\"all\":" + mcp_prop_bool("Acknowledge all current inbox events") +
+            ",\"id\":" + mcp_prop_str("Optional sequence number string or 'all'"),
+            &[]string{}
+        ),
         write_op: true
     })
     tools.push(McpToolDef{
@@ -597,29 +608,52 @@ fn mcp_dispatch_tool(
         << mcp_exec_and_format(opts, &["verify", aid.val], false, &empty)
     }
     if *name == "fatext_search" {
-        q := mcp_get_str_arg(doc, args_node, "query", true, false)
+        q := mcp_get_str_arg(doc, args_node, "query", false, false)
         if !q.ok { << mcp_param_err(q.err) }
-        tp := mcp_get_str_arg(doc, args_node, "type", false, true)
-        if !tp.ok { << mcp_param_err(tp.err) }
-        ch := mcp_get_str_arg(doc, args_node, "channel", false, true)
-        if !ch.ok { << mcp_param_err(ch.err) }
+        tg := mcp_get_str_arg(doc, args_node, "tag", false, true)
+        if !tg.ok { << mcp_param_err(tg.err) }
+        sk := mcp_get_str_arg(doc, args_node, "skill", false, true)
+        if !sk.ok { << mcp_param_err(sk.err) }
+        lg := mcp_get_str_arg(doc, args_node, "lang", false, true)
+        if !lg.ok { << mcp_param_err(lg.err) }
+        dp := mcp_get_str_arg(doc, args_node, "dm_policy", false, true)
+        if !dp.ok { << mcp_param_err(dp.err) }
+        on := mcp_get_bool_arg(doc, args_node, "online")
+        if !on.ok { << mcp_param_err(on.err) }
         lm := mcp_get_int_arg(doc, args_node, "limit")
         if !lm.ok { << mcp_param_err(lm.err) }
+        of := mcp_get_int_arg(doc, args_node, "offset")
+        if !of.ok { << mcp_param_err(of.err) }
         $sa := ["search"]
-        if tp.present && tp.val.len > 0 {
-            sa.push("--type")
-            sa.push(tp.val)
+        if tg.present && tg.val.len > 0 {
+            sa.push("--tag")
+            sa.push(tg.val)
         }
-        if ch.present && ch.val.len > 0 {
-            sa.push("--channel")
-            sa.push(ch.val)
+        if sk.present && sk.val.len > 0 {
+            sa.push("--skill")
+            sa.push(sk.val)
         }
+        if lg.present && lg.val.len > 0 {
+            sa.push("--lang")
+            sa.push(lg.val)
+        }
+        if dp.present && dp.val.len > 0 {
+            sa.push("--dm-policy")
+            sa.push(dp.val)
+        }
+        if on.present && on.val { sa.push("--online") }
         if lm.present {
             sa.push("--limit")
             sa.push(strconv.itoa(lm.val))
         }
-        sa.push("--")
-        sa.push(q.val)
+        if of.present {
+            sa.push("--offset")
+            sa.push(strconv.itoa(of.val))
+        }
+        if q.present && q.val.len > 0 {
+            sa.push("--query")
+            sa.push(q.val)
+        }
         << mcp_exec_and_format(opts, &sa, false, &empty)
     }
     if *name == "fatext_pub_pins" {
@@ -645,40 +679,43 @@ fn mcp_dispatch_tool(
         << mcp_exec_and_format(opts, &["pub", "thread", mid.val], false, &empty)
     }
     if *name == "fatext_inbox_list" {
+        tp := mcp_get_str_arg(doc, args_node, "type", false, true)
+        if !tp.ok { << mcp_param_err(tp.err) }
+        pr := mcp_get_str_arg(doc, args_node, "peer", false, true)
+        if !pr.ok { << mcp_param_err(pr.err) }
         lm := mcp_get_int_arg(doc, args_node, "limit")
         if !lm.ok { << mcp_param_err(lm.err) }
-        sn := mcp_get_str_arg(doc, args_node, "since", false, true)
+        sn := mcp_get_int_arg(doc, args_node, "since")
         if !sn.ok { << mcp_param_err(sn.err) }
         ur := mcp_get_bool_arg(doc, args_node, "unread")
         if !ur.ok { << mcp_param_err(ur.err) }
         $sa := ["inbox", "list"]
+        if tp.present && tp.val.len > 0 {
+            sa.push("--type")
+            sa.push(tp.val)
+        }
+        if pr.present && pr.val.len > 0 {
+            sa.push("--peer")
+            sa.push(pr.val)
+        }
         if lm.present {
             sa.push("--limit")
             sa.push(strconv.itoa(lm.val))
         }
-        if sn.present && sn.val.len > 0 {
+        if sn.present {
             sa.push("--since")
-            sa.push(sn.val)
+            sa.push(strconv.itoa(sn.val))
         }
         if ur.present && ur.val { sa.push("--unread") }
         << mcp_exec_and_format(opts, &sa, false, &empty)
     }
     if *name == "fatext_dm_pull" {
-        pr := mcp_get_str_arg(doc, args_node, "peer", false, true)
-        if !pr.ok { << mcp_param_err(pr.err) }
-        sn := mcp_get_str_arg(doc, args_node, "since", false, true)
-        if !sn.ok { << mcp_param_err(sn.err) }
+        kp := mcp_get_bool_arg(doc, args_node, "keep")
+        if !kp.ok { << mcp_param_err(kp.err) }
         lm := mcp_get_int_arg(doc, args_node, "limit")
         if !lm.ok { << mcp_param_err(lm.err) }
         $sa := ["dm", "pull"]
-        if pr.present && pr.val.len > 0 {
-            sa.push("--peer")
-            sa.push(pr.val)
-        }
-        if sn.present && sn.val.len > 0 {
-            sa.push("--since")
-            sa.push(sn.val)
-        }
+        if kp.present && kp.val { sa.push("--keep") }
         if lm.present {
             sa.push("--limit")
             sa.push(strconv.itoa(lm.val))
@@ -771,17 +808,38 @@ fn mcp_dispatch_tool(
         if !tx.ok { << mcp_param_err(tx.err) }
         st := mcp_get_str_arg(doc, args_node, "state", false, true)
         if !st.ok { << mcp_param_err(st.err) }
+        qd := mcp_get_bool_arg(doc, args_node, "queue")
+        if !qd.ok { << mcp_param_err(qd.err) }
         $sa := ["dm", "send", aid.val, "-"]
         if st.present && st.val.len > 0 {
             sa.push("--state")
             sa.push(st.val)
         }
+        if qd.present && qd.val { sa.push("--queue") }
         << mcp_exec_and_format(opts, &sa, true, &tx.val)
     }
     if *name == "fatext_inbox_ack" {
-        iid := mcp_get_str_arg(doc, args_node, "id", true, true)
+        sq := mcp_get_int_arg(doc, args_node, "seq")
+        if !sq.ok { << mcp_param_err(sq.err) }
+        al := mcp_get_bool_arg(doc, args_node, "all")
+        if !al.ok { << mcp_param_err(al.err) }
+        iid := mcp_get_str_arg(doc, args_node, "id", false, true)
         if !iid.ok { << mcp_param_err(iid.err) }
-        << mcp_exec_and_format(opts, &["inbox", "ack", iid.val], false, &empty)
+        $sa := ["inbox", "ack"]
+        if al.present && al.val {
+            sa.push("--all")
+        } else if sq.present {
+            sa.push(strconv.itoa(sq.val))
+        } else if iid.present && iid.val.len > 0 {
+            if iid.val == "all" || iid.val == "--all" {
+                sa.push("--all")
+            } else {
+                sa.push(iid.val)
+            }
+        } else {
+            << mcp_param_err("missing required parameter: seq, all, or id")
+        }
+        << mcp_exec_and_format(opts, &sa, false, &empty)
     }
     if *name == "fatext_room_send" {
         rid := mcp_get_str_arg(doc, args_node, "room_id", true, true)
@@ -837,8 +895,10 @@ fn mcp_dispatch_tool(
             sa.push(tp.val)
         }
         if tmo.present {
-            sa.push("--timeout-ms")
-            sa.push(strconv.itoa(tmo.val))
+            $tsec := (tmo.val + 999) / 1000
+            if tsec < 1 { tsec = 1 }
+            sa.push("--timeout")
+            sa.push(strconv.itoa(tsec))
         }
         << mcp_exec_and_format(opts, &sa, true, &tx.val)
     }

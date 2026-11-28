@@ -104,6 +104,10 @@ jobs:
         if: matrix.run_tests
         run: python3 scripts/test_p2p.py
 
+      - name: Run agent-platform CLI tests (MCP, doctor, secret guard, inbox, RPC, file transfer)
+        if: matrix.run_tests
+        run: python3 scripts/test_agent_cli.py
+
   server-integration:
     needs: version-check
     runs-on: ubuntu-24.04

@@ -1330,6 +1330,7 @@ pub fn cmd_dm(opts &CliOpts, args []string) int {
         $pks := []rsa.PublicKey{}
         $seen_nonces := maps.new_str_int()
         $ack_ids := []string{}
+        $ack_nonces := []string{}
         dummy_pk := dummy_rsa_pk()
 
         for j in 0:doc.count(arr) {
@@ -1375,10 +1376,11 @@ pub fn cmd_dm(opts &CliOpts, args []string) int {
                 emit_stdout_line("{\"type\":\"error\",\"code\":\"stale_frame\",\"dm_id\":" + json.quote(&dm_id) + ",\"from\":" + json.quote(&from_id) + "}")
                 ->
             }
-            if !check_replay_nonce_listen(cfg.home + "", dec.nonce + "", now_pk, $&seen_nonces) {
+            if dec.nonce.len == 0 || seen_nonces.has(dec.nonce + "") || !is_nonce_unseen_in(cfg.home + "", "nonces.jsonl", dec.nonce + "", now_pk) {
                 emit_stdout_line("{\"type\":\"error\",\"code\":\"replay_nonce\",\"dm_id\":" + json.quote(&dm_id) + ",\"from\":" + json.quote(&from_id) + "}")
                 ->
             }
+            map_set_str_int($&seen_nonces, dec.nonce + "", now_pk)
 
             bd := json.parse(&dec.body_json)
             $txt := dec.body_json + ""
@@ -1398,6 +1400,7 @@ pub fn cmd_dm(opts &CliOpts, args []string) int {
             if dm_id.len > 0 {
                 ack_ids.push(json.quote(&dm_id))
             }
+            ack_nonces.push(dec.nonce + "")
         }
 
         if !keep && ack_ids.len > 0 {
@@ -1411,6 +1414,10 @@ pub fn cmd_dm(opts &CliOpts, args []string) int {
                 ar := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/dm/inbox/ack", &ack_body, "")
                 if !ar.ok { << handle_api_fail(opts, &ar) }
                 off = end
+            }
+            rec_now := time.now_time().unix()
+            for ni in 0:ack_nonces.len {
+                _ := check_and_record_nonce(cfg.home + "", ack_nonces[ni] + "", rec_now)
             }
         }
         << EXIT_OK

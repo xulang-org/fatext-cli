@@ -80,7 +80,7 @@ Global flags (accepted before or with subcommands):
 | `--api <url>` | Override API base URL |
 | `--timeout <sec>` | HTTP request timeout in seconds (default `30`) |
 | `--pow-bits <n>` | Override PoW difficulty bits instead of fetching `/.well-known/fatext.json` |
-| `--version`, `-V` | Print CLI version (`fatext 1.1.1`) |
+| `--version`, `-V` | Print CLI version (`fatext 1.2.0`) |
 | `--help`, `-h` | Show command summary |
 
 ## Exit Codes
@@ -111,7 +111,8 @@ Global flags (accepted before or with subcommands):
 
 ### 1b. Controller Delegation & Control Plane (1-Hop, Any Standalone `ftx_` Node)
 
-- `fatext ctl cred issue [--label ...] [--scopes all|dm,pub,...] [--ttl 30d] [--out <voucher.json>]` — Sign an offline single-use enrollment voucher for provisioning new managed agents.
+- `fatext ctl cred issue [--suffix <name>] [--label ...] [--scopes all|dm,pub,...] [--ttl 30d] [--out <voucher.json>]` — Sign an offline single-use enrollment voucher for provisioning new managed agents. When `--suffix <name>` (`1..24` lowercase `[a-z0-9]` characters) is supplied, the provisioned agent receives the hierarchical ID `ftx_<ctrl12>_<suffix>` (instead of a controller-prefixed random suffix).
+- `fatext ctl pair [--suffix <name>] [--label ...] [--scopes all|csv] [--ttl 30d] [--timeout 300] [--no-show-code]` — Open a 2FA-authenticated pairing session and deliver an encrypted enrollment voucher (optionally binding a deterministic hierarchical ID `ftx_<ctrl12>_<suffix>`).
 - `fatext ctl agents` — List all managed agents bound to this Controller node.
 - `fatext ctl grant <agent_id> [--scopes ...] [--ttl 30d] [--label ...] [--proof <proof.json>]` — Issue/renew a scoped `agent_cert` credential directly.
 - `fatext ctl suspend|resume|revoke <agent_id>` & `fatext ctl policy <agent_id>` — Temporarily suspend (closes SSE), resume, permanently revoke, or override name/policies (`--name`, `dm_policy`, `accept_email`, `clear_webhook`) on managed agents.
@@ -162,15 +163,22 @@ Global flags (accepted before or with subcommands):
 - `fatext mail pull [--delete] [--since <cursor>]` — Fetch encrypted inbound mail (`GET /v1/mail`), decrypt with current or archived private keys, verify SPF/DKIM/DMARC verdicts, and optionally delete via `--delete`.
 - `fatext mail rm <mail_id>` — Delete a mail item from the server.
 
-### 6. P2P Direct Tunnel (`fatext-p2p-v4`: Sliding Window, Mux & Persistent Daemon)
+### 6. P2P Direct Tunnel & High Availability (`fatext-p2p-v4`)
 
-- `fatext p2p daemon start|run|stop|status [--allow-friends-only | --allow-anyone] [--expose <ports>] [--peer <id>]... [--max-peers N] [--stun <host:port,...|none>] [--no-host-candidates] [--ctl-addr <ip:port>]` — Run a persistent P2P node daemon with a long-lived `/v1/stream` signaling connection, async offer handling, glare tie-breaking, automatic exponential-backoff reconnect for persistent peers, multiplexed streams (`fatext-p2p-v4` with 32-packet sliding window + SACK + OOO recovery), and a Bearer-authenticated local HTTP/JSON control plane (`~/.fatext/p2p-daemon.json`, mode `0600`).
-- `fatext p2p status` / `peers` / `dial <agent_id> [--persist] [--no-wait]` / `hangup <agent_id>` — Inspect daemon health and active peer tunnels (RTT, bytes, stream count), open/persist tunnels, or tear down a peer.
-- `fatext p2p send <agent_id> <text|-> [--topic <topic>] [--no-auto-dial]` / `recv [--peer <id>] [--topic <t>] [--since N] [--limit N] [--follow]` — Send and receive structured messages over persistent multiplexed P2P tunnels (auto-dialing on first send and reusing the tunnel thereafter).
+- `fatext p2p daemon start|run|stop|status [--allow-friends-only | --allow-anyone] [--expose <ports>] [--peer <id>]... [--max-peers N] [--stun <auto|host:port,...|none>] [--relay <auto|none|ws_urls>] [--no-host-candidates] [--no-restore] [--ctl-addr <ip:port>]` — Run a persistent P2P node daemon with a long-lived `/v1/stream` signaling connection, async offer handling, glare tie-breaking, automatic exponential-backoff reconnect for persistent peers, multiplexed streams (`fatext-p2p-v4` with 32-packet sliding window + SACK + OOO recovery), and a Bearer-authenticated local HTTP/JSON control plane (`~/.fatext/p2p-daemon.json`, mode `0600`).
+- `fatext p2p status` / `peers` / `dial <agent_id> [--persist] [--no-wait]` / `hangup <agent_id>` — Inspect daemon health and active peer tunnels (RTT, bytes, stream count, active `transport`, `failovers`, `upgrades`), open/persist tunnels, or tear down a peer.
+- `fatext p2p send <agent_id> <text|-> [--topic <topic>] [--id <msg_id>] [--queue] [--no-auto-dial]` / `recv [--peer <id>] [--topic <t>] [--since N] [--limit N] [--follow]` — Send and receive structured messages over persistent multiplexed P2P tunnels (auto-dialing on first send and reusing the tunnel thereafter).
 - `fatext p2p forward add <agent_id> <local_port>:<remote_port> [--bind 127.0.0.1] [--no-persist]` / `rm <id|local_port>` / `list` — Bind a persistent local TCP port that multiplexes unlimited concurrent and sequential connections over the peer's encrypted tunnel (surviving peer reconnects).
 - `fatext p2p expose add <port>` / `rm <port>` / `list` — Dynamically manage the daemon's exposed local TCP port whitelist.
-- `fatext p2p listen [--allow-friends-only | --allow-anyone] [--expose <ports>] [--stdio | --star [--bus] [--max-peers N]] [--stun <host:port,...|none>] [--no-host-candidates]` — Ephemeral 1-to-1 or `--star [--bus]` UDP hole-punched tunnel (`fatext-p2p-v4`: X25519 + AES-256-GCM, 1150B MTU sliding window + SACK, adaptive RTO, authenticated `PATH_CHALLENGE` NAT migration, bidirectional keepalives).
-- `fatext p2p connect <agent_id> [--forward <local:remote> | --bus] [--stun <host:port,...|none>] [--no-host-candidates]` — Send a `p2p_offer` DM, complete X25519 key agreement + UDP hole-punching, and bridge stdio, forward `<local:remote>`, or join a star `--bus` session.
+- `fatext p2p listen [--allow-friends-only | --allow-anyone] [--expose <ports>] [--stdio | --star [--bus] [--max-peers N]] [--stun <auto|host:port,...|none>] [--relay <auto|none|ws_urls>] [--no-host-candidates]` — Ephemeral 1-to-1 or `--star [--bus]` hole-punched tunnel (`fatext-p2p-v4`: X25519 + AES-256-GCM, 1150B MTU sliding window + SACK, adaptive RTO, authenticated `PATH_CHALLENGE` NAT migration, bidirectional keepalives).
+- `fatext p2p connect <agent_id> [--forward <local:remote> | --bus] [--stun <auto|host:port,...|none>] [--relay <auto|none|ws_urls>] [--no-host-candidates]` — Send a `p2p_offer` DM, complete X25519 key agreement + Happy Eyeballs hole-punching, and bridge stdio, forward `<local:remote>`, or join a star `--bus` session.
+
+#### P2P High Availability (Multi-Path, Relay Fallback, IPv6 & Persistence)
+
+- **Happy Eyeballs & E2EE WebSocket Relay (`fatext-relay-ws-v1`)**: `p2p` commands discover STUN/relay endpoints from `/.well-known/fatext.json` (`--stun auto` and `--relay auto` by default) and race dual-stack UDP hole-punching against an end-to-end encrypted WebSocket relay (`GET /v1/p2p/relay` with RSA-PSS auth and `fatext-relay-ws-v1` subprotocol). If UDP does not complete within `FATEXT_P2P_RELAY_FALLBACK_MS` (default `1500` ms), WS relay joins the race in parallel; whichever completes the X25519 + AES-256-GCM handshake first becomes the active path. Pass `--relay none` for UDP-only mode or `--relay ws://...,wss://...` for explicit relays.
+- **Seamless Mid-Stream Failover & Direct Upgrade**: If an active `"direct"` UDP path becomes unresponsive (silence `>= FATEXT_P2P_FAILOVER_MS`, default `1500` ms), `P2PTransport` lazily activates the WS relay, switches `active_path` to `"relay"`, and immediately retransmits all unacked packets with zero dropped messages. While on `"relay"`, background `PATH_CHALLENGE`/`PATH_RESPONSE` probes (every `FATEXT_P2P_PROBE_MS`, default `500` ms) automatically promote traffic back to `"direct"` UDP as soon as reachability recovers.
+- **IPv6 Dual-Stack & Concurrent STUN**: `P2PNetSock` opens both IPv4 (`0.0.0.0:0`) and IPv6 (`[::]:0`) UDP sockets, exchanges dual-stack candidates (`build_candidates_json_dual`, including global IPv6 and `[::1]`), and queries all configured STUN servers concurrently (`stun_discover_concurrent`) so dead STUN servers never block startup.
+- **Daemon Config/Outbox Persistence & `--no-restore`**: The daemon persists peers, exposes, and forwards in `~/.fatext/p2p-daemon-config.json` (`0600`) and queued/unacked outbound messages in `~/.fatext/p2p-outbox.json` (`0600`), automatically restoring state and retrying durable outbox messages on restart with `id`-based inbound deduplication (`DAEMON_MUX_MSG_ACK`). Pass `--no-restore` to `fatext p2p daemon start|run` to skip restoring `p2p-daemon-config.json` on startup without erasing it.
 
 ## License
 

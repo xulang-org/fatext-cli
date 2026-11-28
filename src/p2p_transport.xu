@@ -1,5 +1,7 @@
 @main
 
+#crypto/rand
+#crypto/rsa
 #net
 #time
 
@@ -47,6 +49,43 @@ pub struct P2PTransport {
     pub rx_delivered string
     pub failed bool
     pub fail_reason string
+    pub active_path string
+    pub direct_ok bool
+    pub relay_ok bool
+    pub failover_count int
+    pub upgrade_count int
+    pub direct_cands []net.UDPAddr
+    pub relay P2PRelayHandle
+    pub relay_url string
+    pub relay_agent_id string
+    pub relay_priv_pem string
+    pub relay_pending bool
+    pub relay_ready_ch chan int
+    pub relay_grace_until_ns int
+    pub relay_retry_after_ns int
+    pub failover_ns int
+    pub direct_probe_ns int
+    pub probe_ns int
+    pub probe_sent_ns int
+    pub probe_ping_ns int
+    pub probe_token string
+    pub failover_hold_until_ns int
+}
+
+fn tr_rand8() string {
+    << rand.read(8) or (err) { << "" }
+}
+
+pub fn p2p_dummy_priv() rsa.PrivateKey {
+    << rsa.PrivateKey{public: rsa.PublicKey{n: big_zero(), e: 65537}, d: big_zero(), p: big_zero(), q: big_zero()}
+}
+
+pub fn p2p_encode_priv_q(priv &rsa.PrivateKey) string {
+    << encode_rsa_private_pem(priv) or (err) { << "" }
+}
+
+pub fn p2p_decode_priv_q(pem_str &string) rsa.PrivateKey {
+    << decode_rsa_private_pem(pem_str) or (err) { << p2p_dummy_priv() }
 }
 
 pub fn make_p2p_transport(session string, peer_id string, init_addr &net.UDPAddr) P2PTransport {
@@ -79,8 +118,59 @@ pub fn make_p2p_transport(session string, peer_id string, init_addr &net.UDPAddr
         last_fin_tx_ns: 0,
         rx_delivered: "",
         failed: false,
-        fail_reason: ""
+        fail_reason: "",
+        active_path: "direct",
+        direct_ok: false,
+        relay_ok: false,
+        failover_count: 0,
+        upgrade_count: 0,
+        direct_cands: []net.UDPAddr{},
+        relay: empty_p2p_relay_handle(),
+        relay_url: "",
+        relay_agent_id: "",
+        relay_priv_pem: "",
+        relay_pending: false,
+        relay_ready_ch: chan int{cap: 1},
+        relay_grace_until_ns: 0,
+        relay_retry_after_ns: 0,
+        failover_ns: p2p_env_ms("FATEXT_P2P_FAILOVER_MS", 4000, 200, 30000) * 1000000,
+        direct_probe_ns: 0,
+        probe_ns: p2p_env_ms("FATEXT_P2P_PROBE_MS", 1000, 100, 30000) * 1000000,
+        probe_sent_ns: 0,
+        probe_ping_ns: 0,
+        probe_token: "",
+        failover_hold_until_ns: 0
     }
+}
+
+pub fn p2p_tr_set_ha(tr $&P2PTransport, cands &[]net.UDPAddr, relay_url string, agent_id string, priv &rsa.PrivateKey) {
+    $cp := []net.UDPAddr{}
+    for i in 0:cands.len {
+        cp.push(net.UDPAddr{ip: cands[i].ip + "", port: cands[i].port, zone: cands[i].zone + ""})
+    }
+    tr.direct_cands = cp
+    tr.relay_url = relay_url + ""
+    tr.relay_agent_id = agent_id + ""
+    if relay_url.len > 0 {
+        tr.relay_priv_pem = p2p_encode_priv_q(priv)
+    } else {
+        tr.relay_priv_pem = ""
+    }
+}
+
+pub fn p2p_tr_close(tr $&P2PTransport) {
+    if tr.relay_pending {
+        select {
+            tr.relay.stop_ch <- 1 {}
+            else {}
+        }
+        _ := <-tr.relay.closed_ch
+        tr.relay_pending = false
+    }
+    if tr.relay.active {
+        p2p_relay_close($&tr.relay)
+    }
+    tr.relay_ok = false
 }
 
 pub fn p2p_tr_enqueue(tr $&P2PTransport, data &string) {
@@ -115,7 +205,156 @@ fn p2p_tr_check_fin_complete(tr $&P2PTransport) {
     }
 }
 
-pub fn p2p_tr_on_data(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCiphers, seq int, payload &string) {
+fn p2p_tr_send_pkt_on(tr $&P2PTransport, sock $&P2PNetSock, pkt &string, via_relay bool) bool {
+    if pkt.len == 0 { << true }
+    if via_relay {
+        << p2p_relay_send(&tr.relay, pkt)
+    }
+    << p2p_sock_write_to(sock, pkt, &tr.ps.addr) >= 0
+}
+
+fn p2p_tr_send_pkt(tr $&P2PTransport, sock $&P2PNetSock, pkt &string) bool {
+    << p2p_tr_send_pkt_on(tr, sock, pkt, tr.active_path == "relay")
+}
+
+fn p2p_tr_send_ack(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers) {
+    sack_mask := p2p_tr_sack_mask(tr)
+    $pl := ""
+    if sack_mask != 0 {
+        pl = be64_str(sack_mask)
+    }
+    apkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_ACK, tr.expected_seq - 1, &pl)
+    if apkt.len > 0 {
+        _ := p2p_tr_send_pkt(tr, sock, &apkt)
+    }
+}
+
+fn p2p_tr_send_ping(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers, now_ns int, via_relay bool) {
+    pl := be64_str(now_ns)
+    pkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_PING, 0, &pl)
+    if pkt.len > 0 {
+        _ := p2p_tr_send_pkt_on(tr, sock, &pkt, via_relay)
+    }
+}
+
+fn p2p_tr_send_pong_to(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers, ping_pl &string, src_addr &net.UDPAddr, from_relay bool) {
+    $pl := ping_pl + ""
+    if pl.len > 32 { pl = pl[0:32] + "" }
+    pkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_PONG, 0, &pl)
+    if pkt.len == 0 { << }
+    if from_relay {
+        if tr.relay.active {
+            _ := p2p_relay_send(&tr.relay, &pkt)
+        }
+        <<
+    }
+    _ := p2p_sock_write_to(sock, &pkt, src_addr)
+}
+
+fn p2p_tr_retransmit_unacked(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers, now int) {
+    for i in 0:tr.inflight.len {
+        if tr.inflight[i].acked { -> }
+        rpkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_DATA, tr.inflight[i].seq, &tr.inflight[i].data)
+        if rpkt.len > 0 {
+            _ := p2p_tr_send_pkt(tr, sock, &rpkt)
+        }
+        tr.inflight[i].last_tx_ns = now
+        if tr.inflight[i].tries < 2 { tr.inflight[i].tries = 2 }
+        tr.inflight[i].sack_hits = 0
+        tr.last_tx_ns = now
+    }
+    if tr.local_fin && !tr.remote_fin {
+        empty := ""
+        fin_pkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_FIN, tr.next_seq, &empty)
+        if fin_pkt.len > 0 {
+            _ := p2p_tr_send_pkt(tr, sock, &fin_pkt)
+        }
+        tr.last_fin_tx_ns = now
+        tr.last_tx_ns = now
+    }
+}
+
+fn p2p_tr_drain_pending_relay(tr $&P2PTransport) {
+    if !tr.relay_pending { << }
+    select {
+        ok_code := <-tr.relay_ready_ch {
+            tr.relay_pending = false
+            if ok_code == 1 {
+                tr.relay.active = true
+                tr.relay_ok = true
+                if tr.active_path == "direct" && tr.relay_grace_until_ns == 0 {
+                    tr.relay_grace_until_ns = time.now() + 2000000000
+                }
+            }
+        }
+        else {}
+    }
+}
+
+fn p2p_tr_failover_to_relay(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers, now int) bool {
+    if tr.relay_url.len == 0 || tr.relay_priv_pem.len == 0 { << false }
+    if now < tr.relay_retry_after_ns { << false }
+    p2p_tr_drain_pending_relay(tr)
+    if !tr.relay.active {
+        if tr.relay_pending {
+            << false
+        }
+        priv := decode_rsa_private_pem(&tr.relay_priv_pem) or (err) {
+            tr.relay_retry_after_ns = now + 2000000000
+            << false
+        }
+        rh := p2p_relay_connect(tr.relay_url + "", tr.relay_agent_id + "", &priv, tr.session + "", tr.peer_id + "", 5000000000)
+        if !rh.active {
+            tr.relay_retry_after_ns = now + 2000000000
+            << false
+        }
+        tr.relay = rh
+    }
+    tr.relay_ok = true
+    tr.active_path = "relay"
+    tr.direct_ok = false
+    tr.relay_grace_until_ns = 0
+    tr.failover_count += 1
+    tr.failover_hold_until_ns = now + tr.probe_ns * 4
+    tr.rto.last_backoff_ns = 0
+    if tr.rto.srtt_ns == 0 || tr.rto.rto_ns > tr.rto.cur_rto_ns {
+        tr.rto.cur_rto_ns = tr.rto.rto_ns
+    } else if tr.rto.cur_rto_ns > P2P_RTO_INIT_NS * 4 && tr.rto.rto_ns < tr.rto.cur_rto_ns {
+        tr.rto.cur_rto_ns = tr.rto.rto_ns
+    }
+    tr.probe_sent_ns = now
+    p2p_tr_retransmit_unacked(tr, sock, ciph, now)
+    p2p_tr_send_ping(tr, sock, ciph, now, true)
+    if tr.expected_seq > 1 || p2p_tr_sack_mask(tr) != 0 {
+        p2p_tr_send_ack(tr, sock, ciph)
+    }
+    tr.last_ping_ns = now
+    tr.last_tx_ns = now
+    << true
+}
+
+fn p2p_tr_promote_to_direct(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers, src_addr &net.UDPAddr) {
+    now := time.now()
+    tr.ps.addr = net.UDPAddr{ip: src_addr.ip + "", port: src_addr.port, zone: src_addr.zone + ""}
+    tr.ps.last_rx_ns = now
+    tr.active_path = "direct"
+    tr.direct_ok = true
+    tr.upgrade_count += 1
+    tr.probe_token = ""
+    tr.probe_ping_ns = 0
+    tr.direct_probe_ns = 0
+    tr.rto.last_backoff_ns = 0
+    tr.rto.cur_rto_ns = tr.rto.rto_ns
+    if tr.relay.active {
+        tr.relay_grace_until_ns = now + 2000000000
+    }
+    p2p_tr_retransmit_unacked(tr, sock, ciph, now)
+    if tr.expected_seq > 1 || p2p_tr_sack_mask(tr) != 0 {
+        p2p_tr_send_ack(tr, sock, ciph)
+    }
+}
+
+pub fn p2p_tr_on_data(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers, seq int, payload &string) {
     if seq == tr.expected_seq {
         tr.rx_delivered = tr.rx_delivered + payload
         tr.bytes_in += payload.len
@@ -149,10 +388,10 @@ pub fn p2p_tr_on_data(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCiphe
             tr.ooo.push(P2PRxSlot{seq: seq, data: payload + ""})
         }
     }
-    send_ack_q(pconn, ciph, tr.session + "", tr.expected_seq - 1, p2p_tr_sack_mask(tr), &tr.ps.addr)
+    p2p_tr_send_ack(tr, sock, ciph)
 }
 
-pub fn p2p_tr_on_ack(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCiphers, cum_ack int, sack_pl &string) {
+pub fn p2p_tr_on_ack(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers, cum_ack int, sack_pl &string) {
     $sack_mask := 0
     if sack_pl.len >= 8 {
         sack_mask = read_be64(sack_pl, 0)
@@ -236,7 +475,7 @@ pub fn p2p_tr_on_ack(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCipher
                 kept[i].sack_hits += 1
                 if kept[i].sack_hits >= 3 && (now_rt - kept[i].last_tx_ns) >= min_gap {
                     rpkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_DATA, kept[i].seq, &kept[i].data)
-                    if rpkt.len > 0 { pconn_write_q(pconn, &rpkt, &tr.ps.addr) }
+                    if rpkt.len > 0 { _ := p2p_tr_send_pkt(tr, sock, &rpkt) }
                     kept[i].last_tx_ns = now_rt
                     if kept[i].tries == 1 { kept[i].tries = 2 }
                     kept[i].sack_hits = 0
@@ -261,18 +500,18 @@ pub fn p2p_tr_on_ack(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCipher
     tr.inflight = kept
 }
 
-pub fn p2p_tr_send_fin(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCiphers) {
+pub fn p2p_tr_send_fin(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers) {
     empty := ""
     tr.local_fin = true
     tr.last_fin_tx_ns = time.now()
     for r in 0:5 {
         fin_pkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_FIN, tr.next_seq, &empty)
-        if fin_pkt.len > 0 { pconn_write_q(pconn, &fin_pkt, &tr.ps.addr) }
+        if fin_pkt.len > 0 { _ := p2p_tr_send_pkt(tr, sock, &fin_pkt) }
     }
     tr.last_tx_ns = tr.last_fin_tx_ns
 }
 
-pub fn p2p_tr_flush_tx(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCiphers) bool {
+pub fn p2p_tr_flush_tx(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers) bool {
     if tr.failed { << false }
     $win_lim := tr.cwnd
     if win_lim < 1 { win_lim = 1 }
@@ -286,10 +525,15 @@ pub fn p2p_tr_flush_tx(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCiph
         tr.tx_head += 1
         dpkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_DATA, tr.next_seq, &ch_s)
         if dpkt.len > 0 {
-            pconn.write_to(&dpkt, &tr.ps.addr) or (err) {
-                tr.failed = true
-                tr.fail_reason = "udp_write_failed"
-                << false
+            if !p2p_tr_send_pkt(tr, sock, &dpkt) {
+                now_err := time.now()
+                if tr.active_path == "direct" && p2p_tr_failover_to_relay(tr, sock, ciph, now_err) {
+                    _ := p2p_tr_send_pkt(tr, sock, &dpkt)
+                } else {
+                    tr.failed = true
+                    tr.fail_reason = tr.active_path + "_write_failed"
+                    << false
+                }
             }
             now_tx := time.now()
             tr.bytes_out += ch_s.len
@@ -339,15 +583,21 @@ pub fn p2p_tr_flush_tx(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCiph
         }
         if now - tr.inflight[i].last_tx_ns >= slot_rto {
             if tr.inflight[i].tries >= P2P_MAX_RETRIES {
+                if tr.active_path == "direct" && p2p_tr_failover_to_relay(tr, sock, ciph, now) {
+                    <-
+                }
                 tr.failed = true
                 tr.fail_reason = "retransmit_exceeded"
                 << false
             }
             rpkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_DATA, tr.inflight[i].seq, &tr.inflight[i].data)
             if rpkt.len > 0 {
-                pconn.write_to(&rpkt, &tr.ps.addr) or (err) {
+                if !p2p_tr_send_pkt(tr, sock, &rpkt) {
+                    if tr.active_path == "direct" && p2p_tr_failover_to_relay(tr, sock, ciph, now) {
+                        <-
+                    }
                     tr.failed = true
-                    tr.fail_reason = "udp_write_failed"
+                    tr.fail_reason = tr.active_path + "_write_failed"
                     << false
                 }
             }
@@ -373,16 +623,87 @@ pub fn p2p_tr_flush_tx(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCiph
     if tr.local_fin && !tr.remote_fin && (now - tr.last_fin_tx_ns >= 400000000) {
         empty := ""
         fin_pkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_FIN, tr.next_seq, &empty)
-        if fin_pkt.len > 0 { pconn_write_q(pconn, &fin_pkt, &tr.ps.addr) }
+        if fin_pkt.len > 0 { _ := p2p_tr_send_pkt(tr, sock, &fin_pkt) }
         tr.last_fin_tx_ns = now
         tr.last_tx_ns = now
     }
 
-    if tr.ps.addr.port > 0 && (tr.last_ping_ns == 0 || (now - tr.last_tx_ns >= tr.ping_ns) || (tr.rto.srtt_ns == 0 && now - tr.last_ping_ns >= tr.ping_ns)) {
-        send_ping_q(pconn, ciph, tr.session + "", now, &tr.ps.addr)
+    if (tr.active_path == "relay" || tr.ps.addr.port > 0) && (tr.last_ping_ns == 0 || (now - tr.last_tx_ns >= tr.ping_ns) || (tr.rto.srtt_ns == 0 && now - tr.last_ping_ns >= tr.ping_ns)) {
+        p2p_tr_send_ping(tr, sock, ciph, now, tr.active_path == "relay")
         tr.last_tx_ns = now
         tr.last_ping_ns = now
     }
+
+    // Seamless Direct -> Relay failover on unresponsive UDP path
+    if tr.active_path == "direct" && tr.relay_url.len > 0 {
+        silence := now - tr.ps.last_rx_ns
+        $eff_fo := tr.failover_ns
+        if tr.rto.srtt_ns > 0 && tr.failover_ns >= 2000000000 {
+            $rtt_fo := tr.rto.srtt_ns * 2 + 1000000000
+            if rtt_fo > 6000000000 { rtt_fo = 6000000000 }
+            if rtt_fo > eff_fo { eff_fo = rtt_fo }
+        }
+        $has_unacked := (tr.local_fin && !tr.remote_fin)
+        $max_tries := 0
+        $oldest_unacked_age := 0
+        if tr.local_fin && !tr.remote_fin && tr.last_fin_tx_ns > 0 {
+            oldest_unacked_age = now - tr.last_fin_tx_ns
+        }
+        for ui in 0:tr.inflight.len {
+            if !tr.inflight[ui].acked {
+                has_unacked = true
+                if tr.inflight[ui].tries > max_tries { max_tries = tr.inflight[ui].tries }
+                age := now - tr.inflight[ui].first_tx_ns
+                if age > oldest_unacked_age { oldest_unacked_age = age }
+            }
+        }
+        $should_failover := false
+        if has_unacked && oldest_unacked_age >= eff_fo && max_tries >= 3 {
+            should_failover = true
+        } else if has_unacked && silence >= eff_fo && (max_tries >= 2 || silence >= eff_fo + 400000000) {
+            should_failover = true
+        } else if silence >= eff_fo {
+            if tr.direct_probe_ns <= tr.ps.last_rx_ns {
+                tr.direct_probe_ns = now
+                p2p_tr_send_ping(tr, sock, ciph, now, false)
+                tr.last_tx_ns = now
+            } else if now - tr.direct_probe_ns >= 500000000 {
+                should_failover = true
+            }
+        }
+        if should_failover {
+            _ := p2p_tr_failover_to_relay(tr, sock, ciph, now)
+        }
+    }
+
+    // Seamless Relay -> Direct upgrade probe when direct candidates exist
+    if tr.active_path == "relay" && tr.direct_cands.len > 0 && (tr.failover_hold_until_ns == 0 || now >= tr.failover_hold_until_ns) {
+        if tr.probe_sent_ns == 0 || (now - tr.probe_sent_ns >= tr.probe_ns) {
+            if tr.probe_token.len == 0 {
+                tr.probe_token = tr_rand8()
+            }
+            if tr.probe_token.len >= 8 {
+                tr.probe_sent_ns = now
+                tr.probe_ping_ns = now
+                cpkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_PATH_CHALLENGE, 0, &tr.probe_token)
+                if cpkt.len > 0 {
+                    for ci in 0:tr.direct_cands.len {
+                        _ := p2p_sock_write_to(sock, &cpkt, &tr.direct_cands[ci])
+                    }
+                    if tr.ps.addr.port > 0 {
+                        $seen := false
+                        for ci in 0:tr.direct_cands.len {
+                            if udp_addr_eq(&tr.direct_cands[ci], &tr.ps.addr) { seen = true }
+                        }
+                        if !seen {
+                            _ := p2p_sock_write_to(sock, &cpkt, &tr.ps.addr)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if now - tr.ps.last_rx_ns >= tr.idle_timeout_ns {
         tr.failed = true
         tr.fail_reason = "idle_timeout"
@@ -391,122 +712,353 @@ pub fn p2p_tr_flush_tx(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCiph
     << true
 }
 
-pub fn p2p_tr_poll_udp(tr $&P2PTransport, pconn $&net.PacketConn, ciph $&P2PCiphers, first_wait_ns int, max_pkts int) {
+fn p2p_tr_handle_udp_rx_path(
+    tr $&P2PTransport,
+    sock $&P2PNetSock,
+    ciph $&P2PCiphers,
+    opened &P2PPacket,
+    src_addr &net.UDPAddr
+) bool {
+    now_rx := time.now()
+    if opened.ptype == P2P_PKT_PATH_CHALLENGE {
+        if opened.is_newest && opened.data.len >= 8 && opened.data.len <= 32 {
+            rsp := seal_pkt_q(ciph, tr.session + "", P2P_PKT_PATH_RESPONSE, 0, &opened.data)
+            if rsp.len > 0 { _ := p2p_sock_write_to(sock, &rsp, src_addr) }
+        }
+        << true
+    }
+    if opened.ptype == P2P_PKT_PATH_RESPONSE {
+        if tr.active_path == "relay" && tr.probe_token.len >= 8 && opened.data == tr.probe_token {
+            if tr.probe_ping_ns == 0 || (now_rx - tr.probe_ping_ns) < 2500000000 {
+                p2p_tr_promote_to_direct(tr, sock, ciph, src_addr)
+            }
+        } else if tr.ps.mig_pending && udp_addr_eq(&tr.ps.mig_cand, src_addr) && opened.data == tr.ps.mig_token {
+            tr.ps.addr = net.UDPAddr{ip: tr.ps.mig_cand.ip + "", port: tr.ps.mig_cand.port, zone: tr.ps.mig_cand.zone + ""}
+            tr.ps.mig_pending = false
+            tr.ps.last_rx_ns = now_rx
+            if tr.expected_seq > 1 || p2p_tr_sack_mask(tr) != 0 {
+                p2p_tr_send_ack(tr, sock, ciph)
+            }
+        } else if udp_addr_eq(&tr.ps.addr, src_addr) {
+            tr.ps.last_rx_ns = now_rx
+        }
+        << true
+    }
+    if tr.active_path == "direct" {
+        if udp_addr_eq(&tr.ps.addr, src_addr) {
+            tr.ps.last_rx_ns = now_rx
+            << false
+        }
+        if opened.ptype != P2P_PKT_PUNCH && opened.is_newest && src_addr.port > 0 && src_addr.ip.len > 0 {
+            tr.ps.last_rx_ns = now_rx
+            if !tr.ps.mig_pending || !udp_addr_eq(&tr.ps.mig_cand, src_addr) || (now_rx - tr.ps.mig_sent_ns >= 150000000) {
+                if !tr.ps.mig_pending || !udp_addr_eq(&tr.ps.mig_cand, src_addr) {
+                    tok := rand.read(8) or (err) { << false }
+                    tr.ps.mig_cand = net.UDPAddr{ip: src_addr.ip + "", port: src_addr.port, zone: src_addr.zone + ""}
+                    tr.ps.mig_token = tok
+                    tr.ps.mig_pending = true
+                }
+                tr.ps.mig_sent_ns = now_rx
+                cpkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_PATH_CHALLENGE, 0, &tr.ps.mig_token)
+                if cpkt.len > 0 { _ := p2p_sock_write_to(sock, &cpkt, &tr.ps.mig_cand) }
+            }
+        }
+        << false
+    }
+    // Currently on relay, valid peer UDP packet arrived
+    tr.ps.last_rx_ns = now_rx
+    if opened.ptype == P2P_PKT_PONG && opened.data.len >= 8 && tr.probe_ping_ns > 0 && read_be64(&opened.data, 0) == tr.probe_ping_ns {
+        p2p_tr_promote_to_direct(tr, sock, ciph, src_addr)
+        << true
+    }
+    if opened.is_newest && src_addr.port > 0 && src_addr.ip.len > 0 && (tr.probe_sent_ns == 0 || now_rx - tr.probe_sent_ns >= 150000000) {
+        if tr.probe_token.len == 0 {
+            tr.probe_token = tr_rand8()
+        }
+        if tr.probe_token.len >= 8 {
+            tr.probe_sent_ns = now_rx
+            cpkt := seal_pkt_q(ciph, tr.session + "", P2P_PKT_PATH_CHALLENGE, 0, &tr.probe_token)
+            if cpkt.len > 0 { _ := p2p_sock_write_to(sock, &cpkt, src_addr) }
+        }
+    }
+    << false
+}
+
+fn p2p_tr_dispatch_pkt(
+    tr $&P2PTransport,
+    sock $&P2PNetSock,
+    ciph $&P2PCiphers,
+    opened &P2PPacket,
+    src_addr &net.UDPAddr,
+    from_relay bool
+) {
+    if !from_relay {
+        if p2p_tr_handle_udp_rx_path(tr, sock, ciph, opened, src_addr) {
+            <<
+        }
+    } else {
+        tr.ps.last_rx_ns = time.now()
+        if opened.ptype == P2P_PKT_PATH_CHALLENGE || opened.ptype == P2P_PKT_PATH_RESPONSE {
+            <<
+        }
+    }
+
+    if opened.ptype == P2P_PKT_ACK {
+        p2p_tr_on_ack(tr, sock, ciph, opened.seq, &opened.data)
+    } else if opened.ptype == P2P_PKT_PUNCH {
+        if from_relay || udp_addr_eq(&tr.ps.addr, src_addr) {
+            p2p_tr_send_ack(tr, sock, ciph)
+        }
+    } else if opened.ptype == P2P_PKT_PING {
+        p2p_tr_send_pong_to(tr, sock, ciph, &opened.data, src_addr, from_relay)
+    } else if opened.ptype == P2P_PKT_PONG {
+        if opened.data.len >= 8 {
+            sent_ns := read_be64(&opened.data, 0)
+            if sent_ns > 0 {
+                smp := time.now() - sent_ns
+                rtt := smp / 1000000
+                if rtt >= 0 && rtt < 60000 {
+                    tr.rtt_ms = rtt
+                    rto_on_ack($&tr.rto, smp, 1)
+                }
+            }
+        }
+    } else if opened.ptype == P2P_PKT_DATA {
+        p2p_tr_on_data(tr, sock, ciph, opened.seq, &opened.data)
+    } else if opened.ptype == P2P_PKT_FIN {
+        if tr.fin_seq < 0 || opened.seq > tr.fin_seq {
+            if opened.seq <= 0 {
+                tr.fin_seq = tr.expected_seq
+            } else {
+                tr.fin_seq = opened.seq
+            }
+        }
+        p2p_tr_check_fin_complete(tr)
+        p2p_tr_send_ack(tr, sock, ciph)
+    }
+}
+
+fn p2p_tr_drain_relay_rx(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers, max_pkts int) {
+    if !tr.relay.active { << }
+    for _ri in 0:max_pkts {
+        $got := false
+        $raw := ""
+        select {
+            s := <-tr.relay.rx_ch {
+                raw = s
+                got = true
+            }
+            else {}
+        }
+        if !got { <- }
+        opened := p2p_open_packet(ciph, tr.session + "", &raw)
+        if opened.ok {
+            empty_a := net.UDPAddr{ip: "", port: 0, zone: ""}
+            p2p_tr_dispatch_pkt(tr, sock, ciph, &opened, &empty_a, true)
+        }
+    }
+    select {
+        _ := <-tr.relay.closed_ch {
+            tr.relay.active = false
+            tr.relay_ok = false
+        }
+        else {}
+    }
+}
+
+pub fn p2p_tr_poll(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers, first_wait_ns int, max_pkts int) {
     $limit := max_pkts
     if limit <= 0 { limit = 1 }
+
+    p2p_tr_drain_pending_relay(tr)
+    p2p_tr_drain_relay_rx(tr, sock, ciph, limit)
+
+    if tr.active_path == "direct" && tr.relay.active && tr.relay_grace_until_ns > 0 && time.now() >= tr.relay_grace_until_ns {
+        p2p_relay_close($&tr.relay)
+        tr.relay_ok = false
+        tr.relay_grace_until_ns = 0
+    }
+
     for pkt_i in 0:limit {
         $dl := first_wait_ns
         if pkt_i > 0 { dl = 200000 }
-        pconn_deadline_q(pconn, dl)
-        upkt := read_from_or(pconn, 65535)
+        if tr.relay.active && dl > 2000000 { dl = 2000000 }
+        upkt := p2p_sock_read_from(sock, 65535, dl)
         if upkt.data.len == 0 { <- }
         opened := p2p_open_packet(ciph, tr.session + "", &upkt.data)
         if !opened.ok { -> }
-        ack_mig := tr.expected_seq - 1
-        sm_mig := p2p_tr_sack_mask(tr)
-        sess_copy := tr.session + ""
-        if p2p_handle_rx_path(pconn, ciph, &sess_copy, $&tr.ps, &opened, &upkt.addr, ack_mig, sm_mig) {
-            ->
-        }
-        if opened.ptype == P2P_PKT_ACK {
-            p2p_tr_on_ack(tr, pconn, ciph, opened.seq, &opened.data)
-        } else if opened.ptype == P2P_PKT_PUNCH {
-            if udp_addr_eq(&tr.ps.addr, &upkt.addr) {
-                send_ack_q(pconn, ciph, tr.session + "", tr.expected_seq - 1, p2p_tr_sack_mask(tr), &tr.ps.addr)
-            }
-        } else if opened.ptype == P2P_PKT_PING {
-            send_pong_q(pconn, ciph, tr.session + "", &opened.data, &tr.ps.addr)
-        } else if opened.ptype == P2P_PKT_PONG {
-            if opened.data.len >= 8 {
-                sent_ns := read_be64(&opened.data, 0)
-                if sent_ns > 0 {
-                    smp := time.now() - sent_ns
-                    rtt := smp / 1000000
-                    if rtt >= 0 && rtt < 60000 {
-                        tr.rtt_ms = rtt
-                        rto_on_ack($&tr.rto, smp, 1)
-                    }
-                }
-            }
-        } else if opened.ptype == P2P_PKT_DATA {
-            p2p_tr_on_data(tr, pconn, ciph, opened.seq, &opened.data)
-        } else if opened.ptype == P2P_PKT_FIN {
-            if tr.fin_seq < 0 || opened.seq > tr.fin_seq {
-                if opened.seq <= 0 {
-                    tr.fin_seq = tr.expected_seq
-                } else {
-                    tr.fin_seq = opened.seq
-                }
-            }
-            p2p_tr_check_fin_complete(tr)
-            send_ack_q(pconn, ciph, tr.session + "", tr.expected_seq - 1, p2p_tr_sack_mask(tr), &tr.ps.addr)
+        p2p_tr_dispatch_pkt(tr, sock, ciph, &opened, &upkt.addr, false)
+    }
+
+    if tr.relay.active {
+        p2p_tr_drain_relay_rx(tr, sock, ciph, limit)
+    }
+}
+
+fn p2p_handshake_accept_pkt(
+    tr $&P2PTransport,
+    sock $&P2PNetSock,
+    ciph $&P2PCiphers,
+    session string,
+    opened &P2PPacket,
+    pa &net.UDPAddr,
+    via_relay bool
+) bool {
+    if via_relay {
+        tr.ps = make_peer_state(&net.UDPAddr{ip: "", port: 0, zone: ""}, time.now())
+        tr.active_path = "relay"
+        tr.direct_ok = false
+        tr.relay_ok = true
+    } else {
+        tr.ps = make_peer_state(pa, time.now())
+        tr.active_path = "direct"
+        tr.direct_ok = true
+        if tr.relay.active {
+            tr.relay_grace_until_ns = time.now() + 2000000000
         }
     }
+    if opened.ptype == P2P_PKT_PUNCH {
+        for r in 0:2 {
+            p2p_tr_send_ack(tr, sock, ciph)
+        }
+        << true
+    } else if opened.ptype == P2P_PKT_ACK || opened.ptype == P2P_PKT_PING || opened.ptype == P2P_PKT_PONG {
+        << true
+    } else if opened.ptype == P2P_PKT_DATA {
+        p2p_tr_on_data(tr, sock, ciph, opened.seq, &opened.data)
+        << true
+    } else if opened.ptype == P2P_PKT_FIN {
+        if opened.seq <= 0 {
+            tr.fin_seq = tr.expected_seq
+        } else {
+            tr.fin_seq = opened.seq
+        }
+        p2p_tr_check_fin_complete(tr)
+        p2p_tr_send_ack(tr, sock, ciph)
+        << true
+    }
+    << false
 }
 
 pub fn p2p_punch_handshake(
     opts &CliOpts,
-    pconn $&net.PacketConn,
+    sock $&P2PNetSock,
     ciph $&P2PCiphers,
     session string,
     peer_id string,
     cands &[]net.UDPAddr,
+    relay_url string,
+    agent_id string,
+    priv &rsa.PrivateKey,
     tr $&P2PTransport
 ) bool {
     empty := ""
+    p2p_tr_set_ha(tr, cands, relay_url + "", agent_id + "", priv)
+    if cands.len == 0 && relay_url.len == 0 {
+        p2p_log(opts, "failed", session + "", peer_id + "", "\"reason\":\"punch_timeout\"")
+        << false
+    }
+
     punch_timeout_ns := p2p_env_ms("FATEXT_P2P_PUNCH_TIMEOUT_MS", 10000, 1000, 60000) * 1000000
+    $fallback_ns := p2p_env_ms("FATEXT_P2P_RELAY_FALLBACK_MS", 1500, 50, 30000) * 1000000
+    if cands.len == 0 { fallback_ns = 0 }
+
     t_start_ns := time.now()
     $punch_wait_ns := 50000000
+    $relay_started := false
+    $last_relay_punch_ns := 0
+
     while time.now() - t_start_ns < punch_timeout_ns {
         for i in 0:cands.len {
             punch_pkt := seal_pkt_q(ciph, session + "", P2P_PKT_PUNCH, 0, &empty)
-            if punch_pkt.len > 0 { pconn_write_q(pconn, &punch_pkt, &cands[i]) }
+            if punch_pkt.len > 0 { _ := p2p_sock_write_to(sock, &punch_pkt, &cands[i]) }
         }
+
+        now_r := time.now()
+        if relay_url.len > 0 && !relay_started && (now_r - t_start_ns >= fallback_ns) {
+            relay_started = true
+            tr.relay_pending = true
+            $rem_tmo := punch_timeout_ns - (now_r - t_start_ns)
+            if rem_tmo < 2000000000 { rem_tmo = 2000000000 }
+            tr.relay_ready_ch = chan int{cap: 1}
+            tr.relay = p2p_relay_connect_async(relay_url + "", agent_id + "", tr.relay_priv_pem + "", session + "", peer_id + "", rem_tmo, tr.relay_ready_ch)
+        }
+        p2p_tr_drain_pending_relay(tr)
+        if tr.relay.active && (last_relay_punch_ns == 0 || now_r - last_relay_punch_ns >= 200000000) {
+            last_relay_punch_ns = now_r
+            rpunch := seal_pkt_q(ciph, session + "", P2P_PKT_PUNCH, 0, &empty)
+            if rpunch.len > 0 { _ := p2p_relay_send(&tr.relay, &rpunch) }
+        }
+
         $round_end := time.now() + punch_wait_ns
+        if !relay_started && relay_url.len > 0 {
+            fb_at := t_start_ns + fallback_ns
+            if round_end > fb_at { round_end = fb_at }
+        }
         hard_end := t_start_ns + punch_timeout_ns
         if round_end > hard_end { round_end = hard_end }
+
         while time.now() < round_end {
+            p2p_tr_drain_pending_relay(tr)
+            if tr.relay.active && (last_relay_punch_ns == 0 || time.now() - last_relay_punch_ns >= 200000000) {
+                last_relay_punch_ns = time.now()
+                rpunch := seal_pkt_q(ciph, session + "", P2P_PKT_PUNCH, 0, &empty)
+                if rpunch.len > 0 { _ := p2p_relay_send(&tr.relay, &rpunch) }
+            }
+            if tr.relay.active {
+                for _ri in 0:16 {
+                    $got_r := false
+                    $raw_r := ""
+                    select {
+                        s := <-tr.relay.rx_ch {
+                            raw_r = s
+                            got_r = true
+                        }
+                        else {}
+                    }
+                    if !got_r { <- }
+                    opened_r := p2p_open_packet(ciph, session + "", &raw_r)
+                    if opened_r.ok {
+                        empty_a := net.UDPAddr{ip: "", port: 0, zone: ""}
+                        if p2p_handshake_accept_pkt(tr, sock, ciph, session + "", &opened_r, &empty_a, true) {
+                            << true
+                        }
+                    }
+                }
+            }
+
             $rem := round_end - time.now()
             if rem <= 0 { <- }
-            pconn_deadline_q(pconn, rem)
-            upkt := read_from_or(pconn, 4096)
-            if upkt.data.len == 0 { <- }
-            opened := p2p_open_packet(ciph, session + "", &upkt.data)
-            if opened.ok {
-                pa := net.UDPAddr{ip: upkt.addr.ip + "", port: upkt.addr.port, zone: ""}
-                if opened.ptype == P2P_PKT_PATH_CHALLENGE {
-                    if opened.is_newest && opened.data.len >= 8 && opened.data.len <= 32 {
-                        rsp := seal_pkt_q(ciph, session + "", P2P_PKT_PATH_RESPONSE, 0, &opened.data)
-                        if rsp.len > 0 { pconn_write_q(pconn, &rsp, &pa) }
+            if (tr.relay.active || tr.relay_pending) && rem > 5000000 {
+                rem = 5000000
+            }
+            $upkt := net.UDPPacket{addr: net.UDPAddr{ip: "", port: 0, zone: ""}, data: ""}
+            if cands.len > 0 || sock.has_v6 {
+                upkt = p2p_sock_read_from(sock, 4096, rem)
+            } else {
+                time.sleep(rem)
+            }
+            if upkt.data.len > 0 {
+                opened := p2p_open_packet(ciph, session + "", &upkt.data)
+                if opened.ok {
+                    pa := net.UDPAddr{ip: upkt.addr.ip + "", port: upkt.addr.port, zone: upkt.addr.zone + ""}
+                    if opened.ptype == P2P_PKT_PATH_CHALLENGE {
+                        if opened.is_newest && opened.data.len >= 8 && opened.data.len <= 32 {
+                            rsp := seal_pkt_q(ciph, session + "", P2P_PKT_PATH_RESPONSE, 0, &opened.data)
+                            if rsp.len > 0 { _ := p2p_sock_write_to(sock, &rsp, &pa) }
+                        }
+                        ->
                     }
-                    ->
-                }
-                tr.ps = make_peer_state(&pa, time.now())
-                if opened.ptype == P2P_PKT_PUNCH {
-                    for r in 0:2 {
-                        send_ack_q(pconn, ciph, session + "", 0, 0, &tr.ps.addr)
+                    if p2p_handshake_accept_pkt(tr, sock, ciph, session + "", &opened, &pa, false) {
+                        << true
                     }
-                    << true
-                } else if opened.ptype == P2P_PKT_ACK || opened.ptype == P2P_PKT_PING || opened.ptype == P2P_PKT_PONG {
-                    << true
-                } else if opened.ptype == P2P_PKT_DATA {
-                    p2p_tr_on_data(tr, pconn, ciph, opened.seq, &opened.data)
-                    << true
-                } else if opened.ptype == P2P_PKT_FIN {
-                    if opened.seq <= 0 {
-                        tr.fin_seq = tr.expected_seq
-                    } else {
-                        tr.fin_seq = opened.seq
-                    }
-                    p2p_tr_check_fin_complete(tr)
-                    send_ack_q(pconn, ciph, session + "", tr.expected_seq - 1, p2p_tr_sack_mask(tr), &tr.ps.addr)
-                    << true
                 }
             }
         }
         punch_wait_ns = punch_wait_ns * 2
-        if punch_wait_ns > 800000000 { punch_wait_ns = 800000000 }
+        if punch_wait_ns > 400000000 { punch_wait_ns = 400000000 }
     }
+    p2p_tr_close(tr)
     p2p_log(opts, "failed", session + "", peer_id + "", "\"reason\":\"punch_timeout\"")
     << false
 }

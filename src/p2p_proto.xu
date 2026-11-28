@@ -10,6 +10,7 @@
 #encoding/base64
 #encoding/json
 #net
+#net/url
 #os
 #strconv
 #strings
@@ -97,6 +98,16 @@ pub fn udp_addr_eq(a &net.UDPAddr, b &net.UDPAddr) bool {
     << a.port == b.port && a.ip == b.ip
 }
 
+pub fn p2p_udp_addr_str(addr &net.UDPAddr) string {
+    if addr.port <= 0 || addr.ip.len == 0 { << "" }
+    ip_s := net.ip_string(&addr.ip)
+    is_v6 := addr.ip.len == 16 && net.ip_to4(&addr.ip).len == 0
+    if is_v6 {
+        << "[" + ip_s + "]:" + strconv.itoa(addr.port)
+    }
+    << ip_s + ":" + strconv.itoa(addr.port)
+}
+
 pub struct P2PPeerState {
     pub addr net.UDPAddr
     pub last_rx_ns int
@@ -108,7 +119,7 @@ pub struct P2PPeerState {
 
 pub fn make_peer_state(addr &net.UDPAddr, now_ns int) P2PPeerState {
     << P2PPeerState{
-        addr: net.UDPAddr{ip: addr.ip + "", port: addr.port, zone: ""},
+        addr: net.UDPAddr{ip: addr.ip + "", port: addr.port, zone: addr.zone + ""},
         last_rx_ns: now_ns,
         mig_pending: false,
         mig_cand: net.UDPAddr{ip: "", port: 0, zone: ""},
@@ -436,11 +447,26 @@ pub fn parse_host_port(hp string) []string {
     if strings.has_prefix(&s, "stun:") {
         s = s[5:s.len]
     }
-    $col := -1
-    for i in 0:s.len {
-        if (s[i] & 255) == 58 { col = i }
+    if s.len == 0 { << []string{} }
+    if (s[0] & 255) == 91 {
+        rb := strings.index_of(&s, "]")
+        if rb <= 1 || rb + 2 >= s.len || (s[rb + 1] & 255) != 58 {
+            << []string{}
+        }
+        host := s[1:rb]
+        port_s := s[(rb + 2):s.len]
+        if strings.index_of(&port_s, ":") >= 0 { << []string{} }
+        << [host, port_s]
     }
-    if col <= 0 || col + 1 >= s.len { << []string{} }
+    $col := -1
+    $cnt := 0
+    for i in 0:s.len {
+        if (s[i] & 255) == 58 {
+            col = i
+            cnt += 1
+        }
+    }
+    if cnt != 1 || col <= 0 || col + 1 >= s.len { << []string{} }
     << [s[0:col], s[(col + 1):s.len]]
 }
 
@@ -450,6 +476,9 @@ pub fn udp_addr_from_str(hp string) net.UDPAddr {
         >> errors.new("p2p: invalid host:port: " + hp)
     }
     port := strconv.atoi(&parts[1]) or >>
+    if port <= 0 || port > 65535 {
+        >> errors.new("p2p: invalid port in " + hp)
+    }
     $ip := net.parse_ip(&parts[0])
     if ip.len == 0 {
         ips := net.lookup_ip(parts[0] + "") or >>
@@ -468,14 +497,80 @@ pub fn udp_addr_from_str(hp string) net.UDPAddr {
     << net.UDPAddr{ip: ip, port: port, zone: ""}
 }
 
+fn parse_stun_binding_resp(d &string, expected_tx &string) string {
+    if d.len < 20 { << "" }
+    if (d[0] & 255) != 1 || (d[1] & 255) != 1 { << "" }
+    if (d[4] & 255) != 33 || (d[5] & 255) != 18 || (d[6] & 255) != 164 || (d[7] & 255) != 66 { << "" }
+    if expected_tx.len != 12 { << "" }
+    for ti in 0:12 {
+        if (d[8 + ti] & 255) != (expected_tx[ti] & 255) {
+            << ""
+        }
+    }
+    $fallback := ""
+    $off := 20
+    while off + 4 <= d.len {
+        atype := ((d[off] & 255) << 8) | (d[off + 1] & 255)
+        alen := ((d[off + 2] & 255) << 8) | (d[off + 3] & 255)
+        off += 4
+        if off + alen > d.len { <- }
+        if (atype == 32 || atype == 1) && alen >= 8 {
+            fam := d[off + 1] & 255
+            if fam == 1 {
+                $xport := ((d[off + 2] & 255) << 8) | (d[off + 3] & 255)
+                $b0 := d[off + 4] & 255
+                $b1 := d[off + 5] & 255
+                $b2 := d[off + 6] & 255
+                $b3 := d[off + 7] & 255
+                if atype == 32 {
+                    xport = xport ^ 8466
+                    b0 = b0 ^ 33
+                    b1 = b1 ^ 18
+                    b2 = b2 ^ 164
+                    b3 = b3 ^ 66
+                }
+                addr_s := strconv.itoa(b0) + "." + strconv.itoa(b1) + "." + strconv.itoa(b2) + "." + strconv.itoa(b3) + ":" + strconv.itoa(xport)
+                if atype == 32 { << addr_s }
+                if fallback.len == 0 { fallback = addr_s }
+            } else if fam == 2 && alen >= 20 {
+                $xport := ((d[off + 2] & 255) << 8) | (d[off + 3] & 255)
+                if atype == 32 { xport = xport ^ 8466 }
+                $ip6 := ""
+                for k in 0:16 {
+                    $b := d[off + 4 + k] & 255
+                    if atype == 32 {
+                        if k < 4 {
+                            b = b ^ (d[4 + k] & 255)
+                        } else {
+                            b = b ^ (expected_tx[k - 4] & 255)
+                        }
+                    }
+                    ip6.push_byte(b)
+                }
+                addr_s := "[" + net.ip_string(&ip6) + "]:" + strconv.itoa(xport)
+                if atype == 32 { << addr_s }
+                if fallback.len == 0 { fallback = addr_s }
+            }
+        }
+        $pad := alen % 4
+        if pad != 0 { pad = 4 - pad }
+        off = off + alen + pad
+    }
+    << fallback
+}
+
+fn build_stun_binding_req(tx &string) string {
+    // RFC 5389 Binding Request: type=0x0001, len=0x0000, magic=0x2112A442, 12-byte txid
+    $req := [0, 1, 0, 0, 33, 18, 164, 66]
+    for i in 0:12 { req.push(tx[i] & 255) }
+    << string_from_bytes(req)
+}
+
 fn stun_discover_one(pconn $&net.PacketConn, stun_hp string) string {
     raddr := udp_addr_from_str(stun_hp) or (err) { << "" }
     for attempt in 0:2 {
         tx := rand.read(12) or (err) { << "" }
-        // RFC 5389 Binding Request: type=0x0001, len=0x0000, magic=0x2112A442, 12-byte txid
-        $req := [0, 1, 0, 0, 33, 18, 164, 66]
-        for i in 0:12 { req.push(tx[i] & 255) }
-        pkt := string_from_bytes(req)
+        pkt := build_stun_binding_req(&tx)
         _ := pconn.write_to(&pkt, &raddr) or (err) {
             pconn_deadline_q(pconn, 0)
             << ""
@@ -487,45 +582,187 @@ fn stun_discover_one(pconn $&net.PacketConn, stun_hp string) string {
             pconn_deadline_q(pconn, rem)
             resp := pconn.read_from(2048) or (err) { <- }
             d := resp.data + ""
-            if d.len < 20 { -> }
-            if (d[0] & 255) != 1 || (d[1] & 255) != 1 { -> }
-            if (d[4] & 255) != 33 || (d[5] & 255) != 18 || (d[6] & 255) != 164 || (d[7] & 255) != 66 { -> }
-            $tx_ok := true
-            for ti in 0:12 {
-                if (d[8 + ti] & 255) != (tx[ti] & 255) {
-                    tx_ok = false
-                    <-
+            mapped := parse_stun_binding_resp(&d, &tx)
+            if mapped.len > 0 {
+                pconn_deadline_q(pconn, 0)
+                << mapped
+            }
+        }
+    }
+    pconn_deadline_q(pconn, 0)
+    << ""
+}
+
+fn stun_resolve_worker(idx int, hp string, res_ch chan string) {
+    addr := udp_addr_from_str(hp + "") or (err) {
+        msg := strconv.itoa(idx) + "|0"
+        select {
+            res_ch <- msg {}
+            else {}
+        }
+        <<
+    }
+    msg := strconv.itoa(idx) + "|1|" + net.ip_string(&addr.ip) + "|" + strconv.itoa(addr.port)
+    select {
+        res_ch <- msg {}
+        else {}
+    }
+}
+
+pub fn stun_discover_concurrent(pconn $&net.PacketConn, stun_spec string) string {
+    trimmed := strings.trim_space(&stun_spec)
+    if trimmed.len == 0 || trimmed == "none" { << "" }
+    raw_parts := strings.split(&trimmed, ",")
+    $specs := []string{}
+    for i in 0:raw_parts.len {
+        hp := strings.trim_space(&raw_parts[i])
+        if hp.len == 0 || hp == "none" { -> }
+        specs.push(hp + "")
+        if specs.len >= 8 { <- }
+    }
+    if specs.len == 0 { << "" }
+    if specs.len == 1 {
+        << stun_discover_one(pconn, specs[0] + "")
+    }
+
+    res_ch := chan string{cap: 16}
+    $addrs := []net.UDPAddr{}
+    $resolved := []bool{}
+    $txids := []string{}
+    $sent_att := []int{}
+    $dns_idxs := []int{}
+    $any_lit := false
+
+    for i in 0:specs.len {
+        tx := rand.read(12) or (err) { << "" }
+        txids.push(tx)
+        sent_att.push(0)
+        parts := parse_host_port(specs[i] + "")
+        $fast_ip := ""
+        $fast_port := 0
+        if parts.len == 2 {
+            port := atoi_or_0(&parts[1])
+            if port > 0 && port <= 65535 {
+                ip := net.parse_ip(&parts[0])
+                if ip.len == 4 || ip.len == 16 {
+                    fast_ip = ip + ""
+                    fast_port = port
                 }
             }
-            if !tx_ok { -> }
-            $off := 20
-            while off + 4 <= d.len {
-                atype := ((d[off] & 255) << 8) | (d[off + 1] & 255)
-                alen := ((d[off + 2] & 255) << 8) | (d[off + 3] & 255)
-                off += 4
-                if off + alen > d.len { <- }
-                if (atype == 32 || atype == 1) && alen >= 8 {
-                    fam := d[off + 1] & 255
-                    if fam == 1 {
-                        $xport := ((d[off + 2] & 255) << 8) | (d[off + 3] & 255)
-                        $b0 := d[off + 4] & 255
-                        $b1 := d[off + 5] & 255
-                        $b2 := d[off + 6] & 255
-                        $b3 := d[off + 7] & 255
-                        if atype == 32 {
-                            xport = xport ^ 8466
-                            b0 = b0 ^ 33
-                            b1 = b1 ^ 18
-                            b2 = b2 ^ 164
-                            b3 = b3 ^ 66
+        }
+        if fast_ip.len > 0 && fast_port > 0 {
+            addrs.push(net.UDPAddr{ip: fast_ip + "", port: fast_port, zone: ""})
+            resolved.push(true)
+            any_lit = true
+        } else {
+            addrs.push(net.UDPAddr{ip: "", port: 0, zone: ""})
+            resolved.push(false)
+            dns_idxs.push(i)
+        }
+    }
+
+    if any_lit {
+        for i in 0:specs.len {
+            if resolved[i] {
+                sent_att[i] = 1
+                pkt := build_stun_binding_req(&txids[i])
+                pconn_write_q(pconn, &pkt, &addrs[i])
+            }
+        }
+        fast_deadline := time.now() + 250000000
+        while time.now() < fast_deadline {
+            $rem_f := fast_deadline - time.now()
+            if rem_f <= 0 { <- }
+            pconn_deadline_q(pconn, rem_f)
+            resp := pconn.read_from(2048) or (err) { <- }
+            d := resp.data + ""
+            if d.len >= 20 {
+                for i in 0:specs.len {
+                    if resolved[i] {
+                        mapped := parse_stun_binding_resp(&d, &txids[i])
+                        if mapped.len > 0 {
+                            pconn_deadline_q(pconn, 0)
+                            << mapped
                         }
-                        pconn_deadline_q(pconn, 0)
-                        << strconv.itoa(b0) + "." + strconv.itoa(b1) + "." + strconv.itoa(b2) + "." + strconv.itoa(b3) + ":" + strconv.itoa(xport)
                     }
                 }
-                $pad := alen % 4
-                if pad != 0 { pad = 4 - pad }
-                off = off + alen + pad
+            }
+        }
+        pconn_deadline_q(pconn, 0)
+    }
+
+    $pending_dns := dns_idxs.len
+    for di in 0:dns_idxs.len {
+        idx := dns_idxs[di]
+        xu stun_resolve_worker(idx, specs[idx] + "", res_ch)
+    }
+
+    for attempt in 0:2 {
+        att_num := attempt + 1
+        deadline := time.now() + 600000000
+        while time.now() < deadline {
+            while pending_dns > 0 {
+                $got_dns := false
+                $rmsg := ""
+                select {
+                    s := <-res_ch {
+                        rmsg = s
+                        got_dns = true
+                    }
+                    else {}
+                }
+                if !got_dns { <- }
+                pending_dns -= 1
+                flds := strings.split(&rmsg, "|")
+                if flds.len >= 4 && flds[1] == "1" {
+                    ridx := atoi_or_0(&flds[0])
+                    rip := net.parse_ip(&flds[2])
+                    rport := atoi_or_0(&flds[3])
+                    if ridx >= 0 && ridx < addrs.len && (rip.len == 4 || rip.len == 16) && rport > 0 {
+                        addrs[ridx] = net.UDPAddr{ip: rip, port: rport, zone: ""}
+                        resolved[ridx] = true
+                    }
+                }
+            }
+
+            $any_resolved := false
+            for i in 0:specs.len {
+                if resolved[i] {
+                    any_resolved = true
+                    if sent_att[i] < att_num {
+                        sent_att[i] = att_num
+                        pkt := build_stun_binding_req(&txids[i])
+                        pconn_write_q(pconn, &pkt, &addrs[i])
+                    }
+                }
+            }
+
+            $rem := deadline - time.now()
+            if rem <= 0 { <- }
+            if !any_resolved {
+                if pending_dns <= 0 { <- }
+                $sl := 15000000
+                if rem < sl { sl = rem }
+                time.sleep(sl)
+                ->
+            }
+
+            $wait_slice := rem
+            if pending_dns > 0 && wait_slice > 100000000 {
+                wait_slice = 100000000
+            }
+            pconn_deadline_q(pconn, wait_slice)
+            resp := pconn.read_from(2048) or (err) { -> }
+            d := resp.data + ""
+            if d.len < 20 { -> }
+            for i in 0:specs.len {
+                if resolved[i] {
+                    mapped := parse_stun_binding_resp(&d, &txids[i])
+                    if mapped.len > 0 {
+                        pconn_deadline_q(pconn, 0)
+                        << mapped
+                    }
+                }
             }
         }
     }
@@ -544,6 +781,121 @@ pub fn stun_discover(pconn $&net.PacketConn, stun_spec string) string {
         if mapped.len > 0 { << mapped }
     }
     << ""
+}
+
+pub struct P2PDiscovery {
+    pub stun_servers []string
+    pub relay_urls []string
+}
+
+fn push_unique_str(out $&[]string, val string) {
+    for i in 0:out.len {
+        if out[i] == val { << }
+    }
+    out.push(val)
+}
+
+fn normalize_discovered_relay(raw string, api_base string) string {
+    s := strings.trim_space(&raw)
+    if s.len == 0 { << "" }
+    if strings.has_prefix(&s, "/") {
+        base := strings.trim_right(&strings.trim_space(&api_base), "/")
+        low := strings.to_lower(&base)
+        if strings.has_prefix(&low, "https://") && base.len > 8 {
+            << "wss://" + base[8:base.len] + s
+        }
+        if strings.has_prefix(&low, "http://") && base.len > 7 {
+            << "ws://" + base[7:base.len] + s
+        }
+        << ""
+    }
+    $u := url.new_url()
+    u.parse(s + "") or (err) { << "" }
+    sc := strings.to_lower(&u.scheme())
+    if (sc == "ws" || sc == "wss") && u.has_auth && u.host().len > 0 {
+        << s + ""
+    }
+    << ""
+}
+
+fn default_stun_servers() []string {
+    << ["stun.cloudflare.com:3478", "stun.l.google.com:19302"]
+}
+
+fn default_relay_urls(base string) []string {
+    def_relay := p2p_relay_url_from_api(base + "")
+    $out := []string{}
+    if def_relay.len > 0 { out.push(def_relay + "") }
+    << out
+}
+
+pub fn discover_p2p_config(api_base string, timeout_sec int) P2PDiscovery {
+    base := strings.trim_right(&strings.trim_space(&api_base), "/")
+    if base.len == 0 {
+        << P2PDiscovery{stun_servers: default_stun_servers(), relay_urls: default_relay_urls(base + "")}
+    }
+    $tmo := timeout_sec
+    if tmo <= 0 { tmo = 3 }
+    empty := ""
+    r := api_call_anon(base + "", tmo, "GET", "/.well-known/fatext.json", &empty, "")
+    if !r.ok {
+        << P2PDiscovery{stun_servers: default_stun_servers(), relay_urls: default_relay_urls(base + "")}
+    }
+    doc := json.parse(&r.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << P2PDiscovery{stun_servers: default_stun_servers(), relay_urls: default_relay_urls(base + "")}
+    }
+    rt := doc.root()
+    if !doc.has(rt, "p2p") {
+        << P2PDiscovery{stun_servers: default_stun_servers(), relay_urls: default_relay_urls(base + "")}
+    }
+    pn := doc.get(rt, "p2p")
+    if !doc.is_dict(pn) {
+        << P2PDiscovery{stun_servers: default_stun_servers(), relay_urls: default_relay_urls(base + "")}
+    }
+
+    $stuns := []string{}
+    if doc.has(pn, "stun") {
+        sn := doc.get(pn, "stun")
+        if doc.is_list(sn) {
+            for i in 0:doc.count(sn) {
+                $sv := strings.trim_space(&json_str_or(&doc, doc.at(sn, i), ""))
+                $slow := strings.to_lower(&sv)
+                if strings.has_prefix(&slow, "stun:") { sv = sv[5:sv.len] }
+                if sv.len > 0 && sv != "none" { push_unique_str($&stuns, sv + "") }
+            }
+        } else if doc.is_string(sn) {
+            raw_s := json_str_or(&doc, sn, "")
+            parts := strings.split(&raw_s, ",")
+            for i in 0:parts.len {
+                $sv := strings.trim_space(&parts[i])
+                $slow := strings.to_lower(&sv)
+                if strings.has_prefix(&slow, "stun:") { sv = sv[5:sv.len] }
+                if sv.len > 0 && sv != "none" { push_unique_str($&stuns, sv + "") }
+            }
+        }
+    }
+    if stuns.len == 0 { stuns = default_stun_servers() }
+
+    $relays := []string{}
+    has_relay_ws := doc.has(pn, "relay_ws")
+    if has_relay_ws {
+        rn := doc.get(pn, "relay_ws")
+        if doc.is_list(rn) {
+            for i in 0:doc.count(rn) {
+                raw_r := json_str_or(&doc, doc.at(rn, i), "")
+                norm := normalize_discovered_relay(raw_r + "", base + "")
+                if norm.len > 0 { push_unique_str($&relays, norm + "") }
+            }
+        } else if doc.is_string(rn) {
+            raw_r := json_str_or(&doc, rn, "")
+            norm := normalize_discovered_relay(raw_r + "", base + "")
+            if norm.len > 0 { push_unique_str($&relays, norm + "") }
+        }
+    } else {
+        relays = default_relay_urls(base + "")
+    }
+    << P2PDiscovery{stun_servers: stuns, relay_urls: relays}
 }
 
 pub fn local_port_of(pconn &net.PacketConn) int {
@@ -580,6 +932,152 @@ pub fn discover_lan_ips() []string {
     << out
 }
 
+pub fn discover_global_ipv6s() []string {
+    $out := []string{}
+    addrs := net.interface_addrs() or (err) { << out }
+    for i in 0:addrs.len {
+        a := addrs[i] + ""
+        $host := a
+        sl := strings.index_of(&host, "/")
+        if sl >= 0 { host = host[0:sl] }
+        pct := strings.index_of(&host, "%")
+        if pct >= 0 { host = host[0:pct] }
+        ip := net.parse_ip(&host)
+        if ip.len != 16 { -> }
+        if net.ip_to4(&ip).len == 4 { -> }
+        if !net.ip_is_global_unicast(&ip) || net.ip_is_private(&ip) { -> }
+        canon := net.ip_string(&ip)
+        $dup := false
+        for j in 0:out.len {
+            if out[j] == canon { dup = true }
+        }
+        if !dup {
+            out.push(canon)
+            if out.len >= 4 { <- }
+        }
+    }
+    << out
+}
+
+pub struct P2PNetSock {
+    pub v4 net.PacketConn
+    pub has_v6 bool
+    pub v6 net.PacketConn
+}
+
+fn open_closed_dummy_pconn() net.PacketConn {
+    $d := net.listen_packet("udp4", "127.0.0.1:0") or >>
+    pconn_close_q($&d)
+    << d
+}
+
+pub fn p2p_open_net_sock() P2PNetSock {
+    $v4 := net.listen_packet("udp4", "0.0.0.0:0") or >>
+    $v6 := net.listen_packet("udp6", "[::]:0") or (err) {
+        dummy := open_closed_dummy_pconn() or (e2) {
+            pconn_close_q($&v4)
+            >> err
+        }
+        << P2PNetSock{v4: v4, has_v6: false, v6: dummy}
+    }
+    $has_v6 := true
+    if local_port_of(&v6) <= 0 {
+        pconn_close_q($&v6)
+        has_v6 = false
+    }
+    << P2PNetSock{v4: v4, has_v6: has_v6, v6: v6}
+}
+
+pub fn p2p_close_net_sock(sock $&P2PNetSock) {
+    pconn_close_q($&sock.v4)
+    pconn_close_q($&sock.v6)
+    sock.has_v6 = false
+}
+
+pub fn p2p_sock_local_port4(sock &P2PNetSock) int {
+    << local_port_of(&sock.v4)
+}
+
+pub fn p2p_sock_local_port6(sock &P2PNetSock) int {
+    if !sock.has_v6 { << 0 }
+    << local_port_of(&sock.v6)
+}
+
+pub fn p2p_sock_write_to(sock $&P2PNetSock, data &string, addr &net.UDPAddr) int {
+    if addr.port <= 0 || addr.ip.len == 0 { << -1 }
+    is_v6 := addr.ip.len == 16 && net.ip_to4(&addr.ip).len == 0
+    if is_v6 {
+        if !sock.has_v6 { << -1 }
+        << sock.v6.write_to(data, addr) or (err) { << -1 }
+    }
+    << sock.v4.write_to(data, addr) or (err) { << -1 }
+}
+
+fn sock_read_one(pconn $&net.PacketConn, max int) net.UDPPacket {
+    << pconn.read_from(max) or (err) {
+        msg := err.msg()
+        $p := 0
+        if strings.contains(&msg, "closed") { p = -1 }
+        << net.UDPPacket{addr: net.UDPAddr{ip: "", port: p, zone: ""}, data: ""}
+    }
+}
+
+pub fn p2p_sock_read_from(sock $&P2PNetSock, max int, wait_ns int) net.UDPPacket {
+    empty := net.UDPPacket{addr: net.UDPAddr{ip: "", port: 0, zone: ""}, data: ""}
+    if !sock.has_v6 {
+        pconn_deadline_q($&sock.v4, wait_ns)
+        pkt := read_from_or($&sock.v4, max)
+        pconn_deadline_q($&sock.v4, 0)
+        << pkt
+    }
+    bounded := wait_ns > 0
+    $deadline := 0
+    if bounded {
+        deadline = time.now() + wait_ns
+    }
+    $turn := 0
+    while true {
+        $slice := 2000000
+        if bounded {
+            $rem := deadline - time.now()
+            if turn >= 2 && rem <= 0 { <- }
+            if rem <= 0 {
+                slice = 100000
+            } else if turn == 0 && rem <= 2000000 {
+                slice = rem / 2
+                if slice < 100000 { slice = 100000 }
+            } else if rem < slice {
+                slice = rem
+                if slice < 100000 { slice = 100000 }
+            }
+        }
+        $closed_err := false
+        if (turn & 1) == 0 {
+            pconn_deadline_q($&sock.v4, slice)
+            pkt := sock_read_one($&sock.v4, max)
+            if pkt.data.len > 0 {
+                pconn_deadline_q($&sock.v4, 0)
+                << pkt
+            }
+            if pkt.addr.port < 0 { closed_err = true }
+        } else {
+            pconn_deadline_q($&sock.v6, slice)
+            pkt := sock_read_one($&sock.v6, max)
+            if pkt.data.len > 0 {
+                pconn_deadline_q($&sock.v6, 0)
+                << pkt
+            }
+            if pkt.addr.port < 0 { closed_err = true }
+        }
+        if closed_err && !bounded { <- }
+        turn += 1
+        if bounded && turn >= 2 && time.now() >= deadline { <- }
+    }
+    pconn_deadline_q($&sock.v4, 0)
+    pconn_deadline_q($&sock.v6, 0)
+    << empty
+}
+
 pub fn build_candidates_json(lport int, srflx string, include_host bool) string {
     $cands := []string{}
     if srflx.len > 0 {
@@ -596,6 +1094,97 @@ pub fn build_candidates_json(lport int, srflx string, include_host bool) string 
     << "[" + strings.join(cands, ",") + "]"
 }
 
+pub fn build_candidates_json_dual(lport4 int, lport6 int, srflx string, include_host bool) string {
+    fam_raw := strings.to_lower(&strings.trim_space(&os.getenv("FATEXT_P2P_FAMILY")))
+    allow_v4 := (fam_raw != "ipv6" && fam_raw != "v6")
+    allow_v6 := (fam_raw != "ipv4" && fam_raw != "v4")
+    $cands := []string{}
+    if srflx.len > 0 && allow_v4 {
+        cands.push("{\"t\":\"srflx\",\"a\":" + json.quote(&srflx) + "}")
+    }
+    if include_host {
+        if allow_v4 && lport4 > 0 {
+            lan := discover_lan_ips()
+            for i in 0:lan.len {
+                hp := lan[i] + ":" + strconv.itoa(lport4)
+                cands.push("{\"t\":\"host\",\"a\":" + json.quote(&hp) + "}")
+            }
+        }
+        if allow_v6 && lport6 > 0 {
+            v6s := discover_global_ipv6s()
+            for i in 0:v6s.len {
+                hp6 := "[" + v6s[i] + "]:" + strconv.itoa(lport6)
+                cands.push("{\"t\":\"host\",\"a\":" + json.quote(&hp6) + "}")
+            }
+        }
+        if allow_v4 && lport4 > 0 {
+            cands.push("{\"t\":\"host\",\"a\":\"127.0.0.1:" + strconv.itoa(lport4) + "\"}")
+        }
+        if allow_v6 && lport6 > 0 {
+            cands.push("{\"t\":\"host\",\"a\":\"[::1]:" + strconv.itoa(lport6) + "\"}")
+        }
+    }
+    << "[" + strings.join(cands, ",") + "]"
+}
+
+pub struct P2PEndpointCfg {
+    pub stun_spec string
+    pub relay_urls []string
+}
+
+pub fn resolve_p2p_endpoint_cfg(api_base string, timeout_sec int, stun_arg string, relay_arg string) P2PEndpointCfg {
+    stun_s := strings.trim_space(&stun_arg)
+    stun_low := strings.to_lower(&stun_s)
+    relay_s := strings.trim_space(&relay_arg)
+    relay_low := strings.to_lower(&relay_s)
+
+    stun_auto := (stun_s.len == 0 || stun_low == "auto")
+    relay_auto := (relay_s.len == 0 || relay_low == "auto")
+    $disc := P2PDiscovery{stun_servers: []string{}, relay_urls: []string{}}
+    if stun_auto || relay_auto {
+        disc = discover_p2p_config(api_base + "", timeout_sec)
+    }
+
+    $out_stun := stun_s + ""
+    if stun_auto {
+        out_stun = join_ref(&disc.stun_servers, ",")
+    }
+    out_relays := p2p_parse_relay_list(relay_s + "", &disc.relay_urls, api_base + "")
+    << P2PEndpointCfg{stun_spec: out_stun, relay_urls: out_relays}
+}
+
+pub fn p2p_relays_json(relays &[]string) string {
+    $items := []string{}
+    for i in 0:relays.len {
+        items.push(json.quote(&relays[i]))
+    }
+    << "[" + strings.join(items, ",") + "]"
+}
+
+pub fn p2p_extract_relay_urls(doc &json.Doc, arr_node int) []string {
+    $out := []string{}
+    if !doc.is_list(arr_node) { << out }
+    for i in 0:doc.count(arr_node) {
+        if out.len >= 8 { <- }
+        el := doc.at(arr_node, i)
+        if doc.is_string(el) {
+            u := strings.trim_space(&json_str_or(doc, el, ""))
+            if u.len > 0 {
+                parsed := p2p_parse_relay_list(u + "", &[]string{}, "")
+                if parsed.len == 1 {
+                    push_unique_str($&out, parsed[0] + "")
+                }
+            }
+        }
+    }
+    << out
+}
+
+pub fn p2p_select_common_relay(mine &[]string, peer &[]string) string {
+    if mine.len == 0 || peer.len == 0 { << "" }
+    << p2p_select_relay_url(mine, peer)
+}
+
 pub fn udp_addr_from_literal(hp string) net.UDPAddr {
     parts := parse_host_port(hp + "")
     if parts.len != 2 {
@@ -606,13 +1195,26 @@ pub fn udp_addr_from_literal(hp string) net.UDPAddr {
         >> errors.new("p2p: invalid candidate port")
     }
     ip := net.parse_ip(&parts[0])
-    if ip.len != 4 {
-        >> errors.new("p2p: candidate must be IPv4 literal")
+    if ip.len == 4 {
+        if (ip[0] & 255) == 0 && (ip[1] & 255) == 0 && (ip[2] & 255) == 0 && (ip[3] & 255) == 0 {
+            >> errors.new("p2p: zero candidate IP not allowed")
+        }
+        << net.UDPAddr{ip: ip, port: port, zone: ""}
     }
-    if (ip[0] & 255) == 0 && (ip[1] & 255) == 0 && (ip[2] & 255) == 0 && (ip[3] & 255) == 0 {
-        >> errors.new("p2p: zero candidate IP not allowed")
+    if ip.len == 16 {
+        v4 := net.ip_to4(&ip)
+        if v4.len == 4 {
+            if (v4[0] & 255) == 0 && (v4[1] & 255) == 0 && (v4[2] & 255) == 0 && (v4[3] & 255) == 0 {
+                >> errors.new("p2p: zero candidate IP not allowed")
+            }
+            << net.UDPAddr{ip: v4, port: port, zone: ""}
+        }
+        if net.ip_is_unspecified(&ip) || net.ip_is_multicast(&ip) {
+            >> errors.new("p2p: invalid IPv6 candidate")
+        }
+        << net.UDPAddr{ip: ip, port: port, zone: ""}
     }
-    << net.UDPAddr{ip: ip, port: port, zone: ""}
+    >> errors.new("p2p: candidate must be IPv4 or bracketed IPv6 literal")
 }
 
 pub fn extract_candidate_addrs(doc &json.Doc, arr_node int) []net.UDPAddr {

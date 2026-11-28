@@ -150,20 +150,26 @@ fn find_matched_totp_step(tcfg &TotpConfig, sec_raw &string, ecdh_raw &string, p
 
 pub fn cmd_ctl_pair(opts &CliOpts, args []string) int {
     $fs := flag.new_set("ctl pair")
+    fs.define_string("suffix", "", "optional lowercase alphanumeric sub-agent suffix (1..24 chars)")
     fs.define_string("label", "", "credential label")
     fs.define_string("scopes", "all", "comma-separated capability scopes or all")
     fs.define_string("ttl", "30d", "credential lifetime (e.g. 30d, 12h)")
     fs.define_int("timeout", 300, "pairing session lifetime in seconds (30..600)")
     fs.define_bool("no-show-code", false, "do not display live 2FA code on controller terminal")
-    pr := parse_flags(opts, $&fs, args, false, "usage: fatext ctl pair [--label ...] [--scopes all|csv] [--ttl 30d] [--timeout 300] [--no-show-code]")
+    pr := parse_flags(opts, $&fs, args, false, "usage: fatext ctl pair [--suffix <name>] [--label ...] [--scopes all|csv] [--ttl 30d] [--timeout 300] [--no-show-code]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
 
+    suffix := fs.get_string("suffix")
     lbl := fs.get_string("label")
     scopes_in := fs.get_string("scopes")
     ttl_s := fs.get_string("ttl")
     pair_timeout := fs.get_int("timeout")
     no_show := fs.get_bool("no-show-code")
+
+    if fs.is_set("suffix") && !is_valid_agent_suffix(suffix + "") {
+        << emit_err(opts, "ERR_USAGE", 0, "invalid --suffix (must be 1..24 lowercase [a-z0-9] chars): " + suffix, 0, EXIT_USAGE)
+    }
 
     if pair_timeout < 30 || pair_timeout > 600 {
         << emit_err(opts, "ERR_USAGE", 0, "--timeout must be between 30 and 600 seconds", 0, EXIT_USAGE)
@@ -328,7 +334,7 @@ pub fn cmd_ctl_pair(opts &CliOpts, args []string) int {
                 if ttl > 0 { exp = iat + ttl }
                 ul := new_ulid() or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
                 cid := "cred_" + ul
-                canon_pl := cli_canon_enrollment(cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
+                canon_pl := cli_canon_enrollment(suffix + "", cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
                 csig := sign_pss_message(&priv, &canon_pl) or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
                 voucher := "{\"payload\":" + canon_pl + ",\"controller_sig\":" + json.quote(&csig) + "}\n"
 
@@ -345,12 +351,22 @@ pub fn cmd_ctl_pair(opts &CliOpts, args []string) int {
                 if !dr.ok { << handle_api_fail(opts, &dr) }
 
                 if opts.json_mode {
+                    $sfx_part := ""
+                    if suffix.len > 0 {
+                        target_aid := cfg.agent_id + "_" + suffix
+                        sfx_part = ",\"agent_suffix\":" + json.quote(&suffix) + ",\"agent_id\":" + json.quote(&target_aid)
+                    }
                     emit_stdout_line("{\"event\":\"delivered\",\"ok\":true,\"pair_id\":" + json.quote(&pair_id) +
                         ",\"controller_id\":" + json.quote(&cfg.agent_id) +
                         ",\"cred_id\":" + json.quote(&cid) +
+                        sfx_part +
                         ",\"expires_at\":" + strconv.itoa(exp) + "}")
                 } else {
-                    emit_stdout_line("delivered encrypted enrollment credential " + cid + " via " + pair_id)
+                    if suffix.len > 0 {
+                        emit_stdout_line("delivered encrypted enrollment credential " + cid + " for " + cfg.agent_id + "_" + suffix + " via " + pair_id)
+                    } else {
+                        emit_stdout_line("delivered encrypted enrollment credential " + cid + " via " + pair_id)
+                    }
                 }
                 << EXIT_OK
             }
@@ -393,7 +409,7 @@ pub fn pair_fetch_enrollment_voucher(opts &CliOpts, api_base string, pair_id str
     c_xpub_b64 := json_has_str(&idoc, irt, "c_xpub", "")
     c_xpub_sig := json_has_str(&idoc, irt, "c_xpub_sig", "")
     exp := json_has_int(&idoc, irt, "expires_at", 0)
-    if !is_valid_agent_id(ctrl_id + "") || c_xpub_b64.len == 0 || c_xpub_sig.len == 0 {
+    if !is_valid_root_agent_id(ctrl_id + "") || c_xpub_b64.len == 0 || c_xpub_sig.len == 0 {
         << pv_fail(EXIT_ERR, "ERR_ERR", "incomplete pairing info from server")
     }
     if expected_ctrl.len > 0 && ctrl_id != expected_ctrl {
@@ -502,6 +518,13 @@ pub fn pair_fetch_enrollment_voucher(opts &CliOpts, api_base string, pair_id str
         if pl_kind != "enrollment" || pl_ctrl != ctrl_id || !is_valid_cred_id(pl_cid + "") {
             << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", "decrypted voucher metadata mismatch")
         }
+        $pl_suffix := ""
+        if cdoc.has(pl, "agent_suffix") && !cdoc.is_null(cdoc.get(pl, "agent_suffix")) {
+            pl_suffix = json_str_or(&cdoc, cdoc.get(pl, "agent_suffix"), "")
+            if !is_valid_agent_suffix(pl_suffix + "") {
+                << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", "decrypted voucher has invalid agent_suffix")
+            }
+        }
         $scopes := []string{}
         if cdoc.has(pl, "scopes") && cdoc.is_list(cdoc.get(pl, "scopes")) {
             sarr := cdoc.get(pl, "scopes")
@@ -513,7 +536,7 @@ pub fn pair_fetch_enrollment_voucher(opts &CliOpts, api_base string, pair_id str
                 scopes.push(sv)
             }
         }
-        canon_pl := cli_canon_enrollment(pl_ctrl + "", pl_ckv, pl_cid + "", pl_exp, pl_iat, pl_lbl + "", &scopes)
+        canon_pl := cli_canon_enrollment(pl_suffix + "", pl_ctrl + "", pl_ckv, pl_cid + "", pl_exp, pl_iat, pl_lbl + "", &scopes)
         if !verify_pss_message(&fk.pk, &canon_pl, csig + "") {
             << pv_fail(EXIT_CRYPTO, "ERR_BAD_SIGNATURE", "decrypted voucher controller_sig verification failed")
         }

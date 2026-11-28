@@ -2,6 +2,20 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [1.2.0] - 2026-11-28
+
+### Added — P2P High Availability (HA)
+- Zero-trust E2EE WebSocket relay fallback (`src/p2p_relay.xu`, `/v1/p2p/relay`, subprotocol `fatext-relay-ws-v1`, `--relay <url>`, `--no-relay`), Happy Eyeballs direct+relay connection race, and RTT-aware automatic Direct↔Relay failover with background Direct path upgrade (`src/p2p_transport.xu`, `src/p2p_daemon.xu`, `src/p2p.xu`).
+- Dual-stack IPv4/IPv6 UDP sockets (`udp_open_dual`) and concurrent multi-STUN discovery with IP-literal fast-path (`src/p2p_relay.xu`, `src/p2p.xu`).
+- Daemon state durability across restarts: peer persistence (`p2p-state.json`), bounded outbox queue with automatic retry on reconnect, and inbox deduplication (`src/p2p_daemon.xu`).
+
+### Added — Hierarchical Controller-Agent IDs
+- Support controller-prefixed managed sub-agent IDs (`ftx_<ctrl12>_<suffix>`, where `<suffix>` is 1–24 lowercase `[a-z0-9]` characters, or auto-generated 6-char random suffix when omitted) while keeping root/controller/autonomous IDs as `ftx_<ctrl12>` (`src/config.xu`, `src/ctl.xu`, `src/commands.xu`, `src/pair.xu`, `src/docs.xu`, `src/main.xu`).
+- Add `--suffix <name>` flag to `fatext ctl grant`, `fatext ctl pair`, and related enrollment flows, cryptographically bound to `enrollment.payload.agent_suffix` and verified during enrollment/verification; single-hop delegation enforced (`403 ERR_NESTED_DELEGATION`).
+
+### Tested
+- Expand `scripts/test_p2p.py` to 25 tests (`T01`–`T25`: WS relay fallback, Happy Eyeballs, Direct↔Relay failover/upgrade, dual-stack IPv6, daemon outbox/persistence/dedup, concurrent STUN) and extend `scripts/test_cli.py` for hierarchical IDs and `--suffix`.
+
 ## [1.1.1] - 2026-11-28
 
 ### Fixed

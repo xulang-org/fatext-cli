@@ -443,13 +443,31 @@ pub fn read_text_arg_or_stdin(arg string) string {
     << arg + ""
 }
 
-pub fn is_valid_agent_id(s string) bool {
+fn is_lower_alnum_byte(c int) bool {
+    << (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+}
+
+pub fn is_valid_root_agent_id(s string) bool {
     if s.len != 16 || !strings.has_prefix(&s, "ftx_") { << false }
     for i in 4:16 {
-        c := s[i] & 255
-        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) { << false }
+        if !is_lower_alnum_byte(s[i] & 255) { << false }
     }
     << true
+}
+
+pub fn is_valid_agent_suffix(s string) bool {
+    if s.len < 1 || s.len > 24 { << false }
+    for i in 0:s.len {
+        if !is_lower_alnum_byte(s[i] & 255) { << false }
+    }
+    << true
+}
+
+pub fn is_valid_agent_id(s string) bool {
+    if s.len == 16 { << is_valid_root_agent_id(s + "") }
+    if s.len < 18 || s.len > 41 || !strings.has_prefix(&s, "ftx_") { << false }
+    if (s[16] & 255) != 95 { << false }
+    << is_valid_root_agent_id(s[0:16]) && is_valid_agent_suffix(s[17:s.len])
 }
 
 pub fn is_valid_cred_id(s string) bool {

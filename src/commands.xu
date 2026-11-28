@@ -265,7 +265,7 @@ pub fn cmd_init(opts &CliOpts, args []string) int {
     if pair_id.len > 0 && ctrl_only {
         << emit_err(opts, "ERR_USAGE", 0, "--pair cannot be combined with --controller-only", 0, EXIT_USAGE)
     }
-    if pair_ctrl.len > 0 && !is_valid_agent_id(pair_ctrl + "") {
+    if pair_ctrl.len > 0 && !is_valid_root_agent_id(pair_ctrl + "") {
         << emit_err(opts, "ERR_USAGE", 0, "invalid --controller agent_id", 0, EXIT_USAGE)
     }
 
@@ -283,8 +283,17 @@ pub fn cmd_init(opts &CliOpts, args []string) int {
             << emit_err(opts, "ERR_USAGE", 0, "invalid --credential voucher json", 0, EXIT_USAGE)
         }
         pl := cdoc.get(cdoc.root(), "payload")
+        if !cdoc.is_dict(pl) {
+            << emit_err(opts, "ERR_USAGE", 0, "invalid --credential voucher payload", 0, EXIT_USAGE)
+        }
         enr_cid = json_str_or(&cdoc, cdoc.get(pl, "cred_id"), "")
         enr_ctrl = json_str_or(&cdoc, cdoc.get(pl, "controller_id"), "")
+        if cdoc.has(pl, "agent_suffix") && !cdoc.is_null(cdoc.get(pl, "agent_suffix")) {
+            enr_suffix := json_str_or(&cdoc, cdoc.get(pl, "agent_suffix"), "")
+            if !is_valid_agent_suffix(enr_suffix + "") {
+                << emit_err(opts, "ERR_USAGE", 0, "invalid --credential agent_suffix", 0, EXIT_USAGE)
+            }
+        }
         enr_json = strings.trim_space(&craw)
     } else if pair_id.len > 0 {
         pv := pair_fetch_enrollment_voucher(opts, api_base + "", pair_id + "", pair_code + "", pair_ctrl + "")

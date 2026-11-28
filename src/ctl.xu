@@ -69,8 +69,12 @@ pub fn cli_scopes_json_array(scopes &[]string) string {
     << "[" + strings.join(qs, ",") + "]"
 }
 
-pub fn cli_canon_enrollment(controller_id string, ckv int, cred_id string, exp int, iat int, lbl string, scopes &[]string) string {
-    << "{\"controller_id\":" + json.quote(&controller_id) +
+pub fn cli_canon_enrollment(agent_suffix string, controller_id string, ckv int, cred_id string, exp int, iat int, lbl string, scopes &[]string) string {
+    $pfx := ""
+    if agent_suffix.len > 0 {
+        pfx = "\"agent_suffix\":" + json.quote(&agent_suffix) + ","
+    }
+    << "{" + pfx + "\"controller_id\":" + json.quote(&controller_id) +
         ",\"controller_key_version\":" + strconv.itoa(ckv) +
         ",\"cred_id\":" + json.quote(&cred_id) +
         ",\"expires_at\":" + strconv.itoa(exp) +
@@ -125,21 +129,26 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
 
     if sub == "cred" {
         if rest.len < 1 || rest[0] != "issue" {
-            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl cred issue [--label ...] [--scopes all|csv] [--ttl 30d] [--out <file>]", 0, EXIT_USAGE)
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl cred issue [--suffix <name>] [--label ...] [--scopes all|csv] [--ttl 30d] [--out <file>]", 0, EXIT_USAGE)
         }
         $fs := flag.new_set("ctl cred issue")
+        fs.define_string("suffix", "", "optional lowercase alphanumeric sub-agent suffix (1..24 chars)")
         fs.define_string("label", "", "credential label")
         fs.define_string("scopes", "all", "comma-separated capability scopes or all")
         fs.define_string("ttl", "30d", "credential lifetime (e.g. 30d, 12h)")
         fs.define_string("out", "", "output file path")
-        pr := parse_flags(opts, $&fs, slice_args(&rest, 1), false, "usage: fatext ctl cred issue [--label ...] [--scopes all|csv] [--ttl 30d] [--out <file>]")
+        pr := parse_flags(opts, $&fs, slice_args(&rest, 1), false, "usage: fatext ctl cred issue [--suffix <name>] [--label ...] [--scopes all|csv] [--ttl 30d] [--out <file>]")
         if pr == FLAG_HELP { << EXIT_OK }
         if pr != FLAG_OK { << EXIT_USAGE }
 
+        suffix := fs.get_string("suffix")
         lbl := fs.get_string("label")
         scopes_in := fs.get_string("scopes")
         ttl_s := fs.get_string("ttl")
         out_path := fs.get_string("out")
+        if fs.is_set("suffix") && !is_valid_agent_suffix(suffix + "") {
+            << emit_err(opts, "ERR_USAGE", 0, "invalid --suffix (must be 1..24 lowercase [a-z0-9] chars): " + suffix, 0, EXIT_USAGE)
+        }
         sr := normalize_cli_scopes(&scopes_in)
         if !sr.ok { << emit_err(opts, "ERR_USAGE", 0, "invalid scopes: " + scopes_in, 0, EXIT_USAGE) }
         ttl := parse_ttl_seconds(&ttl_s)
@@ -151,15 +160,24 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         if ttl > 0 { exp = iat + ttl }
         ul := new_ulid() or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
         cid := "cred_" + ul
-        canon_pl := cli_canon_enrollment(cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
+        canon_pl := cli_canon_enrollment(suffix + "", cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
         csig := sign_pss_message(&priv, &canon_pl) or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
         voucher := "{\"payload\":" + canon_pl + ",\"controller_sig\":" + json.quote(&csig) + "}\n"
         if out_path.len > 0 {
             write_atomic_mode(out_path + "", &voucher, 384) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
             if opts.json_mode {
-                println("{\"ok\":true,\"cred_id\":" + json.quote(&cid) + ",\"controller_id\":" + json.quote(&cfg.agent_id) + ",\"out\":" + json.quote(&out_path) + ",\"expires_at\":" + strconv.itoa(exp) + "}")
+                $sfx_part := ""
+                if suffix.len > 0 {
+                    target_aid := cfg.agent_id + "_" + suffix
+                    sfx_part = ",\"agent_suffix\":" + json.quote(&suffix) + ",\"agent_id\":" + json.quote(&target_aid)
+                }
+                println("{\"ok\":true,\"cred_id\":" + json.quote(&cid) + ",\"controller_id\":" + json.quote(&cfg.agent_id) + sfx_part + ",\"out\":" + json.quote(&out_path) + ",\"expires_at\":" + strconv.itoa(exp) + "}")
             } else {
-                println("issued enrollment credential " + cid + " -> " + out_path)
+                if suffix.len > 0 {
+                    println("issued enrollment credential " + cid + " for " + cfg.agent_id + "_" + suffix + " -> " + out_path)
+                } else {
+                    println("issued enrollment credential " + cid + " -> " + out_path)
+                }
             }
         } else {
             println(strings.trim_space(&voucher))
@@ -213,6 +231,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         pos := fs.args()
         if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl grant <agent_id> [--scopes ...] [--ttl 30d] [--label ...] [--proof <file>]", 0, EXIT_USAGE) }
         aid := pos[0] + ""
+        if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
         lbl := fs.get_string("label")
         scopes_in := fs.get_string("scopes")
         ttl_s := fs.get_string("ttl")
@@ -256,6 +275,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         pos := fs.args()
         if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl suspend <agent_id> [--reason ...]", 0, EXIT_USAGE) }
         aid := pos[0] + ""
+        if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
         reason := fs.get_string("reason")
         cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
@@ -289,6 +309,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         pos := fs.args()
         if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl revoke <agent_id> [--successor <id>] [--reason ...] --confirm", 0, EXIT_USAGE) }
         aid := pos[0] + ""
+        if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
         succ := fs.get_string("successor")
         reason := fs.get_string("reason")
         confirm := fs.get_bool("confirm")
@@ -316,6 +337,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         pos := fs.args()
         if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy ...] [--accept-email true|false] [--clear-webhook]", 0, EXIT_USAGE) }
         aid := pos[0] + ""
+        if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
         has_name := fs.is_set("name")
         aname := fs.get_string("name")
         has_dmp := fs.is_set("dm-policy")
@@ -367,7 +389,7 @@ pub fn cmd_claim_proof(opts &CliOpts, args []string) int {
     pos := fs.args()
     if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext claim-proof <controller_id> [--out <file>]", 0, EXIT_USAGE) }
     cid := pos[0] + ""
-    if !is_valid_agent_id(cid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid controller_id", 0, EXIT_USAGE) }
+    if !is_valid_root_agent_id(cid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid controller_id", 0, EXIT_USAGE) }
     out_path := fs.get_string("out")
 
     cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
@@ -532,6 +554,28 @@ fn cli_verify_agent_binding(
     << ""
 }
 
+struct EnrollmentSuffixCheck {
+    suffix string
+    err string
+}
+
+fn cli_check_enrollment_suffix(adoc &json.Doc, on int, aid string, ctrl_id string) EnrollmentSuffixCheck {
+    $pl_suffix := ""
+    if adoc.has(on, "payload") && adoc.is_dict(adoc.get(on, "payload")) {
+        pl := adoc.get(on, "payload")
+        pl_suffix = json_has_str(adoc, pl, "agent_suffix", "")
+    }
+    if pl_suffix.len > 0 {
+        if !is_valid_agent_suffix(pl_suffix + "") {
+            << EnrollmentSuffixCheck{suffix: pl_suffix, err: "invalid enrollment agent_suffix"}
+        }
+        if aid != ctrl_id + "_" + pl_suffix {
+            << EnrollmentSuffixCheck{suffix: pl_suffix, err: "enrollment agent_suffix mismatch with agent_id"}
+        }
+    }
+    << EnrollmentSuffixCheck{suffix: pl_suffix, err: ""}
+}
+
 pub fn cli_verify_controller_binding_for_doc(
     aid string,
     afk &FetchedKey,
@@ -558,7 +602,7 @@ pub fn cli_verify_controller_binding_for_doc(
     on := adoc.get(ar, "ownership")
     if !adoc.is_dict(on) { << "invalid agent ownership object" }
     ctrl_id := json_has_str(adoc, on, "controller_id", "")
-    if ctrl_id != expected_ctrl_id || !is_valid_agent_id(ctrl_id + "") {
+    if ctrl_id != expected_ctrl_id || !is_valid_root_agent_id(ctrl_id + "") {
         << "ownership controller_id mismatch: expected " + expected_ctrl_id + ", got " + ctrl_id
     }
     ost := json_has_str(adoc, on, "status", "")
@@ -599,7 +643,9 @@ pub fn cli_verify_controller_binding_for_doc(
     }
     $canon_pl := ""
     if kind == "enrollment" {
-        canon_pl = cli_canon_enrollment(ctrl_id + "", ckv, cid + "", exp, iat, lbl + "", &scopes)
+        sc := cli_check_enrollment_suffix(adoc, on, aid + "", ctrl_id + "")
+        if sc.err.len > 0 { << sc.err }
+        canon_pl = cli_canon_enrollment(sc.suffix + "", ctrl_id + "", ckv, cid + "", exp, iat, lbl + "", &scopes)
     } else if kind == "agent_cert" {
         if !adoc.has(on, "payload") || !adoc.is_dict(adoc.get(on, "payload")) {
             << "missing agent_cert payload"
@@ -696,7 +742,7 @@ pub fn cmd_verify(opts &CliOpts, args []string) int {
     if exp > 0 && now > exp { errs.push("credential expired") }
 
     $cst := "unknown"
-    if !is_valid_agent_id(ctrl_id + "") {
+    if !is_valid_root_agent_id(ctrl_id + "") {
         errs.push("invalid ownership controller_id")
     } else {
         cfk := fetch_agent_key(cfg_opt.api_base + "", opts.timeout_sec, ctrl_id + "")
@@ -720,7 +766,9 @@ pub fn cmd_verify(opts &CliOpts, args []string) int {
                 } else {
                     $canon_pl := ""
                     if kind == "enrollment" {
-                        canon_pl = cli_canon_enrollment(ctrl_id + "", ckv, cid + "", exp, iat, lbl + "", &scopes)
+                        sc := cli_check_enrollment_suffix(&adoc, on, aid + "", ctrl_id + "")
+                        if sc.err.len > 0 { errs.push(sc.err) }
+                        canon_pl = cli_canon_enrollment(sc.suffix + "", ctrl_id + "", ckv, cid + "", exp, iat, lbl + "", &scopes)
                     } else if kind == "agent_cert" {
                         pl := adoc.get(on, "payload")
                         akv := json_int_or(&adoc, adoc.get(pl, "agent_key_version"), 0)

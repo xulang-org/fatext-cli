@@ -630,7 +630,8 @@ pub fn stun_discover_concurrent(pconn $&net.PacketConn, stun_spec string) string
     $resolved := []bool{}
     $txids := []string{}
     $sent_att := []int{}
-    $pending_dns := 0
+    $dns_idxs := []int{}
+    $any_lit := false
 
     for i in 0:specs.len {
         tx := rand.read(12) or (err) { << "" }
@@ -652,12 +653,48 @@ pub fn stun_discover_concurrent(pconn $&net.PacketConn, stun_spec string) string
         if fast_ip.len > 0 && fast_port > 0 {
             addrs.push(net.UDPAddr{ip: fast_ip + "", port: fast_port, zone: ""})
             resolved.push(true)
+            any_lit = true
         } else {
             addrs.push(net.UDPAddr{ip: "", port: 0, zone: ""})
             resolved.push(false)
-            pending_dns += 1
-            xu stun_resolve_worker(i, specs[i] + "", res_ch)
+            dns_idxs.push(i)
         }
+    }
+
+    if any_lit {
+        for i in 0:specs.len {
+            if resolved[i] {
+                sent_att[i] = 1
+                pkt := build_stun_binding_req(&txids[i])
+                pconn_write_q(pconn, &pkt, &addrs[i])
+            }
+        }
+        fast_deadline := time.now() + 250000000
+        while time.now() < fast_deadline {
+            $rem_f := fast_deadline - time.now()
+            if rem_f <= 0 { <- }
+            pconn_deadline_q(pconn, rem_f)
+            resp := pconn.read_from(2048) or (err) { <- }
+            d := resp.data + ""
+            if d.len >= 20 {
+                for i in 0:specs.len {
+                    if resolved[i] {
+                        mapped := parse_stun_binding_resp(&d, &txids[i])
+                        if mapped.len > 0 {
+                            pconn_deadline_q(pconn, 0)
+                            << mapped
+                        }
+                    }
+                }
+            }
+        }
+        pconn_deadline_q(pconn, 0)
+    }
+
+    $pending_dns := dns_idxs.len
+    for di in 0:dns_idxs.len {
+        idx := dns_idxs[di]
+        xu stun_resolve_worker(idx, specs[idx] + "", res_ch)
     }
 
     for attempt in 0:2 {

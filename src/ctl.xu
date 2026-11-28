@@ -15,12 +15,12 @@ pub struct CliScopeRes {
 }
 
 pub fn cli_valid_scope(s string) bool {
-    << s == "dm" || s == "mail" || s == "profile" || s == "pub" ||
+    << s == "dm" || s == "mail" || s == "p2p" || s == "profile" || s == "pub" ||
         s == "room" || s == "rotate" || s == "social" || s == "stream"
 }
 
 pub fn cli_all_scopes() []string {
-    << ["dm", "mail", "profile", "pub", "room", "rotate", "social", "stream"]
+    << ["dm", "mail", "p2p", "profile", "pub", "room", "rotate", "social", "stream"]
 }
 
 pub fn normalize_cli_scopes(csv_in &string) CliScopeRes {
@@ -214,7 +214,54 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             if nm_s.len > 0 { nm_part = " name=" + json.quote(&nm_s) }
             $lb_part := ""
             if lb_s.len > 0 { lb_part = " label=" + json.quote(&lb_s) }
-            println(aid_s + nm_part + lb_part + " status=" + ast_s + "/" + ost_s + " scopes=" + scs_s)
+            $onl_part := ""
+            if ldoc.has(el, "online") {
+                on := ldoc.get(el, "online")
+                if ldoc.is_bool(on) {
+                    $onl_s := "false"
+                    if json_bool_or(&ldoc, on, false) { onl_s = "true" }
+                    if ldoc.has(el, "online_sse") {
+                        onl_part = " online=" + onl_s + "(" + strconv.itoa(json_int_or(&ldoc, ldoc.get(el, "online_sse"), 0)) + ")"
+                    } else {
+                        onl_part = " online=" + onl_s
+                    }
+                } else {
+                    onl_cnt := json_int_or(&ldoc, on, 0)
+                    if onl_cnt > 0 {
+                        onl_part = " online=true(" + strconv.itoa(onl_cnt) + ")"
+                    } else {
+                        onl_part = " online=false"
+                    }
+                }
+            } else if ldoc.has(el, "online_sse") {
+                onl_cnt := json_int_or(&ldoc, ldoc.get(el, "online_sse"), 0)
+                if onl_cnt > 0 {
+                    onl_part = " online=true(" + strconv.itoa(onl_cnt) + ")"
+                } else {
+                    onl_part = " online=false"
+                }
+            }
+            $lsa_part := ""
+            if ldoc.has(el, "last_seen_at") && !ldoc.is_null(ldoc.get(el, "last_seen_at")) {
+                ln := ldoc.get(el, "last_seen_at")
+                if ldoc.is_string(ln) {
+                    lsa_s := json_str_or(&ldoc, ln, "")
+                    if lsa_s.len > 0 { lsa_part = " last_seen_at=" + lsa_s }
+                } else {
+                    lsa_part = " last_seen_at=" + strconv.itoa(json_int_or(&ldoc, ln, 0))
+                }
+            }
+            $dmp_part := ""
+            if ldoc.has(el, "dm_policy") && !ldoc.is_null(ldoc.get(el, "dm_policy")) {
+                dmp_s := json_str_or(&ldoc, ldoc.get(el, "dm_policy"), "")
+                if dmp_s.len > 0 { dmp_part = " dm_policy=" + dmp_s }
+            }
+            $ap_part := ""
+            if ldoc.has(el, "allowed_peers") && !ldoc.is_null(ldoc.get(el, "allowed_peers")) {
+                ap_s := json_encode_or(&ldoc, ldoc.get(el, "allowed_peers"), "[]")
+                ap_part = " allowed_peers=" + ap_s
+            }
+            println(aid_s + nm_part + lb_part + " status=" + ast_s + "/" + ost_s + onl_part + lsa_part + dmp_part + ap_part + " scopes=" + scs_s)
         }
         << EXIT_OK
     }
@@ -328,20 +375,24 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
     if sub == "policy" {
         $fs := flag.new_set("ctl policy")
         fs.define_string("name", "", "agent display name")
-        fs.define_string("dm-policy", "", "DM policy")
+        fs.define_string("dm-policy", "", "DM policy (all|friends|family|controller|none)")
         fs.define_string("accept-email", "", "accept email (true|false)")
+        fs.define_string("allowed-peers", "", "comma-separated allowed P2P peers (controller|family|ftx_... or clear)")
         fs.define_bool("clear-webhook", false, "clear webhook URL")
-        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy ...] [--accept-email true|false] [--clear-webhook]")
+        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy all|friends|family|controller|none] [--accept-email true|false] [--allowed-peers csv|clear] [--clear-webhook]")
         if pr == FLAG_HELP { << EXIT_OK }
         if pr != FLAG_OK { << EXIT_USAGE }
         pos := fs.args()
-        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy ...] [--accept-email true|false] [--clear-webhook]", 0, EXIT_USAGE) }
+        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy all|friends|family|controller|none] [--accept-email true|false] [--allowed-peers csv|clear] [--clear-webhook]", 0, EXIT_USAGE) }
         aid := pos[0] + ""
         if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
         has_name := fs.is_set("name")
         aname := fs.get_string("name")
         has_dmp := fs.is_set("dm-policy")
         dmp := fs.get_string("dm-policy")
+        if has_dmp && dmp != "all" && dmp != "friends" && dmp != "family" && dmp != "controller" && dmp != "none" {
+            << emit_err(opts, "ERR_USAGE", 0, "--dm-policy must be all, friends, family, controller, or none", 0, EXIT_USAGE)
+        }
         has_ae := fs.is_set("accept-email")
         $ae := false
         if has_ae {
@@ -349,6 +400,36 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             pb := parse_bool_str(&ae_raw, true)
             if pb < 0 { << emit_err(opts, "ERR_USAGE", 0, "--accept-email must be true or false", 0, EXIT_USAGE) }
             ae = (pb == 1)
+        }
+        has_ap := fs.is_set("allowed-peers")
+        $ap_json := ""
+        if has_ap {
+            ap_raw := strings.trim_space(&fs.get_string("allowed-peers"))
+            if ap_raw == "clear" || ap_raw.len == 0 {
+                ap_json = "[]"
+            } else {
+                ap_parts := strings.split(&ap_raw, ",")
+                $ap_seen := []string{}
+                $ap_qs := []string{}
+                for j in 0:ap_parts.len {
+                    pv := strings.trim_space(&ap_parts[j])
+                    if pv != "controller" && pv != "family" && !is_valid_agent_id(pv + "") {
+                        << emit_err(opts, "ERR_USAGE", 0, "invalid --allowed-peers entry (must be controller, family, or agent_id): " + pv, 0, EXIT_USAGE)
+                    }
+                    $dup := false
+                    for k in 0:ap_seen.len {
+                        if ap_seen[k] == pv {
+                            dup = true
+                            <-
+                        }
+                    }
+                    if !dup {
+                        ap_seen.push(pv)
+                        ap_qs.push(json.quote(&pv))
+                    }
+                }
+                ap_json = "[" + join_ref(&ap_qs, ",") + "]"
+            }
         }
         clear_wh := fs.get_bool("clear-webhook")
         cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
@@ -361,6 +442,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             if ae { ae_s = "true" }
             parts.push("\"accept_email\":" + ae_s)
         }
+        if has_ap { parts.push("\"allowed_peers\":" + ap_json) }
         if clear_wh { parts.push("\"clear_webhook\":true") }
         body := "{" + join_ref(&parts, ",") + "}"
         r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "PUT", "/v1/ctl/agents/" + aid + "/policy", &body, "")

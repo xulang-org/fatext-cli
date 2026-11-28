@@ -1,0 +1,724 @@
+@main
+
+#crypto/rand
+#crypto/rsa
+#crypto/tls
+#encoding/base64
+#net
+#net/url
+#net/websocket
+#os
+#strconv
+#strings
+#time
+
+pub struct P2PRelayHandle {
+    pub active bool
+    pub url string
+    pub tx_ch chan string
+    pub rx_ch chan string
+    pub stop_ch chan int
+    pub closed_ch chan int
+}
+
+struct RelayConn {
+    is_tls bool
+    fd int
+    nc net.Conn
+    tc tls.Conn
+    buf string
+}
+
+struct RelayFrameRes {
+    status int
+    consumed int
+    fin bool
+    opcode int
+    payload string
+}
+
+const RELAY_DEFAULT_TIMEOUT_NS = 10000000000
+const RELAY_MAX_HTTP_HDR_BYTES = 16384
+const RELAY_MAX_FRAME_BYTES = 1048576
+
+pub fn empty_p2p_relay_handle() P2PRelayHandle {
+    << P2PRelayHandle{
+        active: false,
+        url: "",
+        tx_ch: chan string{cap: 1},
+        rx_ch: chan string{cap: 1},
+        stop_ch: chan int{cap: 1},
+        closed_ch: chan int{cap: 1}
+    }
+}
+
+pub fn p2p_relay_url_from_api(api_base string) string {
+    s := strings.trim_right(&strings.trim_space(&api_base), "/")
+    if s.len == 0 { << "" }
+    low := strings.to_lower(&s)
+    if strings.has_prefix(&low, "https://") {
+        if s.len <= 8 { << "" }
+        << "wss://" + s[8:s.len] + "/v1/p2p/relay"
+    }
+    if strings.has_prefix(&low, "http://") {
+        if s.len <= 7 { << "" }
+        << "ws://" + s[7:s.len] + "/v1/p2p/relay"
+    }
+    << ""
+}
+
+fn is_valid_ws_relay_url(raw string) bool {
+    s := strings.trim_space(&raw)
+    if s.len == 0 { << false }
+    $u := url.new_url()
+    u.parse(s) or (err) { << false }
+    sc := strings.to_lower(&u.scheme())
+    if sc != "ws" && sc != "wss" { << false }
+    if !u.has_auth || u.host().len == 0 { << false }
+    << true
+}
+
+fn push_unique_relay(out $&[]string, item string) {
+    for i in 0:out.len {
+        if out[i] == item { << }
+    }
+    out.push(item)
+}
+
+pub fn p2p_parse_relay_list(spec string, discovered &[]string, api_base string) []string {
+    s := strings.trim_space(&spec)
+    low := strings.to_lower(&s)
+    if low == "none" || low == "off" || low == "false" {
+        << []string{}
+    }
+    $out := []string{}
+    if s.len == 0 || low == "auto" {
+        for i in 0:discovered.len {
+            d := strings.trim_space(&discovered[i])
+            if is_valid_ws_relay_url(d + "") {
+                push_unique_relay($&out, d + "")
+            }
+        }
+        fb := p2p_relay_url_from_api(api_base + "")
+        if fb.len > 0 && is_valid_ws_relay_url(fb + "") {
+            push_unique_relay($&out, fb + "")
+        }
+        << out
+    }
+    parts := strings.split(&s, ",")
+    for i in 0:parts.len {
+        item := strings.trim_space(&parts[i])
+        if item.len == 0 { -> }
+        if !is_valid_ws_relay_url(item + "") {
+            << []string{}
+        }
+        push_unique_relay($&out, item + "")
+    }
+    << out
+}
+
+pub fn p2p_select_relay_url(mine &[]string, peer &[]string) string {
+    $my_first := ""
+    $peer_first := ""
+    for i in 0:mine.len {
+        m := strings.trim_space(&mine[i])
+        if m.len == 0 { -> }
+        if my_first.len == 0 { my_first = m + "" }
+        for j in 0:peer.len {
+            p := strings.trim_space(&peer[j])
+            if p.len == 0 { -> }
+            if peer_first.len == 0 { peer_first = p + "" }
+            if m == p { << m + "" }
+        }
+    }
+    if peer_first.len == 0 {
+        for j in 0:peer.len {
+            p := strings.trim_space(&peer[j])
+            if p.len > 0 {
+                peer_first = p + ""
+                <-
+            }
+        }
+    }
+    if my_first.len > 0 && peer_first.len == 0 { << my_first }
+    if peer_first.len > 0 && my_first.len == 0 { << peer_first }
+    << ""
+}
+
+fn relay_dial_port_addr(host string, is_tls bool) string {
+    $def_port := ":80"
+    if is_tls { def_port = ":443" }
+    if host.len > 0 && (host[0] & 255) == 91 {
+        rb := strings.index_of(&host, "]")
+        if rb > 0 {
+            if rb + 1 < host.len && (host[rb + 1] & 255) == 58 { << host }
+            << host + def_port
+        }
+        << host
+    }
+    first_col := strings.index_of(&host, ":")
+    if first_col >= 0 {
+        rest := host[(first_col + 1):host.len]
+        if strings.index_of(&rest, ":") >= 0 {
+            << "[" + host + "]" + def_port
+        }
+        << host
+    }
+    << host + def_port
+}
+
+fn relay_strip_port(host string) string {
+    if host.len > 0 && (host[0] & 255) == 91 {
+        rb := strings.index_of(&host, "]")
+        if rb > 1 { << host[1:rb] }
+        << host + ""
+    }
+    first_col := strings.index_of(&host, ":")
+    if first_col >= 0 {
+        rest := host[(first_col + 1):host.len]
+        if strings.index_of(&rest, ":") >= 0 { << host + "" }
+        << host[0:first_col]
+    }
+    << host + ""
+}
+
+fn relay_nc_close_q(nc $&net.Conn) {
+    _ := nc.close() or (err) { << }
+}
+
+fn relay_tc_close_q(tc $&tls.Conn) {
+    _ := tc.close() or (err) { << }
+}
+
+fn relay_fd_close_q(fd int) {
+    if fd >= 0 {
+        _ := net.conn_close(fd) or (err) { << }
+    }
+}
+
+fn relay_nc_set_nodelay_q(nc $&net.Conn) {
+    _ := nc.set_nodelay(true) or (err) { << }
+}
+
+fn relay_tc_set_dl_q(tc $&tls.Conn, dl int) {
+    _ := tc.set_deadline(dl) or (err) { << }
+}
+
+fn relay_nc_set_dl_q(nc $&net.Conn, dl int) {
+    _ := nc.set_deadline(dl) or (err) { << }
+}
+
+fn relay_tc_write(tc $&tls.Conn, data &string) int { << tc.write(data) or >> }
+fn relay_nc_write(nc $&net.Conn, data &string) int { << nc.write(data) or >> }
+fn relay_tc_read(tc $&tls.Conn, n int) string { << tc.read(n) or >> }
+fn relay_nc_read(nc $&net.Conn, n int) string { << nc.read(n) or >> }
+
+fn relay_conn_set_deadline_q(rc $&RelayConn, dl int) {
+    if rc.is_tls {
+        relay_tc_set_dl_q($&rc.tc, dl)
+        <<
+    }
+    relay_nc_set_dl_q($&rc.nc, dl)
+}
+
+fn relay_conn_close(rc $&RelayConn) {
+    if rc.is_tls {
+        relay_tc_close_q($&rc.tc)
+        rc.fd = -1
+        <<
+    }
+    relay_nc_close_q($&rc.nc)
+    rc.fd = -1
+}
+
+fn relay_conn_write_all(rc $&RelayConn, data &string) bool {
+    if data.len == 0 { << true }
+    $off := 0
+    while off < data.len {
+        chunk := data[off:data.len] + ""
+        $n := 0
+        if rc.is_tls {
+            n = relay_tc_write($&rc.tc, &chunk) or (err) { << false }
+        } else {
+            n = relay_nc_write($&rc.nc, &chunk) or (err) { << false }
+        }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+
+fn relay_conn_read_chunk(rc $&RelayConn, max int) string {
+    if rc.is_tls {
+        << relay_tc_read($&rc.tc, max) or (err) { << "" }
+    }
+    << relay_nc_read($&rc.nc, max) or (err) { << "" }
+}
+
+fn relay_rand4() string {
+    << rand.read(4) or (err) {
+        t := time.now()
+        $fb := []int{}
+        fb.push((t >> 24) & 255)
+        fb.push((t >> 16) & 255)
+        fb.push((t >> 8) & 255)
+        fb.push(t & 255)
+        << string_from_bytes(fb)
+    }
+}
+
+fn relay_wait_read_q(fd int, wait_ns int) int {
+    << os.socket_wait(fd, 1, wait_ns) or (err) { << -1 }
+}
+
+fn relay_encode_frame(fin bool, opcode int, payload &string) string {
+    $b0 := opcode & 15
+    if fin { b0 = b0 | 128 }
+    $hdr := []int{}
+    hdr.push(b0)
+    plen := payload.len
+    if plen <= 125 {
+        hdr.push(128 | plen)
+    } else if plen <= 65535 {
+        hdr.push(128 | 126)
+        hdr.push((plen >> 8) & 255)
+        hdr.push(plen & 255)
+    } else {
+        hdr.push(128 | 127)
+        for s in 0:8 {
+            shift := (7 - s) * 8
+            hdr.push((plen >> shift) & 255)
+        }
+    }
+    mask := relay_rand4()
+    m0 := mask[0] & 255
+    m1 := mask[1] & 255
+    m2 := mask[2] & 255
+    m3 := mask[3] & 255
+    hdr.push(m0)
+    hdr.push(m1)
+    hdr.push(m2)
+    hdr.push(m3)
+
+    $out := hdr
+    for i in 0:plen {
+        b := payload[i] & 255
+        idx := i & 3
+        $m := m0
+        if idx == 1 { m = m1 }
+        else if idx == 2 { m = m2 }
+        else if idx == 3 { m = m3 }
+        out.push(b ^ m)
+    }
+    << string_from_bytes(out)
+}
+
+fn relay_unmask(data &string, m0 int, m1 int, m2 int, m3 int) string {
+    $out := []int{}
+    for i in 0:data.len {
+        b := data[i] & 255
+        idx := i & 3
+        $m := m0
+        if idx == 1 { m = m1 }
+        else if idx == 2 { m = m2 }
+        else if idx == 3 { m = m3 }
+        out.push(b ^ m)
+    }
+    << string_from_bytes(out)
+}
+
+fn relay_try_pop_frame(buf &string) RelayFrameRes {
+    empty := RelayFrameRes{status: 0, consumed: 0, fin: false, opcode: 0, payload: ""}
+    err_res := RelayFrameRes{status: -1, consumed: 0, fin: false, opcode: 0, payload: ""}
+    if buf.len < 2 { << empty }
+    b0 := buf[0] & 255
+    b1 := buf[1] & 255
+    fin := (b0 & 128) != 0
+    opcode := b0 & 15
+    masked := (b1 & 128) != 0
+    len_code := b1 & 127
+    $off := 2
+    $plen := len_code
+    if len_code == 126 {
+        if buf.len < 4 { << empty }
+        plen = ((buf[2] & 255) << 8) | (buf[3] & 255)
+        off = 4
+    } else if len_code == 127 {
+        if buf.len < 10 { << empty }
+        if (buf[2] & 128) != 0 { << err_res }
+        $v := 0
+        for i in 0:8 {
+            v = (v << 8) | (buf[2 + i] & 255)
+        }
+        plen = v
+        off = 10
+    }
+    if plen < 0 || plen > RELAY_MAX_FRAME_BYTES {
+        << err_res
+    }
+    $m0 := 0
+    $m1 := 0
+    $m2 := 0
+    $m3 := 0
+    if masked {
+        if buf.len < off + 4 { << empty }
+        m0 = buf[off] & 255
+        m1 = buf[off + 1] & 255
+        m2 = buf[off + 2] & 255
+        m3 = buf[off + 3] & 255
+        off += 4
+    }
+    if buf.len < off + plen { << empty }
+    raw_pl := buf[off:(off + plen)] + ""
+    $pl := ""
+    if masked {
+        pl = relay_unmask(&raw_pl, m0, m1, m2, m3)
+    } else {
+        pl = raw_pl + ""
+    }
+    << RelayFrameRes{status: 1, consumed: off + plen, fin: fin, opcode: opcode, payload: pl}
+}
+
+fn relay_close_code_payload(code int) string {
+    b := [(code >> 8) & 255, code & 255]
+    << string_from_bytes(b)
+}
+
+fn relay_close_echo_payload(pl &string) string {
+    if pl.len >= 2 {
+        << pl[0:2] + ""
+    }
+    << relay_close_code_payload(websocket.STATUS_NORMAL)
+}
+
+fn relay_push_rx(rx_ch chan string, msg &string) {
+    select {
+        rx_ch <- (msg + "") {}
+        else {}
+    }
+}
+
+fn p2p_relay_worker(rc_in RelayConn, tx_ch chan string, rx_ch chan string, stop_ch chan int, closed_ch chan int) {
+    $rc := rc_in
+    $alive := true
+    $stop_req := false
+    $frag_active := false
+    $frag_buf := ""
+
+    while alive {
+        select {
+            _ := <-stop_ch {
+                stop_req = true
+            }
+            else {}
+        }
+        if stop_req { <- }
+
+        for _ti in 0:32 {
+            $got_tx := false
+            $pkt := ""
+            select {
+                s := <-tx_ch {
+                    pkt = s
+                    got_tx = true
+                }
+                else {}
+            }
+            if !got_tx { <- }
+            frame := relay_encode_frame(true, websocket.OP_BINARY, &pkt)
+            if !relay_conn_write_all($&rc, &frame) {
+                alive = false
+                <-
+            }
+        }
+        if !alive { <- }
+
+        $need_read := false
+        while alive {
+            fr := relay_try_pop_frame(&rc.buf)
+            if fr.status == 0 {
+                need_read = true
+                <-
+            }
+            if fr.status < 0 {
+                alive = false
+                <-
+            }
+            if fr.consumed < rc.buf.len {
+                rc.buf = rc.buf[fr.consumed:rc.buf.len] + ""
+            } else {
+                rc.buf = ""
+            }
+            if fr.opcode == websocket.OP_PING {
+                pong := relay_encode_frame(true, websocket.OP_PONG, &fr.payload)
+                if !relay_conn_write_all($&rc, &pong) {
+                    alive = false
+                    <-
+                }
+            } else if fr.opcode == websocket.OP_PONG {
+                // ignore
+            } else if fr.opcode == websocket.OP_CLOSE {
+                cpl := relay_close_echo_payload(&fr.payload)
+                cf := relay_encode_frame(true, websocket.OP_CLOSE, &cpl)
+                _ := relay_conn_write_all($&rc, &cf)
+                alive = false
+                <-
+            } else if fr.opcode == websocket.OP_BINARY || fr.opcode == websocket.OP_TEXT {
+                if fr.fin {
+                    frag_active = false
+                    frag_buf = ""
+                    relay_push_rx(rx_ch, &fr.payload)
+                } else {
+                    if fr.payload.len > RELAY_MAX_FRAME_BYTES {
+                        alive = false
+                        <-
+                    }
+                    frag_active = true
+                    frag_buf = fr.payload + ""
+                }
+            } else if fr.opcode == websocket.OP_CONTINUATION {
+                if frag_active {
+                    if frag_buf.len + fr.payload.len > RELAY_MAX_FRAME_BYTES {
+                        alive = false
+                        <-
+                    }
+                    frag_buf = frag_buf + fr.payload
+                    if fr.fin {
+                        msg := frag_buf + ""
+                        frag_buf = ""
+                        frag_active = false
+                        relay_push_rx(rx_ch, &msg)
+                    }
+                }
+            }
+        }
+        if !alive { <- }
+
+        if need_read {
+            rdy := relay_wait_read_q(rc.fd, 2000000)
+            if rdy < 0 {
+                alive = false
+                <-
+            }
+            if rdy != 0 {
+                chunk := relay_conn_read_chunk($&rc, 65536)
+                if chunk.len == 0 {
+                    alive = false
+                    <-
+                }
+                rc.buf = rc.buf + chunk
+            }
+        }
+    }
+
+    if stop_req {
+        cpl := relay_close_code_payload(websocket.STATUS_NORMAL)
+        cf := relay_encode_frame(true, websocket.OP_CLOSE, &cpl)
+        _ := relay_conn_write_all($&rc, &cf)
+    }
+    relay_conn_close($&rc)
+    close(closed_ch)
+}
+
+fn relay_verify_upgrade_resp(hdr_part &string, expected_accept &string) bool {
+    lines := strings.split(hdr_part, "\r\n")
+    if lines.len == 0 { << false }
+    status_parts := strings.split(&lines[0], " ")
+    if status_parts.len < 2 { << false }
+    code := strconv.atoi(&status_parts[1]) or (err) { << false }
+    if code != 101 { << false }
+
+    $has_upgrade := false
+    $has_conn := false
+    $got_accept := ""
+    $got_proto := ""
+    for i in 1:lines.len {
+        ln := lines[i] + ""
+        col := strings.index_of(&ln, ":")
+        if col <= 0 { -> }
+        k := strings.to_lower(&strings.trim_space(&ln[0:col]))
+        v := strings.trim_space(&ln[(col + 1):ln.len])
+        if k == "upgrade" {
+            if strings.to_lower(&v) == "websocket" { has_upgrade = true }
+        } else if k == "connection" {
+            vlow := strings.to_lower(&v)
+            if strings.contains(&vlow, "upgrade") { has_conn = true }
+        } else if k == "sec-websocket-accept" {
+            got_accept = v + ""
+        } else if k == "sec-websocket-protocol" {
+            got_proto = v + ""
+        }
+    }
+    if !has_upgrade || !has_conn { << false }
+    if got_accept != *expected_accept { << false }
+    if got_proto.len > 0 && strings.to_lower(&got_proto) != "fatext-relay-ws-v1" {
+        << false
+    }
+    << true
+}
+
+pub fn p2p_relay_connect(relay_url string, agent_id string, priv &rsa.PrivateKey, session string, peer_id string, timeout_ns int) P2PRelayHandle {
+    clean_url := strings.trim_space(&relay_url)
+    if clean_url.len == 0 { << empty_p2p_relay_handle() }
+    $u := url.new_url()
+    u.parse(clean_url + "") or (err) { << empty_p2p_relay_handle() }
+    scheme := strings.to_lower(&u.scheme())
+    if scheme != "ws" && scheme != "wss" { << empty_p2p_relay_handle() }
+    host := u.host()
+    if !u.has_auth || host.len == 0 { << empty_p2p_relay_handle() }
+    is_tls := (scheme == "wss")
+
+    $base_path := u.path()
+    if base_path.len == 0 { base_path = "/" }
+    rq := u.raw_query()
+    esc_sess := url.query_escape(&session)
+    esc_peer := url.query_escape(&peer_id)
+    $path_and_query := base_path + ""
+    if rq.len > 0 {
+        path_and_query = path_and_query + "?" + rq + "&session=" + esc_sess + "&peer=" + esc_peer
+    } else {
+        path_and_query = path_and_query + "?session=" + esc_sess + "&peer=" + esc_peer
+    }
+
+    $tmo := timeout_ns
+    if tmo <= 0 { tmo = RELAY_DEFAULT_TIMEOUT_NS }
+    addr := relay_dial_port_addr(host + "", is_tls)
+    sni := relay_strip_port(host + "")
+
+    $rc := RelayConn{is_tls: is_tls, fd: -1, nc: net.closed_conn(), tc: tls.closed_conn(), buf: ""}
+    if is_tls {
+        $nc := net.dial_timeout("tcp", addr, tmo) or (err) {
+            << empty_p2p_relay_handle()
+        }
+        fd := nc.descriptor() or (err) {
+            relay_nc_close_q($&nc)
+            << empty_p2p_relay_handle()
+        }
+        relay_nc_set_nodelay_q($&nc)
+        nc.set_deadline(time.now() + tmo) or (err) {
+            relay_nc_close_q($&nc)
+            << empty_p2p_relay_handle()
+        }
+        $cfg := tls.new_config(sni)
+        cfg.set_next_protos(["http/1.1"])
+        rc.tc = tls.client(nc, &cfg) or (err) {
+            relay_fd_close_q(fd)
+            << empty_p2p_relay_handle()
+        }
+        rc.fd = fd
+    } else {
+        $nc := net.dial_timeout("tcp", addr, tmo) or (err) {
+            << empty_p2p_relay_handle()
+        }
+        fd := nc.descriptor() or (err) {
+            relay_nc_close_q($&nc)
+            << empty_p2p_relay_handle()
+        }
+        relay_nc_set_nodelay_q($&nc)
+        rc.nc = nc
+        rc.fd = fd
+    }
+
+    relay_conn_set_deadline_q($&rc, time.now() + tmo)
+
+    key_bytes := rand.read(16) or (err) {
+        relay_conn_close($&rc)
+        << empty_p2p_relay_handle()
+    }
+    ws_key := base64.encode_to_string(key_bytes)
+    expected_accept := websocket.compute_accept_key(ws_key + "")
+
+    $auth_hdrs := ""
+    if agent_id.len > 0 {
+        ts := strconv.itoa(time.now_time().unix())
+        empty := ""
+        sig := sign_http_request(priv, "GET", path_and_query + "", ts + "", &empty) or (err) {
+            relay_conn_close($&rc)
+            << empty_p2p_relay_handle()
+        }
+        auth_hdrs = "X-Agent-Id: " + agent_id + "\r\n" +
+            "X-Timestamp: " + ts + "\r\n" +
+            "X-Signature: " + sig + "\r\n"
+    }
+
+    req := "GET " + path_and_query + " HTTP/1.1\r\n" +
+        "Host: " + host + "\r\n" +
+        "User-Agent: fatext-cli/" + CLI_VERSION + "\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + ws_key + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n" +
+        "Sec-WebSocket-Protocol: fatext-relay-ws-v1\r\n" +
+        auth_hdrs + "\r\n"
+
+    if !relay_conn_write_all($&rc, &req) {
+        relay_conn_close($&rc)
+        << empty_p2p_relay_handle()
+    }
+
+    $hdr_buf := ""
+    $hdr_end := -1
+    deadline := time.now() + tmo
+    while time.now() < deadline {
+        chunk := relay_conn_read_chunk($&rc, 65536)
+        if chunk.len == 0 { <- }
+        hdr_buf = hdr_buf + chunk
+        idx := strings.index_of(&hdr_buf, "\r\n\r\n")
+        if idx >= 0 {
+            hdr_end = idx
+            <-
+        }
+        if hdr_buf.len > RELAY_MAX_HTTP_HDR_BYTES { <- }
+    }
+    if hdr_end < 0 {
+        relay_conn_close($&rc)
+        << empty_p2p_relay_handle()
+    }
+    hdr_part := hdr_buf[0:hdr_end] + ""
+    if !relay_verify_upgrade_resp(&hdr_part, &expected_accept) {
+        relay_conn_close($&rc)
+        << empty_p2p_relay_handle()
+    }
+    if hdr_end + 4 < hdr_buf.len {
+        rc.buf = hdr_buf[(hdr_end + 4):hdr_buf.len] + ""
+    }
+    relay_conn_set_deadline_q($&rc, 0)
+
+    tx_ch := chan string{cap: 128}
+    rx_ch := chan string{cap: 128}
+    stop_ch := chan int{cap: 1}
+    closed_ch := chan int{cap: 1}
+    xu p2p_relay_worker(rc, tx_ch, rx_ch, stop_ch, closed_ch)
+
+    << P2PRelayHandle{
+        active: true,
+        url: clean_url,
+        tx_ch: tx_ch,
+        rx_ch: rx_ch,
+        stop_ch: stop_ch,
+        closed_ch: closed_ch
+    }
+}
+
+pub fn p2p_relay_send(rh &P2PRelayHandle, pkt &string) bool {
+    if !rh.active { << false }
+    select {
+        _ := <-rh.closed_ch { << false }
+        else {}
+    }
+    select {
+        rh.tx_ch <- (pkt + "") { << true }
+        else { << false }
+    }
+    << false
+}
+
+pub fn p2p_relay_close(rh $&P2PRelayHandle) {
+    if !rh.active { << }
+    rh.active = false
+    select {
+        rh.stop_ch <- 1 {}
+        else {}
+    }
+    _ := <-rh.closed_ch
+}

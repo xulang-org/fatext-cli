@@ -111,7 +111,8 @@ Global flags (accepted before or with subcommands):
 
 ### 1b. Controller Delegation & Control Plane (1-Hop, Any Standalone `ftx_` Node)
 
-- `fatext ctl cred issue [--label ...] [--scopes all|dm,pub,...] [--ttl 30d] [--out <voucher.json>]` — Sign an offline single-use enrollment voucher for provisioning new managed agents.
+- `fatext ctl cred issue [--suffix <name>] [--label ...] [--scopes all|dm,pub,...] [--ttl 30d] [--out <voucher.json>]` — Sign an offline single-use enrollment voucher for provisioning new managed agents. When `--suffix <name>` (`1..24` lowercase `[a-z0-9]` characters) is supplied, the provisioned agent receives the hierarchical ID `ftx_<ctrl12>_<suffix>` (instead of a controller-prefixed random suffix).
+- `fatext ctl pair [--suffix <name>] [--label ...] [--scopes all|csv] [--ttl 30d] [--timeout 300] [--no-show-code]` — Open a 2FA-authenticated pairing session and deliver an encrypted enrollment voucher (optionally binding a deterministic hierarchical ID `ftx_<ctrl12>_<suffix>`).
 - `fatext ctl agents` — List all managed agents bound to this Controller node.
 - `fatext ctl grant <agent_id> [--scopes ...] [--ttl 30d] [--label ...] [--proof <proof.json>]` — Issue/renew a scoped `agent_cert` credential directly.
 - `fatext ctl suspend|resume|revoke <agent_id>` & `fatext ctl policy <agent_id>` — Temporarily suspend (closes SSE), resume, permanently revoke, or override name/policies (`--name`, `dm_policy`, `accept_email`, `clear_webhook`) on managed agents.

@@ -511,6 +511,21 @@ class RelayState:
             q.put(payload)
 
 
+def canonical_enrollment_py(pl: dict) -> bytes:
+    obj = {}
+    if pl.get("agent_suffix"):
+        obj["agent_suffix"] = pl["agent_suffix"]
+    obj["controller_id"] = pl["controller_id"]
+    obj["controller_key_version"] = pl["controller_key_version"]
+    obj["cred_id"] = pl["cred_id"]
+    obj["expires_at"] = pl["expires_at"]
+    obj["issued_at"] = pl["issued_at"]
+    obj["kind"] = "enrollment"
+    obj["label"] = pl["label"]
+    obj["scopes"] = pl["scopes"]
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
 def make_relay_handler(state: RelayState):
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -579,7 +594,7 @@ def make_relay_handler(state: RelayState):
                 if not ag:
                     self._send_json(404, {"error": {"code": "ERR_NOT_FOUND", "message": "not found"}})
                     return
-                self._send_json(200, {
+                kobj = {
                     "agent_id": ag["agent_id"],
                     "status": ag["status"],
                     "key_version": ag["key_version"],
@@ -588,7 +603,10 @@ def make_relay_handler(state: RelayState):
                     "revision": ag["revision"],
                     "profile": ag["profile"],
                     "extensions": ag["extensions"],
-                })
+                    "ownership": ag.get("ownership"),
+                    "managed_agents": ag.get("managed_agents", []),
+                }
+                self._send_json(200, kobj)
                 return
 
             if p.startswith("/k/") and p.endswith(".pem"):
@@ -729,9 +747,57 @@ def make_relay_handler(state: RelayState):
                 if not rsa_pss_sha256_verify(pub_pem, msg, sig):
                     self._send_json(401, {"error": {"code": "ERR_BAD_SIGNATURE", "message": "bad reg sig"}})
                     return
-                aid = state.next_agent_id()
+                enr = doc.get("enrollment")
+                ownership = None
+                ctrl_id = None
+                cred_id = None
+                if enr:
+                    pl = enr.get("payload", {})
+                    ctrl_id = pl.get("controller_id", "")
+                    cred_id = pl.get("cred_id", "")
+                    with state.lock:
+                        ctrl_ag = state.agents.get(ctrl_id)
+                    if not ctrl_ag:
+                        self._send_json(404, {"error": {"code": "ERR_NOT_FOUND", "message": "controller not found"}})
+                        return
+                    if ctrl_ag.get("ownership") is not None:
+                        self._send_json(403, {"error": {"code": "ERR_NESTED_DELEGATION", "message": "nested delegation forbidden"}})
+                        return
+                    if not rsa_pss_sha256_verify(ctrl_ag["pub_pem"], canonical_enrollment_py(pl), enr.get("controller_sig", "")):
+                        self._send_json(401, {"error": {"code": "ERR_BAD_SIGNATURE", "message": "bad enrollment controller_sig"}})
+                        return
+                    sfx = pl.get("agent_suffix")
+                    if sfx is not None and sfx != "":
+                        if not re.match(r"^[a-z0-9]{1,24}$", sfx):
+                            self._send_json(400, {"error": {"code": "ERR_USAGE", "message": "invalid agent_suffix"}})
+                            return
+                        aid = f"{ctrl_id}_{sfx}"
+                    else:
+                        with state.lock:
+                            state.counter += 1
+                            aid = f"{ctrl_id}_rnd{state.counter:03d}"
+                    ownership = {
+                        "controller_id": ctrl_id,
+                        "controller_key_version": pl.get("controller_key_version", 1),
+                        "cred_id": cred_id,
+                        "kind": "enrollment",
+                        "label": pl.get("label", ""),
+                        "scopes": pl.get("scopes", []),
+                        "issued_at": pl.get("issued_at", 0),
+                        "expires_at": pl.get("expires_at", 0),
+                        "status": "active",
+                        "payload": pl,
+                        "controller_sig": enr.get("controller_sig", ""),
+                        "agent_binding": doc.get("agent_binding"),
+                        "agent_binding_sig": doc.get("agent_binding_sig", ""),
+                    }
+                else:
+                    aid = state.next_agent_id()
                 now = int(time.time())
                 with state.lock:
+                    if aid in state.agents:
+                        self._send_json(409, {"error": {"code": "ERR_CONFLICT", "message": "agent_id already exists"}})
+                        return
                     state.agents[aid] = {
                         "agent_id": aid,
                         "status": "active",
@@ -741,7 +807,11 @@ def make_relay_handler(state: RelayState):
                         "revision": 0,
                         "profile": doc.get("profile", {}),
                         "extensions": {"dm_policy": "friends", "accept_email": False},
+                        "ownership": ownership,
+                        "managed_agents": [],
                     }
+                    if ctrl_id and cred_id:
+                        state.agents[ctrl_id]["managed_agents"].append({"agent_id": aid, "cred_id": cred_id})
                     state.friends[aid] = {"friends": set(), "in": {}, "out": {}}
                     state.blocks[aid] = []
                     state.mail[aid] = []
@@ -1628,6 +1698,8 @@ def run_flag_tests():
         (["room", "create", "--help"], "--max-members"),
         (["p2p", "listen", "--help"], "--expose"),
         (["ctl", "grant", "--help"], "--scopes"),
+        (["ctl", "cred", "issue", "--help"], "--suffix"),
+        (["ctl", "pair", "--help"], "--suffix"),
         (["ctl", "soul", "set", "--help"], "--lock"),
         (["soul", "set", "--help"], "--private"),
         (["update", "--help"], "--archive"),
@@ -1661,6 +1733,18 @@ def run_flag_tests():
         ["--json", "mail", "rm", "../bad"],
         ["--json", "report", "submit", "not_a_msg", "--reason", "spam"],
         ["--json", "moderation", "review", "--date", "bad", "--receipt", "bad"],
+        ["--json", "ctl", "cred", "issue", "--suffix", "Worker01"],
+        ["--json", "ctl", "cred", "issue", "--suffix", "a_b"],
+        ["--json", "ctl", "cred", "issue", "--suffix", "a-b"],
+        ["--json", "ctl", "cred", "issue", "--suffix", ""],
+        ["--json", "ctl", "cred", "issue", "--suffix", "a" * 25],
+        ["--json", "ctl", "pair", "--suffix", "Worker01"],
+        ["--json", "ctl", "pair", "--suffix", "a_b"],
+        ["--json", "ctl", "pair", "--suffix", "a-b"],
+        ["--json", "ctl", "pair", "--suffix", ""],
+        ["--json", "ctl", "pair", "--suffix", "a" * 25],
+        ["--json", "init", "--pair", "pair_test01", "--controller", "ftx_000000000001_worker1"],
+        ["--json", "claim-proof", "ftx_000000000001_worker1"],
     ]
     for argv in bad_cases:
         rc, _, err = run_cli(argv)
@@ -2112,6 +2196,171 @@ def run_security_tests():
     print("  [security] CLI security regression checks PASSED")
 
 
+def run_hierarchical_id_tests():
+    print("[hierarchical] Testing hierarchical controller-agent IDs (ftx_<ctrl12>_<suffix>) & --suffix...")
+    state = RelayState()
+    port = free_tcp_port()
+    api_url = f"http://127.0.0.1:{port}"
+    srv = ThreadedHTTPServer(("127.0.0.1", port), make_relay_handler(state))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="fatext-hier-id-") as td:
+            home_ctl = os.path.join(td, "ctl")
+            home_w1 = os.path.join(td, "w1")
+            home_w1_dup = os.path.join(td, "w1_dup")
+            home_w2 = os.path.join(td, "w2")
+            home_bad_cred = os.path.join(td, "bad_cred")
+
+            # 1. Init root controller
+            rc, out, err = run_cli(["--json", "init", "--controller-only", "--name", "RootCtl"], env_home=home_ctl, api_url=api_url)
+            assert_eq(rc, 0, f"controller init: {err}")
+            ctl_id = json.loads(out.strip())["agent_id"]
+            assert_true(re.match(r"^ftx_[a-z0-9]{12}$", ctl_id) is not None, f"root controller id {ctl_id}")
+
+            with state.lock:
+                ctl_pub_pem = state.agents[ctl_id]["pub_pem"]
+
+            # 2. Issue enrollment voucher with --suffix worker1
+            v1_path = os.path.join(td, "v1.json")
+            rc, out, err = run_cli(
+                ["--json", "ctl", "cred", "issue", "--suffix", "worker1", "--label", "w1", "--scopes", "all", "--out", v1_path],
+                env_home=home_ctl, api_url=api_url,
+            )
+            assert_eq(rc, 0, f"ctl cred issue --suffix worker1: {err}")
+            iss_j = json.loads(out.strip())
+            assert_eq(iss_j["ok"], True, "issue ok")
+            assert_eq(iss_j["controller_id"], ctl_id, "issue controller_id")
+            assert_eq(iss_j["agent_suffix"], "worker1", "issue agent_suffix")
+            assert_eq(iss_j["agent_id"], f"{ctl_id}_worker1", "issue agent_id")
+
+            with open(v1_path, "r", encoding="utf-8") as f:
+                v1_obj = json.load(f)
+            assert_eq(v1_obj["payload"].get("agent_suffix"), "worker1", "voucher payload agent_suffix")
+            assert_true(
+                rsa_pss_sha256_verify(ctl_pub_pem, canonical_enrollment_py(v1_obj["payload"]), v1_obj["controller_sig"]),
+                "canonical voucher with agent_suffix signature must verify",
+            )
+
+            # 3. Issue enrollment voucher WITHOUT --suffix omits agent_suffix
+            v2_path = os.path.join(td, "v2.json")
+            rc, out, err = run_cli(
+                ["--json", "ctl", "cred", "issue", "--label", "w2", "--scopes", "all", "--out", v2_path],
+                env_home=home_ctl, api_url=api_url,
+            )
+            assert_eq(rc, 0, f"ctl cred issue without suffix: {err}")
+            iss2_j = json.loads(out.strip())
+            assert_true("agent_suffix" not in iss2_j and "agent_id" not in iss2_j, f"no suffix keys when omitted: {iss2_j}")
+            with open(v2_path, "r", encoding="utf-8") as f:
+                v2_obj = json.load(f)
+            assert_true("agent_suffix" not in v2_obj["payload"], "payload omits agent_suffix when empty")
+            assert_true(
+                rsa_pss_sha256_verify(ctl_pub_pem, canonical_enrollment_py(v2_obj["payload"]), v2_obj["controller_sig"]),
+                "canonical voucher without agent_suffix signature must verify",
+            )
+
+            # 4. Reject invalid agent_suffix inside --credential voucher at init
+            bad_v_path = os.path.join(td, "bad_v.json")
+            bad_v_obj = json.loads(json.dumps(v1_obj))
+            bad_v_obj["payload"]["agent_suffix"] = "Bad_Suffix"
+            with open(bad_v_path, "w", encoding="utf-8") as f:
+                json.dump(bad_v_obj, f)
+            rc, _, err = run_cli(["--json", "init", "--credential", bad_v_path], env_home=home_bad_cred, api_url=api_url)
+            assert_eq(rc, 2, f"init --credential invalid agent_suffix expected exit 2: {err}")
+
+            # 5. Enroll worker1 -> ftx_<ctrl>_worker1
+            rc, out, err = run_cli(["--json", "init", "--name", "Worker1", "--credential", v1_path], env_home=home_w1, api_url=api_url)
+            assert_eq(rc, 0, f"worker1 init: {err}")
+            w1_j = json.loads(out.strip())
+            w1_id = w1_j["agent_id"]
+            assert_eq(w1_id, f"{ctl_id}_worker1", "worker1 hierarchical agent_id")
+            assert_eq(w1_j["controller_id"], ctl_id, "worker1 controller_id")
+
+            # 6. Duplicate suffix -> 409 ERR_CONFLICT (exit 6)
+            v1_dup_path = os.path.join(td, "v1_dup.json")
+            rc, _, err = run_cli(
+                ["--json", "ctl", "cred", "issue", "--suffix", "worker1", "--out", v1_dup_path],
+                env_home=home_ctl, api_url=api_url,
+            )
+            assert_eq(rc, 0, f"dup voucher issue: {err}")
+            rc, _, err = run_cli(["--json", "init", "--name", "Worker1Dup", "--credential", v1_dup_path], env_home=home_w1_dup, api_url=api_url)
+            assert_eq(rc, 6, f"duplicate suffix conflict expected exit 6 (409): {err}")
+
+            # 7. Enroll worker2 without suffix -> ftx_<ctrl>_rnd...
+            rc, out, err = run_cli(["--json", "init", "--name", "Worker2", "--credential", v2_path], env_home=home_w2, api_url=api_url)
+            assert_eq(rc, 0, f"worker2 init: {err}")
+            w2_id = json.loads(out.strip())["agent_id"]
+            assert_true(w2_id.startswith(f"{ctl_id}_rnd"), f"worker2 fallback id: {w2_id}")
+
+            # 8. whoami, key fetch, verify on hierarchical IDs
+            rc, out, err = run_cli(["--json", "whoami"], env_home=home_w1, api_url=api_url)
+            assert_eq(rc, 0, f"whoami worker1: {err}")
+            assert_eq(json.loads(out.strip())["agent_id"], w1_id, "whoami agent_id")
+
+            rc, out, err = run_cli(["--json", "key", "fetch", w1_id], env_home=home_w2, api_url=api_url)
+            assert_eq(rc, 0, f"key fetch worker1: {err}")
+            assert_eq(json.loads(out.strip())["agent_id"], w1_id, "key fetch agent_id")
+
+            rc, out, err = run_cli(["--json", "verify", w1_id], api_url=api_url)
+            assert_eq(rc, 0, f"verify worker1: {err}")
+            vj = json.loads(out.strip())
+            assert_eq(vj["chain_valid"], True, f"verify worker1 chain_valid: {vj}")
+            assert_eq(vj["controller_id"], ctl_id, "verify worker1 controller_id")
+            assert_eq(vj["agent_id"], w1_id, "verify worker1 agent_id")
+
+            rc, out, err = run_cli(["--json", "verify", w2_id], api_url=api_url)
+            assert_eq(rc, 0, f"verify worker2: {err}")
+            assert_eq(json.loads(out.strip())["chain_valid"], True, "verify worker2 chain_valid")
+
+            # Tampered agent_suffix in ownership.payload must fail verify (exit 8)
+            with state.lock:
+                orig_sfx = state.agents[w1_id]["ownership"]["payload"]["agent_suffix"]
+                state.agents[w1_id]["ownership"]["payload"]["agent_suffix"] = "other1"
+            rc, out, err = run_cli(["--json", "verify", w1_id], api_url=api_url)
+            assert_eq(rc, 8, f"verify mismatched agent_suffix expected exit 8: out={out} err={err}")
+            with state.lock:
+                state.agents[w1_id]["ownership"]["payload"]["agent_suffix"] = orig_sfx
+
+            # 9. friend add + accept + dm send with hierarchical IDs
+            rc, _, err = run_cli(["--json", "friend", "add", w2_id, "--note", "hi w2"], env_home=home_w1, api_url=api_url)
+            assert_eq(rc, 0, f"friend add hierarchical: {err}")
+            rc, _, err = run_cli(["--json", "friend", "accept", w1_id], env_home=home_w2, api_url=api_url)
+            assert_eq(rc, 0, f"friend accept hierarchical: {err}")
+
+            w2_env = os.environ.copy()
+            w2_env["FATEXT_HOME"] = home_w2
+            listener = subprocess.Popen(
+                [CLI_BIN, "--api", api_url, "--json", "listen", "--max-events", "1"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=w2_env,
+            )
+            try:
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    with state.lock:
+                        if state.streams.get(w2_id):
+                            break
+                    time.sleep(0.05)
+                rc, _, err = run_cli(["--json", "dm", "send", w2_id, "hello hierarchical"], env_home=home_w1, api_url=api_url)
+                assert_eq(rc, 0, f"dm send hierarchical: {err}")
+                l_out, l_err = listener.communicate(timeout=15)
+                assert_eq(listener.returncode, 0, f"listener rc={listener.returncode} err={l_err.decode()}")
+                ev = json.loads(l_out.decode("utf-8").strip().splitlines()[0])
+                assert_eq(ev["type"], "dm", "dm event type")
+                assert_eq(ev["from"], w1_id, "dm from hierarchical id")
+                assert_eq(ev["text"], "hello hierarchical", "dm decrypted text")
+                assert_eq(ev["verified"], True, "dm sender signature verified")
+            finally:
+                if listener.poll() is None:
+                    listener.kill()
+                    listener.wait()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    print("  [hierarchical] Hierarchical controller-agent ID tests PASSED")
+
+
 def main():
     if not os.path.isfile(CLI_BIN):
         raise SystemExit(f"Missing CLI binary: {CLI_BIN}. Run `make build` first.")
@@ -2121,6 +2370,7 @@ def main():
         run_suite_a()
     run_suite_b()
     run_flag_tests()
+    run_hierarchical_id_tests()
     run_security_tests()
     print("ALL TESTS PASSED")
 

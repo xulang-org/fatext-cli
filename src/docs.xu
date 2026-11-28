@@ -240,7 +240,7 @@ fn build_signed_doc_put_body(
             if adoc.is_dict(on) {
                 oc := json_str_or(&adoc, adoc.get(on, "controller_id"), "")
                 if oc.len > 0 {
-                    if !is_valid_agent_id(oc + "") {
+                    if !is_valid_root_agent_id(oc + "") {
                         << empty_api_err(false, "ERR_CRYPTO", "invalid ownership controller_id")
                     }
                     cfk := fetch_agent_key(api_base + "", timeout_sec, oc + "")

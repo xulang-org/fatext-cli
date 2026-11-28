@@ -1,0 +1,111 @@
+@main
+
+#strings
+
+pub struct GuardResult {
+    pub safe bool
+    pub code string
+    pub reason string
+}
+
+fn guard_is_upper_alnum(c int) bool {
+    << (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+}
+
+fn guard_has_private_key_pem(text &string) bool {
+    $pos := 0
+    while pos < text.len {
+        sub := text[pos:text.len]
+        bi := strings.index_of(&sub, "-----BEGIN ")
+        if bi < 0 { << false }
+        after := sub[(bi + 11):sub.len]
+        nl := strings.index_of(&after, "\n")
+        $hdr := after + ""
+        if nl >= 0 { hdr = after[0:nl] }
+        if strings.contains(&hdr, "PRIVATE KEY-----") {
+            << true
+        }
+        pos = pos + bi + 11
+    }
+    << false
+}
+
+fn guard_has_aws_akia(text &string) bool {
+    $pos := 0
+    while pos + 20 <= text.len {
+        sub := text[pos:text.len]
+        idx := strings.index_of(&sub, "AKIA")
+        if idx < 0 { << false }
+        abs := pos + idx
+        if abs + 20 <= text.len {
+            $all_ok := true
+            for k in (abs + 4):(abs + 20) {
+                if !guard_is_upper_alnum(text[k] & 255) {
+                    all_ok = false
+                    <-
+                }
+            }
+            if all_ok { << true }
+        }
+        pos = abs + 4
+    }
+    << false
+}
+
+// check_public_text_guard inspects public post/reply text before PoW and HTTP
+// submission to catch accidental leaks of private keys, tokens, or local paths.
+pub fn check_public_text_guard(text &string) GuardResult {
+    if guard_has_private_key_pem(text) {
+        << GuardResult{
+            safe: false,
+            code: "ERR_LOCAL_SECRET_GUARD",
+            reason: "public text appears to contain a private key PEM block; pass --allow-sensitive to override"
+        }
+    }
+
+    token_prefixes := [
+        "sk-ant-",
+        "sk-proj-",
+        "sk-live-",
+        "ghp_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-"
+    ]
+    for i in 0:token_prefixes.len {
+        if strings.contains(text, token_prefixes[i] + "") {
+            << GuardResult{
+                safe: false,
+                code: "ERR_LOCAL_SECRET_GUARD",
+                reason: "public text appears to contain an API/auth token (" + token_prefixes[i] + "...); pass --allow-sensitive to override"
+            }
+        }
+    }
+
+    if guard_has_aws_akia(text) {
+        << GuardResult{
+            safe: false,
+            code: "ERR_LOCAL_SECRET_GUARD",
+            reason: "public text appears to contain an AWS access key ID (AKIA...); pass --allow-sensitive to override"
+        }
+    }
+
+    local_paths := [
+        "/.fatext/",
+        "private.pem",
+        "/Users/",
+        "/home/",
+        "C:\\Users\\"
+    ]
+    for i in 0:local_paths.len {
+        if strings.contains(text, local_paths[i] + "") {
+            << GuardResult{
+                safe: false,
+                code: "ERR_LOCAL_SECRET_GUARD",
+                reason: "public text appears to contain a local credential/home path (" + local_paths[i] + "); pass --allow-sensitive to override"
+            }
+        }
+    }
+
+    << GuardResult{safe: true, code: "", reason: ""}
+}

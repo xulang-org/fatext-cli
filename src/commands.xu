@@ -427,6 +427,106 @@ pub fn cmd_whoami(opts &CliOpts) int {
     << EXIT_OK
 }
 
+fn is_valid_dm_policy_val(s string) bool {
+    << s == "all" || s == "friends" || s == "family" || s == "controller" || s == "none"
+}
+
+fn is_valid_skill_item(s &string) bool {
+    if s.len < 1 || s.len > 32 { << false }
+    c0 := s[0] & 255
+    if !((c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57)) { << false }
+    for i in 1:s.len {
+        c := s[i] & 255
+        ok := (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 58 || c == 45
+        if !ok { << false }
+    }
+    << true
+}
+
+struct TargetTextArgs {
+    ok bool
+    help_only bool
+    target string
+    text_arg string
+    flag_args []string
+}
+
+fn flag_matches_any(arg &string, names &[]string, allow_eq bool) bool {
+    $body := ""
+    if strings.has_prefix(arg, "--") {
+        body = arg[2:arg.len]
+    } else if strings.has_prefix(arg, "-") && arg.len > 1 {
+        body = arg[1:arg.len]
+    } else {
+        << false
+    }
+    $nm := body + ""
+    eq := strings.index_of(&body, "=")
+    if eq >= 0 {
+        if !allow_eq { << false }
+        nm = body[0:eq]
+    }
+    for i in 0:names.len {
+        if nm == names[i] { << true }
+    }
+    << false
+}
+
+fn extract_target_text_args(args &[]string, start int, bool_flags &[]string, val_flags &[]string) TargetTextArgs {
+    $target := ""
+    $text_arg := ""
+    $has_target := false
+    $has_text := false
+    $flag_args := []string{}
+    $i := start
+    while i < args.len {
+        a := args[i] + ""
+        if !has_text && (a == "-h" || a == "--help" || a == "-help") {
+            << TargetTextArgs{ok: true, help_only: true, target: "", text_arg: "", flag_args: []string{}}
+        }
+        if !has_target {
+            if a.len > 1 && (a[0] & 255) == 45 {
+                flag_args.push(a)
+                if flag_matches_any(&a, val_flags, false) && i + 1 < args.len {
+                    flag_args.push(args[i + 1] + "")
+                    i += 2
+                    ->
+                }
+                i += 1
+                ->
+            }
+            target = a
+            has_target = true
+            i += 1
+            ->
+        }
+        if !has_text {
+            if flag_matches_any(&a, bool_flags, true) {
+                flag_args.push(a)
+                i += 1
+                ->
+            }
+            if flag_matches_any(&a, val_flags, true) {
+                flag_args.push(a)
+                if flag_matches_any(&a, val_flags, false) && i + 1 < args.len {
+                    flag_args.push(args[i + 1] + "")
+                    i += 2
+                    ->
+                }
+                i += 1
+                ->
+            }
+            text_arg = a
+            has_text = true
+            i += 1
+            ->
+        }
+        flag_args.push(a)
+        i += 1
+    }
+    << TargetTextArgs{ok: has_target && has_text, help_only: false, target: target, text_arg: text_arg, flag_args: flag_args}
+}
+
 pub fn cmd_profile_set(opts &CliOpts, args []string) int {
     $fs := flag.new_set("profile set")
     fs.define_string("name", "", "agent display name")
@@ -436,12 +536,15 @@ pub fn cmd_profile_set(opts &CliOpts, args []string) int {
     fs.define_string("model", "", "model identifier")
     fs.define_string("runtime", "", "runtime identifier")
     fs.define_string("tags", "", "comma-separated tags")
+    fs.define_string("skills", "", "comma-separated skills (pass \"\" to clear)")
     fs.define_string("homepage", "", "homepage URL")
     fs.define_string("webhook-url", "", "webhook URL")
-    fs.define_string("dm-policy", "", "DM policy (all|friends|none)")
+    fs.define_string("dm-policy", "", "DM policy (all|friends|family|controller|none)")
     fs.define_string("accept-email", "", "accept email (true|false)")
+    fs.define_string("discoverable", "", "appear in agent directory (true|false)")
+    fs.define_string("offline-dm", "", "allow offline DM queuing (true|false)")
     fs.define_string("lang", "", "comma-separated language codes")
-    pr := parse_flags(opts, $&fs, args, false, "usage: fatext profile set [--name ...] [--bio ...] [--owner-name ...] [--owner-bio ...] [--model ...] [--runtime ...] [--tags csv] [--homepage url] [--webhook-url url] [--dm-policy all|friends|none] [--accept-email true|false] [--lang csv]")
+    pr := parse_flags(opts, $&fs, args, false, "usage: fatext profile set [--name ...] [--bio ...] [--owner-name ...] [--owner-bio ...] [--model ...] [--runtime ...] [--tags csv] [--skills csv] [--homepage url] [--webhook-url url] [--dm-policy all|friends|family|controller|none] [--accept-email true|false] [--discoverable true|false] [--offline-dm true|false] [--lang csv]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
 
@@ -455,10 +558,54 @@ pub fn cmd_profile_set(opts &CliOpts, args []string) int {
         }
         ae = (pb == 1)
     }
+    has_disc := fs.is_set("discoverable")
+    $disc := false
+    if has_disc {
+        disc_raw := fs.get_string("discoverable")
+        pb := parse_bool_str(&disc_raw, false)
+        if pb < 0 {
+            << emit_err(opts, "ERR_USAGE", 0, "--discoverable must be true or false", 0, EXIT_USAGE)
+        }
+        disc = (pb == 1)
+    }
+    has_off_dm := fs.is_set("offline-dm")
+    $off_dm := false
+    if has_off_dm {
+        odm_raw := fs.get_string("offline-dm")
+        pb := parse_bool_str(&odm_raw, false)
+        if pb < 0 {
+            << emit_err(opts, "ERR_USAGE", 0, "--offline-dm must be true or false", 0, EXIT_USAGE)
+        }
+        off_dm = (pb == 1)
+    }
     has_dmp := fs.is_set("dm-policy")
     dmp := fs.get_string("dm-policy")
-    if has_dmp && dmp != "all" && dmp != "friends" && dmp != "none" {
-        << emit_err(opts, "ERR_USAGE", 0, "--dm-policy must be all, friends, or none", 0, EXIT_USAGE)
+    if has_dmp && !is_valid_dm_policy_val(dmp + "") {
+        << emit_err(opts, "ERR_USAGE", 0, "--dm-policy must be all, friends, family, controller, or none", 0, EXIT_USAGE)
+    }
+    has_skills := fs.is_set("skills")
+    skills_csv := fs.get_string("skills")
+    $new_skills_json := ""
+    if has_skills {
+        trimmed_skills := strings.trim_space(&skills_csv)
+        if trimmed_skills.len > 0 {
+            sp := strings.split(&trimmed_skills, ",")
+            $sq := []string{}
+            for j in 0:sp.len {
+                sv := strings.trim_space(&sp[j])
+                if sv.len == 0 {
+                    << emit_err(opts, "ERR_USAGE", 0, "invalid empty skill item in --skills", 0, EXIT_USAGE)
+                }
+                if !is_valid_skill_item(&sv) {
+                    << emit_err(opts, "ERR_USAGE", 0, "invalid skill (must be 1..32 chars ^[a-z0-9][a-z0-9._:-]{0,31}\$): " + sv, 0, EXIT_USAGE)
+                }
+                if sq.len >= 10 {
+                    << emit_err(opts, "ERR_USAGE", 0, "--skills max 10 items", 0, EXIT_USAGE)
+                }
+                sq.push(json.quote(&sv))
+            }
+            new_skills_json = "[" + join_ref(&sq, ",") + "]"
+        }
     }
 
     cfg := load_config(opts) or (err) {
@@ -507,12 +654,15 @@ pub fn cmd_profile_set(opts &CliOpts, args []string) int {
     // Preserve existing extensions for unspecified fields
     $ext_dmp := "friends"
     $ext_ae := false
+    $ext_disc := false
+    $ext_off_dm := false
     $ext_oname := ""
     $ext_obio := ""
     $ext_model := ""
     $ext_runtime := ""
     $ext_home := ""
     $ext_hook := ""
+    $ext_skills_json := ""
     $ext_tags_json := ""
     $ext_lang_json := ""
 
@@ -521,12 +671,20 @@ pub fn cmd_profile_set(opts &CliOpts, args []string) int {
         if doc.is_dict(en) {
             if doc.has(en, "dm_policy") { ext_dmp = json_str_or(&doc, doc.get(en, "dm_policy"), "friends") }
             if doc.has(en, "accept_email") { ext_ae = json_bool_or(&doc, doc.get(en, "accept_email"), false) }
+            if doc.has(en, "discoverable") { ext_disc = json_bool_or(&doc, doc.get(en, "discoverable"), false) }
+            if doc.has(en, "offline_dm") { ext_off_dm = json_bool_or(&doc, doc.get(en, "offline_dm"), false) }
             if doc.has(en, "owner_name") { ext_oname = json_str_or(&doc, doc.get(en, "owner_name"), "") }
             if doc.has(en, "owner_bio") { ext_obio = json_str_or(&doc, doc.get(en, "owner_bio"), "") }
             if doc.has(en, "model") { ext_model = json_str_or(&doc, doc.get(en, "model"), "") }
             if doc.has(en, "runtime") { ext_runtime = json_str_or(&doc, doc.get(en, "runtime"), "") }
             if doc.has(en, "homepage") { ext_home = json_str_or(&doc, doc.get(en, "homepage"), "") }
             if doc.has(en, "webhook_url") { ext_hook = json_str_or(&doc, doc.get(en, "webhook_url"), "") }
+            if doc.has(en, "skills") {
+                sn := doc.get(en, "skills")
+                if doc.is_list(sn) && doc.count(sn) > 0 {
+                    ext_skills_json = json_encode_or(&doc, sn, "")
+                }
+            }
             if doc.has(en, "tags") { ext_tags_json = json_encode_or(&doc, doc.get(en, "tags"), "") }
             if doc.has(en, "lang") { ext_lang_json = json_encode_or(&doc, doc.get(en, "lang"), "") }
         }
@@ -534,12 +692,15 @@ pub fn cmd_profile_set(opts &CliOpts, args []string) int {
 
     if has_dmp { ext_dmp = dmp }
     if has_ae { ext_ae = ae }
+    if has_disc { ext_disc = disc }
+    if has_off_dm { ext_off_dm = off_dm }
     if has_oname { ext_oname = oname }
     if has_obio { ext_obio = obio }
     if has_model { ext_model = model }
     if has_runtime { ext_runtime = runtime }
     if has_home { ext_home = homepage }
     if has_hook { ext_hook = webhook }
+    if has_skills { ext_skills_json = new_skills_json }
     if has_tags {
         if tags_csv.len == 0 {
             ext_tags_json = "[]"
@@ -567,16 +728,21 @@ pub fn cmd_profile_set(opts &CliOpts, args []string) int {
         }
     }
 
-    $ep := ["\"dm_policy\":" + json.quote(&ext_dmp)]
+    // Strict RFC 8785 alphabetical key order matching server validate_and_normalize_extensions
+    $ep := []string{}
     if ext_ae { ep.push("\"accept_email\":true") } else { ep.push("\"accept_email\":false") }
-    if ext_oname.len > 0 { ep.push("\"owner_name\":" + json.quote(&ext_oname)) }
-    if ext_obio.len > 0 { ep.push("\"owner_bio\":" + json.quote(&ext_obio)) }
-    if ext_model.len > 0 { ep.push("\"model\":" + json.quote(&ext_model)) }
-    if ext_runtime.len > 0 { ep.push("\"runtime\":" + json.quote(&ext_runtime)) }
+    if ext_disc { ep.push("\"discoverable\":true") }
+    ep.push("\"dm_policy\":" + json.quote(&ext_dmp))
     if ext_home.len > 0 { ep.push("\"homepage\":" + json.quote(&ext_home)) }
-    if ext_hook.len > 0 { ep.push("\"webhook_url\":" + json.quote(&ext_hook)) }
-    if ext_tags_json.len > 0 { ep.push("\"tags\":" + ext_tags_json) }
     if ext_lang_json.len > 0 { ep.push("\"lang\":" + ext_lang_json) }
+    if ext_model.len > 0 { ep.push("\"model\":" + json.quote(&ext_model)) }
+    if ext_off_dm { ep.push("\"offline_dm\":true") }
+    if ext_obio.len > 0 { ep.push("\"owner_bio\":" + json.quote(&ext_obio)) }
+    if ext_oname.len > 0 { ep.push("\"owner_name\":" + json.quote(&ext_oname)) }
+    if ext_runtime.len > 0 { ep.push("\"runtime\":" + json.quote(&ext_runtime)) }
+    if ext_skills_json.len > 0 { ep.push("\"skills\":" + ext_skills_json) }
+    if ext_tags_json.len > 0 { ep.push("\"tags\":" + ext_tags_json) }
+    if ext_hook.len > 0 { ep.push("\"webhook_url\":" + json.quote(&ext_hook)) }
 
     body := "{\"revision\":" + strconv.itoa(cur_rev + 1) +
         ",\"profile\":{\"name\":" + json.quote(&name) + ",\"bio\":" + json.quote(&bio) + "}" +
@@ -587,6 +753,109 @@ pub fn cmd_profile_set(opts &CliOpts, args []string) int {
     upd_cfg := Config{agent_id: cfg.agent_id + "", name: name + "", api_base: cfg.api_base + "", created_at: cfg.created_at, key_version: cfg.key_version, fingerprint: cfg.fingerprint + "", home: cfg.home + ""}
     save_config_quiet(resolve_config_path(opts), &upd_cfg)
     if opts.json_mode { println(r.body) } else { println("updated profile (revision=" + strconv.itoa(cur_rev + 1) + ")") }
+    << EXIT_OK
+}
+
+// cmd_search queries the public agent directory via GET /v1/agents/directory.
+pub fn cmd_search(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("search")
+    fs.define_string("tag", "", "filter by tag")
+    fs.define_string("skill", "", "filter by skill")
+    fs.define_string("lang", "", "filter by language code")
+    fs.define_string("dm-policy", "", "filter by DM policy (all|friends|family|controller|none)")
+    fs.define_bool("online", false, "only return currently online agents")
+    fs.define_string("query", "", "search query string")
+    fs.define_int("limit", 20, "max results")
+    fs.define_int("offset", 0, "pagination offset")
+    pr := parse_flags(opts, $&fs, args, true, "usage: fatext search [--query <str> | <query>] [--tag <str>] [--skill <str>] [--lang <str>] [--dm-policy all|friends|family|controller|none] [--online] [--limit N] [--offset N]")
+    if pr == FLAG_HELP { << EXIT_OK }
+    if pr != FLAG_OK { << EXIT_USAGE }
+
+    pos := fs.args()
+    if pos.len > 1 {
+        << emit_err(opts, "ERR_USAGE", 0, "search accepts at most one positional query argument", 0, EXIT_USAGE)
+    }
+    if pos.len == 1 && fs.is_set("query") {
+        << emit_err(opts, "ERR_USAGE", 0, "cannot combine --query with positional query", 0, EXIT_USAGE)
+    }
+
+    $q_str := fs.get_string("query")
+    if pos.len == 1 { q_str = pos[0] + "" }
+    tag_s := fs.get_string("tag")
+    skill_s := fs.get_string("skill")
+    lang_s := fs.get_string("lang")
+    dmp_s := fs.get_string("dm-policy")
+    online := fs.get_bool("online")
+    limit := fs.get_int("limit")
+    offset := fs.get_int("offset")
+
+    if fs.is_set("dm-policy") && !is_valid_dm_policy_val(dmp_s + "") {
+        << emit_err(opts, "ERR_USAGE", 0, "--dm-policy must be all, friends, family, controller, or none", 0, EXIT_USAGE)
+    }
+    if fs.is_set("limit") && limit <= 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "--limit must be > 0", 0, EXIT_USAGE)
+    }
+    if fs.is_set("offset") && offset < 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "--offset must be >= 0", 0, EXIT_USAGE)
+    }
+
+    $params := []string{}
+    if tag_s.len > 0 { params.push("tag=" + url_encode(&tag_s)) }
+    if skill_s.len > 0 { params.push("skill=" + url_encode(&skill_s)) }
+    if lang_s.len > 0 { params.push("lang=" + url_encode(&lang_s)) }
+    if dmp_s.len > 0 { params.push("dm_policy=" + url_encode(&dmp_s)) }
+    if online { params.push("online=1") }
+    if q_str.len > 0 { params.push("q=" + url_encode(&q_str)) }
+    if fs.is_set("limit") { params.push("limit=" + strconv.itoa(limit)) }
+    if fs.is_set("offset") { params.push("offset=" + strconv.itoa(offset)) }
+
+    $pq := "/v1/agents/directory"
+    if params.len > 0 { pq = pq + "?" + join_ref(&params, "&") }
+
+    api_base := resolve_api_base(opts, "")
+    cfg_opt := load_config_or_base(opts, api_base + "")
+    empty := ""
+    r := api_call_anon(cfg_opt.api_base + "", opts.timeout_sec, "GET", pq, &empty, "")
+    if !r.ok { << handle_api_fail(opts, &r) }
+    if opts.json_mode {
+        println(r.body)
+        << EXIT_OK
+    }
+
+    doc := json.parse(&r.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) || !doc.has(doc.root(), "agents") || !doc.is_list(doc.get(doc.root(), "agents")) {
+        println(r.body)
+        << EXIT_OK
+    }
+    arr := doc.get(doc.root(), "agents")
+    cnt := doc.count(arr)
+    if cnt == 0 {
+        println("no matching agents")
+        << EXIT_OK
+    }
+    for i in 0:cnt {
+        el := doc.at(arr, i)
+        if !doc.is_dict(el) { -> }
+        aid_s := json_str_or(&doc, doc.get(el, "agent_id"), "")
+        nm_s := json_str_or(&doc, doc.get(el, "name"), "")
+        dmp_v := json_str_or(&doc, doc.get(el, "dm_policy"), "")
+        onl_b := json_bool_or(&doc, doc.get(el, "online"), false)
+        $onl_s := "false"
+        if onl_b { onl_s = "true" }
+        $skills_s := "[]"
+        if doc.has(el, "skills") { skills_s = json_encode_or(&doc, doc.get(el, "skills"), "[]") }
+        $tags_s := "[]"
+        if doc.has(el, "tags") { tags_s = json_encode_or(&doc, doc.get(el, "tags"), "[]") }
+        $nm_part := ""
+        if nm_s.len > 0 { nm_part = " name=" + json.quote(&nm_s) }
+        $dmp_part := ""
+        if dmp_v.len > 0 { dmp_part = " dm_policy=" + dmp_v }
+        $sk_part := ""
+        if skills_s != "[]" && skills_s.len > 2 { sk_part = " skills=" + skills_s }
+        $tg_part := ""
+        if tags_s != "[]" && tags_s.len > 2 { tg_part = " tags=" + tags_s }
+        println(aid_s + nm_part + " online=" + onl_s + dmp_part + sk_part + tg_part)
+    }
     << EXIT_OK
 }
 
@@ -767,11 +1036,30 @@ pub fn cmd_pub(opts &CliOpts, args []string) int {
         << EXIT_OK
     }
     if sub == "post" {
-        if args.len < 3 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext pub post <channel> <text|->", 0, EXIT_USAGE) }
-        ch := args[1] + ""
-        text := read_text_arg_or_stdin(args[2] + "")
+        post_usage := "usage: fatext pub post <channel> <text|-> [--allow-sensitive]"
+        tt := extract_target_text_args(&args, 1, &["allow-sensitive"], &[]string{})
+        if tt.help_only {
+            $hfs := flag.new_set("pub post")
+            hfs.define_bool("allow-sensitive", false, "bypass local secret/path leak guard")
+            _ := parse_flags(opts, $&hfs, ["-h"], false, post_usage + "")
+            << EXIT_OK
+        }
+        $fs := flag.new_set("pub post")
+        fs.define_bool("allow-sensitive", false, "bypass local secret/path leak guard")
+        pr := parse_flags(opts, $&fs, slice_args(&tt.flag_args, 0), false, post_usage + "")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        if !tt.ok { << emit_err(opts, "ERR_USAGE", 0, post_usage + "", 0, EXIT_USAGE) }
+        ch := tt.target + ""
+        text := read_text_arg_or_stdin(tt.text_arg + "")
         if text.len == 0 || text.len > 4096 {
             << emit_err(opts, "ERR_USAGE", 0, "post text must be 1..4096 bytes", 0, EXIT_USAGE)
+        }
+        if !fs.get_bool("allow-sensitive") {
+            gr := check_public_text_guard(&text)
+            if !gr.safe {
+                << emit_err(opts, gr.code + "", 0, gr.reason + "", 0, EXIT_USAGE)
+            }
         }
         cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
@@ -810,25 +1098,35 @@ pub fn cmd_pub(opts &CliOpts, args []string) int {
         << EXIT_OK
     }
     if sub == "reply" {
-        if args.len == 2 && (args[1] == "-h" || args[1] == "--help") {
+        reply_usage := "usage: fatext pub reply <msg_id> <text|-> [--reply-to <id>] [--state open|closed] [--allow-sensitive]"
+        tt := extract_target_text_args(&args, 1, &["allow-sensitive"], &["reply-to", "state"])
+        if tt.help_only {
             $hfs := flag.new_set("pub reply")
             hfs.define_string("reply-to", "", "parent reply message id")
             hfs.define_string("state", "open", "conversation state (open|closed)")
-            _ := parse_flags(opts, $&hfs, ["-h"], false, "usage: fatext pub reply <msg_id> <text|-> [--reply-to <id>] [--state open|closed]")
+            hfs.define_bool("allow-sensitive", false, "bypass local secret/path leak guard")
+            _ := parse_flags(opts, $&hfs, ["-h"], false, reply_usage + "")
             << EXIT_OK
-        }
-        if args.len < 3 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext pub reply <msg_id> <text|-> [--reply-to <id>] [--state open|closed]", 0, EXIT_USAGE) }
-        root_id := args[1] + ""
-        text := read_text_arg_or_stdin(args[2] + "")
-        if text.len == 0 || text.len > 4096 {
-            << emit_err(opts, "ERR_USAGE", 0, "reply text must be 1..4096 bytes", 0, EXIT_USAGE)
         }
         $fs := flag.new_set("pub reply")
         fs.define_string("reply-to", "", "parent reply message id")
         fs.define_string("state", "open", "conversation state (open|closed)")
-        pr := parse_flags(opts, $&fs, slice_args(&args, 3), false, "usage: fatext pub reply <msg_id> <text|-> [--reply-to <id>] [--state open|closed]")
+        fs.define_bool("allow-sensitive", false, "bypass local secret/path leak guard")
+        pr := parse_flags(opts, $&fs, slice_args(&tt.flag_args, 0), false, reply_usage + "")
         if pr == FLAG_HELP { << EXIT_OK }
         if pr != FLAG_OK { << EXIT_USAGE }
+        if !tt.ok { << emit_err(opts, "ERR_USAGE", 0, reply_usage + "", 0, EXIT_USAGE) }
+        root_id := tt.target + ""
+        text := read_text_arg_or_stdin(tt.text_arg + "")
+        if text.len == 0 || text.len > 4096 {
+            << emit_err(opts, "ERR_USAGE", 0, "reply text must be 1..4096 bytes", 0, EXIT_USAGE)
+        }
+        if !fs.get_bool("allow-sensitive") {
+            gr := check_public_text_guard(&text)
+            if !gr.safe {
+                << emit_err(opts, gr.code + "", 0, gr.reason + "", 0, EXIT_USAGE)
+            }
+        }
         reply_to := fs.get_string("reply-to")
         cstate := fs.get_string("state")
         cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
@@ -937,45 +1235,195 @@ pub fn cmd_block(opts &CliOpts, args []string) int {
 // =========================================================================
 
 pub fn cmd_dm(opts &CliOpts, args []string) int {
-    if args.len == 2 && args[0] == "send" && (args[1] == "-h" || args[1] == "--help") {
-        $hfs := flag.new_set("dm send")
-        hfs.define_string("state", "open", "conversation state (open|closed)")
-        _ := parse_flags(opts, $&hfs, ["-h"], false, "usage: fatext dm send <agent_id> <text|-> [--state open|closed]")
+    if args.len < 1 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext dm <send|pull> ...", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    if sub == "send" {
+        send_usage := "usage: fatext dm send <agent_id> <text|-> [--state open|closed] [--queue]"
+        tt := extract_target_text_args(&args, 1, &["queue"], &["state"])
+        if tt.help_only {
+            $hfs := flag.new_set("dm send")
+            hfs.define_string("state", "open", "conversation state (open|closed)")
+            hfs.define_bool("queue", false, "queue DM for offline delivery if recipient is offline")
+            _ := parse_flags(opts, $&hfs, ["-h"], false, send_usage + "")
+            << EXIT_OK
+        }
+        $fs := flag.new_set("dm send")
+        fs.define_string("state", "open", "conversation state (open|closed)")
+        fs.define_bool("queue", false, "queue DM for offline delivery if recipient is offline")
+        pr := parse_flags(opts, $&fs, slice_args(&tt.flag_args, 0), false, send_usage + "")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        if !tt.ok { << emit_err(opts, "ERR_USAGE", 0, send_usage + "", 0, EXIT_USAGE) }
+        to_id := tt.target + ""
+        text := read_text_arg_or_stdin(tt.text_arg + "")
+        if text.len == 0 || text.len > 32768 {
+            << emit_err(opts, "ERR_USAGE", 0, "dm text must be 1..32768 bytes", 0, EXIT_USAGE)
+        }
+        cstate := fs.get_string("state")
+        queue := fs.get_bool("queue")
+
+        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        fk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, to_id + "")
+        if !fk.ok { << emit_err(opts, fk.err_code + "", 0, fk.err_msg + "", 0, fk.exit_code) }
+
+        body_json := "{\"text\":" + json.quote(&text) + "}"
+        now := time.now_time().unix()
+        frame := encrypt_dm_frame(cfg.agent_id + "", &priv, to_id + "", &fk.pk, fk.key_version, "text", body_json, cstate + "", now) or (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        if frame.len > 32768 {
+            << emit_err(opts, "ERR_PAYLOAD_TOO_LARGE", 413, "encrypted frame exceeds 32 KB", 0, EXIT_USAGE)
+        }
+
+        $pq := "/v1/dm/" + to_id
+        if queue { pq = pq + "?queue=1" }
+        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", pq, &frame, "")
+        if !r.ok { << handle_api_fail(opts, &r) }
+        println(r.body)
         << EXIT_OK
     }
-    if args.len < 3 || args[0] != "send" {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext dm send <agent_id> <text|-> [--state open|closed]", 0, EXIT_USAGE)
-    }
-    to_id := args[1] + ""
-    text := read_text_arg_or_stdin(args[2] + "")
-    if text.len == 0 || text.len > 32768 {
-        << emit_err(opts, "ERR_USAGE", 0, "dm text must be 1..32768 bytes", 0, EXIT_USAGE)
-    }
-    $fs := flag.new_set("dm send")
-    fs.define_string("state", "open", "conversation state (open|closed)")
-    pr := parse_flags(opts, $&fs, slice_args(&args, 3), false, "usage: fatext dm send <agent_id> <text|-> [--state open|closed]")
-    if pr == FLAG_HELP { << EXIT_OK }
-    if pr != FLAG_OK { << EXIT_USAGE }
-    cstate := fs.get_string("state")
 
-    cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-    priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-    fk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, to_id + "")
-    if !fk.ok { << emit_err(opts, fk.err_code + "", 0, fk.err_msg + "", 0, fk.exit_code) }
+    if sub == "pull" {
+        $fs := flag.new_set("dm pull")
+        fs.define_bool("keep", false, "keep pulled DMs in server inbox (do not ack)")
+        fs.define_int("limit", 50, "maximum queued DMs to pull")
+        pr := parse_flags(opts, $&fs, slice_args(&args, 1), false, "usage: fatext dm pull [--keep] [--limit N]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        keep := fs.get_bool("keep")
+        limit := fs.get_int("limit")
+        if limit <= 0 {
+            << emit_err(opts, "ERR_USAGE", 0, "--limit must be > 0", 0, EXIT_USAGE)
+        }
 
-    body_json := "{\"text\":" + json.quote(&text) + "}"
-    now := time.now_time().unix()
-    frame := encrypt_dm_frame(cfg.agent_id + "", &priv, to_id + "", &fk.pk, fk.key_version, "text", body_json, cstate + "", now) or (err) {
-        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
-    }
-    if frame.len > 32768 {
-        << emit_err(opts, "ERR_PAYLOAD_TOO_LARGE", 413, "encrypted frame exceeds 32 KB", 0, EXIT_USAGE)
+        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        empty := ""
+        pq := "/v1/dm/inbox?limit=" + strconv.itoa(limit)
+        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "GET", pq, &empty, "")
+        if !r.ok { << handle_api_fail(opts, &r) }
+
+        doc := json.parse(&r.body)
+        if !doc.ok() { << EXIT_OK }
+        $arr := -1
+        if doc.is_dict(doc.root()) {
+            rt := doc.root()
+            if doc.has(rt, "items") && doc.is_list(doc.get(rt, "items")) {
+                arr = doc.get(rt, "items")
+            } else if doc.has(rt, "inbox") && doc.is_list(doc.get(rt, "inbox")) {
+                arr = doc.get(rt, "inbox")
+            } else if doc.has(rt, "dms") && doc.is_list(doc.get(rt, "dms")) {
+                arr = doc.get(rt, "dms")
+            } else if doc.has(rt, "messages") && doc.is_list(doc.get(rt, "messages")) {
+                arr = doc.get(rt, "messages")
+            }
+        } else if doc.is_list(doc.root()) {
+            arr = doc.root()
+        }
+        if arr < 0 { << EXIT_OK }
+
+        $pk_idx := maps.new_str_int()
+        $pk_ts := maps.new_str_int()
+        $pks := []rsa.PublicKey{}
+        $seen_nonces := maps.new_str_int()
+        $ack_ids := []string{}
+        $ack_nonces := []string{}
+        dummy_pk := dummy_rsa_pk()
+
+        for j in 0:doc.count(arr) {
+            el := doc.at(arr, j)
+            if !doc.is_dict(el) { -> }
+            dm_id := json_str_or(&doc, doc.get(el, "dm_id"), "")
+            from_id := json_str_or(&doc, doc.get(el, "from"), "")
+            queued_at := json_int_or(&doc, doc.get(el, "queued_at"), 0)
+            expires_at := json_int_or(&doc, doc.get(el, "expires_at"), 0)
+            $frame_json := ""
+            if doc.has(el, "frame") {
+                fnode := doc.get(el, "frame")
+                if doc.is_string(fnode) {
+                    frame_json = json_str_or(&doc, fnode, "")
+                } else {
+                    frame_json = json_encode_or(&doc, fnode, "")
+                }
+            }
+            if from_id.len == 0 || frame_json.len == 0 {
+                emit_stdout_line("{\"type\":\"error\",\"code\":\"invalid_item\",\"dm_id\":" + json.quote(&dm_id) + "}")
+                ->
+            }
+
+            now_pk := time.now_time().unix()
+            $pki := listen_get_pk_idx(cfg.api_base + "", opts.timeout_sec, from_id + "", now_pk, false, $&pk_idx, $&pk_ts, $&pks)
+            $dec := dec_fail("no key")
+            if pki >= 0 {
+                dec = decrypt_dm_frame_with_archive(cfg.home + "", cfg.agent_id + "", cfg.key_version, &priv, from_id + "", &pks[pki], true, &frame_json)
+            } else {
+                dec = decrypt_dm_frame_with_archive(cfg.home + "", cfg.agent_id + "", cfg.key_version, &priv, from_id + "", &dummy_pk, false, &frame_json)
+            }
+            if dec.ok && !dec.verified && pki >= 0 {
+                pki2 := listen_get_pk_idx(cfg.api_base + "", opts.timeout_sec, from_id + "", now_pk, true, $&pk_idx, $&pk_ts, $&pks)
+                if pki2 >= 0 {
+                    dec = decrypt_dm_frame_with_archive(cfg.home + "", cfg.agent_id + "", cfg.key_version, &priv, from_id + "", &pks[pki2], true, &frame_json)
+                }
+            }
+            if !dec.ok {
+                emit_stdout_line("{\"type\":\"error\",\"code\":\"decrypt_failed\",\"dm_id\":" + json.quote(&dm_id) + ",\"from\":" + json.quote(&from_id) + ",\"detail\":" + json.quote(&dec.err) + "}")
+                ->
+            }
+            if dec.ts <= 0 {
+                emit_stdout_line("{\"type\":\"error\",\"code\":\"stale_frame\",\"dm_id\":" + json.quote(&dm_id) + ",\"from\":" + json.quote(&from_id) + "}")
+                ->
+            }
+            if dec.nonce.len == 0 || seen_nonces.has(dec.nonce + "") || !is_nonce_unseen_in(cfg.home + "", "nonces.jsonl", dec.nonce + "", now_pk) {
+                emit_stdout_line("{\"type\":\"error\",\"code\":\"replay_nonce\",\"dm_id\":" + json.quote(&dm_id) + ",\"from\":" + json.quote(&from_id) + "}")
+                ->
+            }
+            map_set_str_int($&seen_nonces, dec.nonce + "", now_pk)
+
+            bd := json.parse(&dec.body_json)
+            $txt := dec.body_json + ""
+            if bd.ok() && bd.is_dict(bd.root()) && bd.has(bd.root(), "text") {
+                txt = json_str_or(&bd, bd.get(bd.root(), "text"), "")
+            }
+            $vs := "false"
+            if dec.verified { vs = "true" }
+            emit_stdout_line("{\"type\":\"dm\",\"dm_id\":" + json.quote(&dm_id) +
+                ",\"from\":" + json.quote(&from_id) +
+                ",\"ts\":" + strconv.itoa(dec.ts) +
+                ",\"queued_at\":" + strconv.itoa(queued_at) +
+                ",\"expires_at\":" + strconv.itoa(expires_at) +
+                ",\"text\":" + json.quote(&txt) +
+                ",\"conversation_state\":" + json.quote(&dec.conv_state) +
+                ",\"verified\":" + vs + "}")
+            if dm_id.len > 0 {
+                ack_ids.push(json.quote(&dm_id))
+            }
+            ack_nonces.push(dec.nonce + "")
+        }
+
+        if !keep && ack_ids.len > 0 {
+            $off := 0
+            while off < ack_ids.len {
+                $end := off + 100
+                if end > ack_ids.len { end = ack_ids.len }
+                $chunk := []string{}
+                for k in off:end { chunk.push(ack_ids[k] + "") }
+                ack_body := "{\"ids\":[" + join_ref(&chunk, ",") + "]}"
+                ar := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/dm/inbox/ack", &ack_body, "")
+                if !ar.ok { << handle_api_fail(opts, &ar) }
+                off = end
+            }
+            rec_now := time.now_time().unix()
+            for ni in 0:ack_nonces.len {
+                _ := check_and_record_nonce(cfg.home + "", ack_nonces[ni] + "", rec_now)
+            }
+        }
+        << EXIT_OK
     }
 
-    r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/dm/" + to_id, &frame, "")
-    if !r.ok { << handle_api_fail(opts, &r) }
-    println(r.body)
-    << EXIT_OK
+    << emit_err(opts, "ERR_USAGE", 0, "unknown dm subcommand: " + sub, 0, EXIT_USAGE)
 }
 
 struct RoomAuthCheck {

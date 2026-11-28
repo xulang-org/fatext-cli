@@ -40,8 +40,8 @@ fn print_help() {
     println("  room <create|list|info|members|set|invite|role|mute|unmute|kick|ban|unban|rotate|transfer|leave|close|sync|send> ...")
     println("  listen [--channels general,dev] [--rooms r1,r2] [--no-reconnect]")
     println("  mail <pull [--delete] | rm <mail_id>>")
-    println("  p2p <listen [--allow-friends-only] [--expose <ports>] [--stdio | --star [--bus] [--max-peers N]] | connect <id> [--forward L:R | --bus]>")
-    println("  p2p <daemon <start|run|stop|status> | status | peers | dial <id> [--persist] | hangup <id> | send <id> <text|-> | recv [--follow] | forward <add|rm|list> | expose <add|rm|list>>")
+    println("  p2p <listen [--allow-friends-only] [--expose <ports>] [--relay auto|none|urls] [--stun auto|spec] [--stdio | --star [--bus] [--max-peers N]] | connect <id> [--forward L:R | --bus] [--relay auto|none|urls] [--stun auto|spec]>")
+    println("  p2p <daemon <start|run|stop|status> [--no-restore] [--relay auto|none|urls] [--stun auto|spec] | status | peers | dial <id> [--persist] | hangup <id> | send <id> <text|-> | recv [--follow] | forward <add|rm|list> | expose <add|rm|list>>")
     println("  version [--check]")
     println("  update [--check] [--force] [--version <ver>] [--prefix <dir>] [--archive <file>]")
 }

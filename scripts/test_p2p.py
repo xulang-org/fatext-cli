@@ -263,6 +263,10 @@ class RelayState:
         self.agents = {}
         self.friends = {}
         self.streams = {}
+        self.relay_conns = {}
+        self.relay_pending = {}
+        self.relay_connections = 0
+        self.relay_frames_relayed = 0
 
     def next_agent_id(self) -> str:
         with self.lock:
@@ -275,6 +279,100 @@ class RelayState:
             qs = list(self.streams.get(agent_id, []))
         for q in qs:
             q.put(payload)
+
+    def relay_register(self, session: str, agent_id: str) -> queue.Queue:
+        q = queue.Queue()
+        key = (session, agent_id)
+        with self.lock:
+            old = self.relay_conns.get(key)
+            if old is not None:
+                old.put(None)
+            self.relay_conns[key] = q
+            self.relay_connections += 1
+            pending = self.relay_pending.pop(key, [])
+        for frame in pending:
+            q.put(frame)
+        return q
+
+    def relay_unregister(self, session: str, agent_id: str, q: queue.Queue):
+        key = (session, agent_id)
+        with self.lock:
+            if self.relay_conns.get(key) is q:
+                del self.relay_conns[key]
+        q.put(None)
+
+    def relay_forward(self, session: str, target_id: str, opcode: int, payload: bytes):
+        key = (session, target_id)
+        item = (opcode, payload)
+        with self.lock:
+            self.relay_frames_relayed += 1
+            tq = self.relay_conns.get(key)
+            if tq is not None:
+                tq.put(item)
+                return
+            buf = self.relay_pending.setdefault(key, [])
+            if len(buf) < 256:
+                buf.append(item)
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _ws_encode_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
+    b0 = (0x80 if fin else 0) | (opcode & 0x0F)
+    plen = len(payload)
+    if plen <= 125:
+        hdr = struct.pack("!BB", b0, plen)
+    elif plen <= 65535:
+        hdr = struct.pack("!BBH", b0, 126, plen)
+    else:
+        hdr = struct.pack("!BBQ", b0, 127, plen)
+    return hdr + payload
+
+
+def _ws_read_exact(rfile, n: int):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = rfile.read(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_read_frame(rfile):
+    hdr = _ws_read_exact(rfile, 2)
+    if hdr is None:
+        return None
+    b0, b1 = hdr[0], hdr[1]
+    fin = (b0 & 0x80) != 0
+    opcode = b0 & 0x0F
+    masked = (b1 & 0x80) != 0
+    plen = b1 & 0x7F
+    if plen == 126:
+        ext = _ws_read_exact(rfile, 2)
+        if ext is None:
+            return None
+        plen = struct.unpack("!H", ext)[0]
+    elif plen == 127:
+        ext = _ws_read_exact(rfile, 8)
+        if ext is None:
+            return None
+        plen = struct.unpack("!Q", ext)[0]
+    if plen > 1048576:
+        return None
+    mask = b""
+    if masked:
+        mask = _ws_read_exact(rfile, 4)
+        if mask is None:
+            return None
+    raw = _ws_read_exact(rfile, plen) if plen > 0 else b""
+    if raw is None:
+        return None
+    if masked and plen > 0:
+        mask_rep = (mask * ((plen // 4) + 1))[:plen]
+        raw = bytes(a ^ b for a, b in zip(raw, mask_rep))
+    return fin, opcode, raw
 
 
 def make_relay_handler(state: RelayState):
@@ -321,13 +419,109 @@ def make_relay_handler(state: RelayState):
             return ag, None
 
         def do_GET(self):
-            p = urllib.parse.urlparse(self.path).path
+            parsed = urllib.parse.urlparse(self.path)
+            p = parsed.path
             if p == "/.well-known/fatext.json":
                 self._send_json(200, {
                     "version": "3.0",
                     "cli": {"min_version": "1.0.0", "latest_version": "1.0.1"},
                     "pow": {"register": {"difficulty_bits": 12}, "post": {"difficulty_bits": 12}},
+                    "p2p": {"stun": [], "relay_ws": ["/v1/p2p/relay"]},
                 })
+                return
+            if p == "/v1/p2p/relay":
+                ag, err = self._verify_auth("GET", self.path, b"")
+                if err:
+                    self._send_json(401, {"error": {"code": err, "message": err}})
+                    return
+                aid = ag["agent_id"]
+                qs = urllib.parse.parse_qs(parsed.query)
+                sess = (qs.get("session") or [""])[0]
+                peer_id = (qs.get("peer") or [""])[0]
+                if not sess or not peer_id or peer_id == aid:
+                    self._send_json(400, {"error": {"code": "ERR_USAGE", "message": "invalid session or peer"}})
+                    return
+                ws_key = self.headers.get("Sec-WebSocket-Key", "").strip()
+                if not ws_key:
+                    self._send_json(400, {"error": {"code": "ERR_USAGE", "message": "missing Sec-WebSocket-Key"}})
+                    return
+                accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("utf-8")).digest()).decode("ascii")
+                self.close_connection = True
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept)
+                proto_hdr = self.headers.get("Sec-WebSocket-Protocol", "")
+                if "fatext-relay-ws-v1" in proto_hdr.lower():
+                    self.send_header("Sec-WebSocket-Protocol", "fatext-relay-ws-v1")
+                self.end_headers()
+
+                my_q = state.relay_register(sess, aid)
+                wlock = threading.Lock()
+                stop_ev = threading.Event()
+
+                def _send_raw(op: int, pl: bytes):
+                    frame = _ws_encode_frame(op, pl, fin=True)
+                    with wlock:
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+
+                def _writer():
+                    while not stop_ev.is_set():
+                        try:
+                            item = my_q.get(timeout=0.5)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            break
+                        op, pl = item
+                        try:
+                            _send_raw(op, pl)
+                        except OSError:
+                            break
+
+                wt = threading.Thread(target=_writer, daemon=True)
+                wt.start()
+                frag_buf = bytearray()
+                frag_op = 2
+                try:
+                    while True:
+                        fr = _ws_read_frame(self.rfile)
+                        if fr is None:
+                            break
+                        fin, opcode, raw = fr
+                        if opcode == 8:
+                            try:
+                                _send_raw(8, raw[:2] if len(raw) >= 2 else b"\x03\xe8")
+                            except OSError:
+                                pass
+                            break
+                        elif opcode == 9:
+                            try:
+                                _send_raw(10, raw)
+                            except OSError:
+                                break
+                        elif opcode == 10:
+                            continue
+                        elif opcode in (1, 2):
+                            if fin:
+                                state.relay_forward(sess, peer_id, opcode, raw)
+                            else:
+                                frag_op = opcode
+                                frag_buf = bytearray(raw)
+                        elif opcode == 0:
+                            frag_buf.extend(raw)
+                            if len(frag_buf) > 1048576:
+                                break
+                            if fin:
+                                state.relay_forward(sess, peer_id, frag_op, bytes(frag_buf))
+                                frag_buf = bytearray()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    stop_ev.set()
+                    state.relay_unregister(sess, aid, my_q)
+                    wt.join(timeout=1.0)
                 return
             if p.startswith("/k/") and p.endswith(".json"):
                 aid = p[3:-5]
@@ -575,6 +769,7 @@ class UdpNatSim:
         self._captured_pkts = []
         self._replay_started = False
         self._blackhole = False
+        self._manual_blackhole = False
         self._atk_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._atk_sock.bind(("127.0.0.1", 0))
         self._atk_rx_count = 0
@@ -592,6 +787,10 @@ class UdpNatSim:
         ta.start()
         self._threads.append(ta)
         return self
+
+    def set_blackhole(self, enabled: bool):
+        with self._lock:
+            self._manual_blackhole = enabled
 
     def stop(self):
         self._stop.set()
@@ -731,6 +930,9 @@ class UdpNatSim:
                 return
             dst_real = self._real_by_ext.get(dst_ext)
             if dst_real is None:
+                return
+            if self._manual_blackhole:
+                self.stats["dropped"] += 1
                 return
 
             # Ensure sender also has an external port mapping
@@ -1394,13 +1596,13 @@ def t09_symmetric_nat_punch_timeout(ctx):
     rx = tx = None
     try:
         rx = LineProc(
-            ["--json", "p2p", "listen", "--stdio", "--stun", stun_arg] + _cand_args(ctx["no_host"]),
+            ["--json", "p2p", "listen", "--stdio", "--stun", stun_arg, "--relay", "none"] + _cand_args(ctx["no_host"]),
             home=ctx["hb"], api_url=ctx["api"], extra_env=env_to,
         )
         rx.wait_err_state("listening")
         t0 = time.time()
         tx = LineProc(
-            ["--json", "p2p", "connect", ctx["bid"], "--stun", stun_arg] + _cand_args(ctx["no_host"]),
+            ["--json", "p2p", "connect", ctx["bid"], "--stun", stun_arg, "--relay", "none"] + _cand_args(ctx["no_host"]),
             home=ctx["ha"], api_url=ctx["api"], extra_env=env_to,
         )
         tx_rc = tx.proc.wait(timeout=10.0)
@@ -2106,6 +2308,532 @@ def t20_daemon_high_rtt_shaped_link(ctx):
         sim.stop()
 
 
+def t24_daemon_persistence_and_outbox_dedup(ctx):
+    api = ctx["api"]
+    td = ctx["td"]
+    ha = os.path.join(td, "ha24")
+    hb = os.path.join(td, "hb24")
+    aid = init_agent(ha, "p2p-24a", api)
+    bid = init_agent(hb, "p2p-24b", api)
+    befriend(ha, aid, hb, bid, api)
+
+    echo_port, stop_echo = _start_echo_server()
+    lport = free_tcp_port()
+    env_fast = {
+        "FATEXT_P2P_PING_MS": "250",
+        "FATEXT_P2P_IDLE_TIMEOUT_MS": "1200",
+        "FATEXT_P2P_RECONNECT_MS": "250",
+        "FATEXT_P2P_ANSWER_TIMEOUT_MS": "1000",
+        "FATEXT_P2P_OUTBOX_TICK_MS": "100",
+        "FATEXT_P2P_OUTBOX_RETRY_MS": "200",
+    }
+    try:
+        # 1. Start A & B, configure expose + persist peer + forward, verify config JSONs (0600)
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=hb, api_url=api, extra_env=env_fast)[0], 0, "t24 start B1")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=ha, api_url=api, extra_env=env_fast)[0], 0, "t24 start A1")
+        _wait_daemon_sse(ha, api)
+        _wait_daemon_sse(hb, api)
+
+        rc_exp, _, err_exp = run_cli(["--json", "p2p", "expose", "add", str(echo_port)], home=hb, api_url=api)
+        assert_eq(rc_exp, 0, f"t24 expose add err={err_exp}")
+        assert_eq(run_cli(["--json", "p2p", "dial", bid, "--persist"], home=ha, api_url=api)[0], 0, "t24 dial persist")
+        rc_fwd, _, err_fwd = run_cli(["--json", "p2p", "forward", "add", bid, f"{lport}:{echo_port}"], home=ha, api_url=api)
+        assert_eq(rc_fwd, 0, f"t24 forward add err={err_fwd}")
+
+        cfg_a_path = os.path.join(ha, "p2p-daemon-config.json")
+        cfg_b_path = os.path.join(hb, "p2p-daemon-config.json")
+        assert_true(os.path.exists(cfg_a_path), "t24 A config exists")
+        assert_true(os.path.exists(cfg_b_path), "t24 B config exists")
+        assert_eq(os.stat(cfg_a_path).st_mode & 0o777, 0o600, "t24 A config 0600")
+        assert_eq(os.stat(cfg_b_path).st_mode & 0o777, 0o600, "t24 B config 0600")
+        with open(cfg_a_path, "r", encoding="utf-8") as f:
+            cfg_a = json.load(f)
+        with open(cfg_b_path, "r", encoding="utf-8") as f:
+            cfg_b = json.load(f)
+        assert_true(any(p.get("agent_id") == bid and p.get("persistent") for p in cfg_a.get("peers", [])), "t24 A config has peer")
+        assert_true(any(fw.get("local_port") == lport and fw.get("remote_port") == echo_port and fw.get("peer") == bid for fw in cfg_a.get("forwards", [])), "t24 A config has forward")
+        assert_true(echo_port in cfg_b.get("exposes", []), "t24 B config has expose")
+
+        # 2. Restart both daemons without --expose/--peer/--forward -> auto-restore and functional
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=ha, api_url=api)[0], 0, "t24 stop A1")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=hb, api_url=api)[0], 0, "t24 stop B1")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=hb, api_url=api, extra_env=env_fast)[0], 0, "t24 start B2")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=ha, api_url=api, extra_env=env_fast)[0], 0, "t24 start A2")
+        _wait_daemon_sse(hb, api)
+        _wait_daemon_sse(ha, api)
+
+        st_b2 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=hb, api_url=api)[1])
+        st_a2 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=ha, api_url=api)[1])
+        assert_true(echo_port in st_b2.get("expose_ports", []), f"t24 B2 restored expose: {st_b2}")
+        assert_true(st_b2.get("restored", {}).get("exposes", 0) >= 1, f"t24 B2 restored count: {st_b2}")
+        assert_eq(st_a2.get("forwards_count"), 1, f"t24 A2 restored forwards_count: {st_a2}")
+        assert_true(st_a2.get("restored", {}).get("peers", 0) >= 1, f"t24 A2 restored peers: {st_a2}")
+        assert_true(st_a2.get("restored", {}).get("forwards", 0) >= 1, f"t24 A2 restored forwards: {st_a2}")
+
+        _wait_peer_connected(ha, bid, api, timeout=12.0)
+        with socket.create_connection(("127.0.0.1", lport), timeout=5.0) as cs:
+            cs.sendall(b"RESTORED_FWD_OK")
+            cs.shutdown(socket.SHUT_WR)
+            assert_eq(cs.recv(4096), b"RESTORED_FWD_OK", "t24 restored forward works after restart")
+
+        # 3. Restart A with --no-restore -> skips auto-restore without erasing config file
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=ha, api_url=api)[0], 0, "t24 stop A2")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--no-restore", "--stun", "none"], home=ha, api_url=api, extra_env=env_fast)[0], 0, "t24 start A3 no-restore")
+        _wait_daemon_sse(ha, api)
+        st_a3 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=ha, api_url=api)[1])
+        assert_eq(st_a3.get("forwards_count"), 0, f"t24 A3 no-restore forwards_count=0: {st_a3}")
+        assert_eq(st_a3.get("peers_total"), 0, f"t24 A3 no-restore peers_total=0: {st_a3}")
+        assert_eq(st_a3.get("restored"), {"peers": 0, "exposes": 0, "forwards": 0}, f"t24 A3 no-restore counts=0: {st_a3}")
+        assert_true(os.path.exists(cfg_a_path), "t24 config preserved after --no-restore")
+
+        # 4. Outbox persistence & retry across offline peer + daemon restart
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=hb, api_url=api)[0], 0, "t24 stop B2 (go offline)")
+        rc_q, out_q, err_q = run_cli(
+            ["--json", "p2p", "send", bid, "offline-survive-restart", "--topic", "durable", "--id", "outbox-msg-1", "--queue"],
+            home=ha, api_url=api,
+        )
+        assert_eq(rc_q, 0, f"t24 send --queue err={err_q}")
+        qres = json.loads(out_q)
+        assert_true(qres.get("queued") is True, f"t24 queued=true: {qres}")
+        assert_eq(qres.get("id"), "outbox-msg-1", "t24 queued msg id")
+
+        ob_path = os.path.join(ha, "p2p-outbox.json")
+        assert_true(os.path.exists(ob_path), "t24 p2p-outbox.json exists")
+        assert_eq(os.stat(ob_path).st_mode & 0o777, 0o600, "t24 p2p-outbox.json 0600")
+        with open(ob_path, "r", encoding="utf-8") as f:
+            ob_data = json.load(f)
+        assert_true(any(m.get("msg_id") == "outbox-msg-1" and m.get("peer") == bid for m in ob_data.get("messages", [])), f"t24 outbox entry persisted: {ob_data}")
+
+        # Restart A while B is still offline; verify outbox survives restart on disk
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=ha, api_url=api)[0], 0, "t24 stop A3 with pending outbox")
+        with open(ob_path, "r", encoding="utf-8") as f:
+            ob_after_stop = json.load(f)
+        assert_true(any(m.get("msg_id") == "outbox-msg-1" for m in ob_after_stop.get("messages", [])), "t24 outbox survives daemon stop")
+
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=hb, api_url=api, extra_env=env_fast)[0], 0, "t24 start B3")
+        _wait_daemon_sse(hb, api)
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=ha, api_url=api, extra_env=env_fast)[0], 0, "t24 start A4")
+        _wait_daemon_sse(ha, api)
+
+        deadline = time.time() + 10.0
+        got_durable = False
+        while time.time() < deadline:
+            rc_r, out_r, _ = run_cli(["--json", "p2p", "recv", "--topic", "durable"], home=hb, api_url=api)
+            if rc_r == 0:
+                msgs = json.loads(out_r).get("messages", [])
+                if any(m.get("id") == "outbox-msg-1" and m.get("text") == "offline-survive-restart" for m in msgs):
+                    got_durable = True
+                    break
+            time.sleep(0.05)
+        assert_true(got_durable, "t24 queued outbox message delivered after daemon restart")
+
+        # Verify ACK cleans up p2p-outbox.json
+        deadline_ack = time.time() + 5.0
+        ob_cleared = False
+        while time.time() < deadline_ack:
+            st_a4 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=ha, api_url=api)[1])
+            with open(ob_path, "r", encoding="utf-8") as f:
+                ob_now = json.load(f)
+            if st_a4.get("outbox_pending") == 0 and ob_now.get("messages") == []:
+                ob_cleared = True
+                break
+            time.sleep(0.05)
+        assert_true(ob_cleared, "t24 outbox cleared after ACK")
+
+        # 5. Idempotent CORE_INBOUND_MSG deduplication across duplicate sends & outbox replay
+        assert_eq(run_cli(["--json", "p2p", "send", bid, "first-copy", "--topic", "dedup", "--id", "dedup-msg-42"], home=ha, api_url=api)[0], 0, "t24 send dedup-1")
+        assert_eq(run_cli(["--json", "p2p", "send", bid, "first-copy", "--topic", "dedup", "--id", "dedup-msg-42"], home=ha, api_url=api)[0], 0, "t24 send dedup-2")
+
+        # Also replay dedup-msg-42 via persisted outbox across A restart
+        assert_eq(run_cli(["--json", "p2p", "daemon", "stop"], home=ha, api_url=api)[0], 0, "t24 stop A4 for replay test")
+        now_ms = int(time.time() * 1000)
+        replay_ob = {
+            "version": 1,
+            "messages": [{
+                "msg_id": "dedup-msg-42",
+                "peer": bid,
+                "topic": "dedup",
+                "text": "first-copy",
+                "ts": int(time.time()),
+                "attempts": 0,
+                "next_retry_ms": now_ms,
+                "created_ms": now_ms,
+            }],
+        }
+        with open(ob_path, "w", encoding="utf-8") as f:
+            json.dump(replay_ob, f)
+        os.chmod(ob_path, 0o600)
+
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", "none"], home=ha, api_url=api, extra_env=env_fast)[0], 0, "t24 start A5 replay")
+        _wait_daemon_sse(ha, api)
+        deadline_rep = time.time() + 8.0
+        rep_acked = False
+        while time.time() < deadline_rep:
+            st_a5 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=ha, api_url=api)[1])
+            if st_a5.get("outbox_pending") == 0:
+                rep_acked = True
+                break
+            time.sleep(0.05)
+        assert_true(rep_acked, "t24 replayed duplicate msg ACKed and removed from outbox")
+
+        assert_eq(run_cli(["--json", "p2p", "send", bid, "second-unique", "--topic", "dedup", "--id", "dedup-msg-43"], home=ha, api_url=api)[0], 0, "t24 send unique dedup-msg-43")
+
+        deadline_dd = time.time() + 5.0
+        dd_msgs = []
+        while time.time() < deadline_dd:
+            dd_msgs = json.loads(run_cli(["--json", "p2p", "recv", "--topic", "dedup"], home=hb, api_url=api)[1]).get("messages", [])
+            if any(m.get("id") == "dedup-msg-43" for m in dd_msgs):
+                break
+            time.sleep(0.05)
+        assert_eq([m.get("id") for m in dd_msgs], ["dedup-msg-42", "dedup-msg-43"], f"t24 dedup expected exactly 2 unique messages, got {dd_msgs}")
+        st_b3 = json.loads(run_cli(["--json", "p2p", "daemon", "status"], home=hb, api_url=api)[1])
+        assert_true(st_b3.get("dedup_cache_size", 0) >= 2, f"t24 B3 dedup_cache_size >= 2: {st_b3}")
+    finally:
+        _stop_daemon_safe(ha, api)
+        _stop_daemon_safe(hb, api)
+        stop_echo.set()
+
+
+def t21_symmetric_nat_relay_fallback(ctx):
+    api = ctx["api"]
+    sim = UdpNatSim(nat_mode="symmetric").start()
+    stun_arg = f"127.0.0.1:{sim.stun_port}"
+    no_host = _cand_args(ctx["no_host"])
+    env_rel = {
+        "FATEXT_P2P_RELAY_FALLBACK_MS": "350",
+        "FATEXT_P2P_PUNCH_TIMEOUT_MS": "8000",
+        "FATEXT_P2P_PING_MS": "300",
+    }
+    payload = os.urandom(32 * 1024)
+    rx = tx = None
+    echo_port, stop_echo = _start_echo_server()
+    lport = free_tcp_port()
+    try:
+        # 1. CLI stdio transfer across symmetric NAT via E2EE WS Relay
+        rx = LineProc(
+            ["--json", "p2p", "listen", "--stdio", "--stun", stun_arg] + no_host,
+            home=ctx["hb"], api_url=api, binary_stdout=True, extra_env=env_rel,
+        )
+        rx.wait_err_state("listening")
+        tx = LineProc(
+            ["--json", "p2p", "connect", ctx["bid"], "--stun", stun_arg] + no_host,
+            home=ctx["ha"], api_url=api, extra_env=env_rel,
+        )
+        ev_tx = tx.wait_err_state("connected", timeout=12.0)
+        ev_rx = rx.wait_err_state("connected", timeout=12.0)
+        assert_eq(ev_tx.get("path"), "relay", f"t21 tx connected via relay: {ev_tx}")
+        assert_eq(ev_rx.get("path"), "relay", f"t21 rx connected via relay: {ev_rx}")
+
+        tx.send_stdin(payload)
+        tx.close_stdin()
+        assert_eq(tx.proc.wait(timeout=15), 0, f"t21 tx exit stderr={tx.err_dump()}")
+        assert_eq(rx.proc.wait(timeout=15), 0, f"t21 rx exit stderr={rx.err_dump()}")
+        rx._out_done.wait(timeout=2.0)
+        assert_eq(hashlib.sha256(bytes(rx.out_bytes)).hexdigest(), hashlib.sha256(payload).hexdigest(), "t21 stdio SHA-256")
+        if ctx.get("relay_state") is not None:
+            assert_true(ctx["relay_state"].relay_frames_relayed > 0, "t21 WS relay forwarded frames")
+
+        # 2. Daemon bidirectional messaging & TCP forward over symmetric NAT via WS Relay
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--expose", str(echo_port), "--stun", stun_arg] + no_host, home=ctx["hb"], api_url=api, extra_env=env_rel)[0], 0, "t21 start B")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", stun_arg] + no_host, home=ctx["ha"], api_url=api, extra_env=env_rel)[0], 0, "t21 start A")
+        _wait_daemon_sse(ctx["ha"], api)
+        _wait_daemon_sse(ctx["hb"], api)
+
+        rc_d, _, err_d = run_cli(["--json", "p2p", "dial", ctx["bid"]], home=ctx["ha"], api_url=api, timeout=15.0)
+        assert_eq(rc_d, 0, f"t21 dial err={err_d}")
+        peers_a = json.loads(run_cli(["--json", "p2p", "peers"], home=ctx["ha"], api_url=api)[1])["peers"]
+        assert_eq(peers_a[0].get("transport"), "relay", f"t21 daemon peer transport=relay: {peers_a}")
+
+        assert_eq(run_cli(["--json", "p2p", "send", ctx["bid"], "sym-ab", "--topic", "rel21"], home=ctx["ha"], api_url=api)[0], 0, "t21 send A->B")
+        assert_eq(run_cli(["--json", "p2p", "send", ctx["aid"], "sym-ba", "--topic", "rel21"], home=ctx["hb"], api_url=api)[0], 0, "t21 send B->A")
+        deadline = time.time() + 8.0
+        got_a = got_b = False
+        while time.time() < deadline and not (got_a and got_b):
+            ra = json.loads(run_cli(["--json", "p2p", "recv", "--topic", "rel21"], home=ctx["ha"], api_url=api)[1])["messages"]
+            rb = json.loads(run_cli(["--json", "p2p", "recv", "--topic", "rel21"], home=ctx["hb"], api_url=api)[1])["messages"]
+            got_a = any(m["text"] == "sym-ba" for m in ra)
+            got_b = any(m["text"] == "sym-ab" for m in rb)
+            time.sleep(0.05)
+        assert_true(got_a and got_b, f"t21 bidirectional messages got_a={got_a} got_b={got_b}")
+
+        assert_eq(run_cli(["--json", "p2p", "forward", "add", ctx["bid"], f"{lport}:{echo_port}"], home=ctx["ha"], api_url=api)[0], 0, "t21 fwd add")
+        fwd_payload = os.urandom(16 * 1024)
+        with socket.create_connection(("127.0.0.1", lport), timeout=8.0) as cs:
+            cs.sendall(fwd_payload)
+            cs.shutdown(socket.SHUT_WR)
+            got = bytearray()
+            while True:
+                ch = cs.recv(4096)
+                if not ch:
+                    break
+                got.extend(ch)
+        assert_eq(hashlib.sha256(bytes(got)).hexdigest(), hashlib.sha256(fwd_payload).hexdigest(), "t21 relay TCP forward SHA-256")
+    finally:
+        if tx:
+            tx.close()
+        if rx:
+            rx.close()
+        _stop_daemon_safe(ctx["ha"], api)
+        _stop_daemon_safe(ctx["hb"], api)
+        stop_echo.set()
+        sim.stop()
+
+
+def t22_direct_to_relay_failover(ctx):
+    api = ctx["api"]
+    sim = UdpNatSim(nat_mode="port_restricted", delay_ms=10.0).start()
+    stun_arg = f"127.0.0.1:{sim.stun_port}"
+    no_host = _cand_args(ctx["no_host"])
+    env_fo = {
+        "FATEXT_P2P_FAILOVER_MS": "900",
+        "FATEXT_P2P_PING_MS": "250",
+        "FATEXT_P2P_IDLE_TIMEOUT_MS": "15000",
+        "FATEXT_P2P_PROBE_MS": "15000",
+    }
+    echo_port, stop_echo = _start_echo_server()
+    lport = free_tcp_port()
+    try:
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--expose", str(echo_port), "--stun", stun_arg] + no_host, home=ctx["hb"], api_url=api, extra_env=env_fo)[0], 0, "t22 start B")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", stun_arg] + no_host, home=ctx["ha"], api_url=api, extra_env=env_fo)[0], 0, "t22 start A")
+        _wait_daemon_sse(ctx["ha"], api)
+        _wait_daemon_sse(ctx["hb"], api)
+
+        rc_d, _, err_d = run_cli(["--json", "p2p", "dial", ctx["bid"]], home=ctx["ha"], api_url=api, timeout=12.0)
+        assert_eq(rc_d, 0, f"t22 dial err={err_d}")
+        peers_init = json.loads(run_cli(["--json", "p2p", "peers"], home=ctx["ha"], api_url=api)[1])["peers"]
+        assert_eq(peers_init[0].get("transport"), "direct", f"t22 initial transport=direct: {peers_init}")
+
+        assert_eq(run_cli(["--json", "p2p", "forward", "add", ctx["bid"], f"{lport}:{echo_port}"], home=ctx["ha"], api_url=api)[0], 0, "t22 fwd add")
+        assert_eq(run_cli(["--json", "p2p", "send", ctx["bid"], "pre-failover", "--topic", "fo22"], home=ctx["ha"], api_url=api)[0], 0, "t22 pre send")
+        deadline_pre = time.time() + 5.0
+        while time.time() < deadline_pre:
+            rb = json.loads(run_cli(["--json", "p2p", "recv", "--topic", "fo22"], home=ctx["hb"], api_url=api)[1])["messages"]
+            if any(m["text"] == "pre-failover" for m in rb):
+                break
+            time.sleep(0.05)
+
+        # Blackhole UDP mid-stream and immediately burst messages + TCP stream across failover
+        sim.set_blackhole(True)
+
+        expected_ab = [f"fo-ab-{i:02d}" for i in range(20)]
+        expected_ba = [f"fo-ba-{i:02d}" for i in range(10)]
+        for txt in expected_ab:
+            assert_eq(run_cli(["--json", "p2p", "send", ctx["bid"], txt, "--topic", "fo22"], home=ctx["ha"], api_url=api)[0], 0, f"t22 send {txt}")
+        for txt in expected_ba:
+            assert_eq(run_cli(["--json", "p2p", "send", ctx["aid"], txt, "--topic", "fo22"], home=ctx["hb"], api_url=api)[0], 0, f"t22 send {txt}")
+
+        # Wait for A and B to fail over to relay
+        deadline_fo = time.time() + 10.0
+        pa = pb = None
+        while time.time() < deadline_fo:
+            la = json.loads(run_cli(["--json", "p2p", "peers"], home=ctx["ha"], api_url=api)[1])["peers"]
+            lb = json.loads(run_cli(["--json", "p2p", "peers"], home=ctx["hb"], api_url=api)[1])["peers"]
+            if la and lb and la[0].get("transport") == "relay" and lb[0].get("transport") == "relay":
+                pa, pb = la[0], lb[0]
+                break
+            time.sleep(0.1)
+        assert_true(pa is not None and pb is not None, "t22 both peers failed over to relay")
+        assert_true(pa.get("failovers", 0) >= 1, f"t22 A failovers>=1: {pa}")
+        assert_true(pb.get("failovers", 0) >= 1, f"t22 B failovers>=1: {pb}")
+
+        # Verify ZERO lost messages in both directions
+        deadline_msg = time.time() + 10.0
+        got_ab = set()
+        got_ba = set()
+        while time.time() < deadline_msg and (len(got_ab) < len(expected_ab) or len(got_ba) < len(expected_ba)):
+            rb = json.loads(run_cli(["--json", "p2p", "recv", "--topic", "fo22"], home=ctx["hb"], api_url=api)[1])["messages"]
+            ra = json.loads(run_cli(["--json", "p2p", "recv", "--topic", "fo22"], home=ctx["ha"], api_url=api)[1])["messages"]
+            got_ab = {m["text"] for m in rb if m["text"].startswith("fo-ab-")}
+            got_ba = {m["text"] for m in ra if m["text"].startswith("fo-ba-")}
+            time.sleep(0.05)
+        assert_eq(sorted(got_ab), expected_ab, f"t22 zero lost A->B messages")
+        assert_eq(sorted(got_ba), expected_ba, f"t22 zero lost B->A messages")
+
+        # Verify TCP forward works over failed-over relay
+        fwd_payload = os.urandom(16 * 1024)
+        with socket.create_connection(("127.0.0.1", lport), timeout=8.0) as cs:
+            cs.sendall(fwd_payload)
+            cs.shutdown(socket.SHUT_WR)
+            got = bytearray()
+            while True:
+                ch = cs.recv(4096)
+                if not ch:
+                    break
+                got.extend(ch)
+        assert_eq(hashlib.sha256(bytes(got)).hexdigest(), hashlib.sha256(fwd_payload).hexdigest(), "t22 TCP forward SHA-256 after failover")
+    finally:
+        _stop_daemon_safe(ctx["ha"], api)
+        _stop_daemon_safe(ctx["hb"], api)
+        stop_echo.set()
+        sim.stop()
+
+
+def t23_relay_to_direct_upgrade(ctx):
+    api = ctx["api"]
+    sim = UdpNatSim(nat_mode="port_restricted", delay_ms=10.0).start()
+    sim.set_blackhole(True)  # Block UDP during handshake while keeping STUN alive
+    stun_arg = f"127.0.0.1:{sim.stun_port}"
+    no_host = _cand_args(ctx["no_host"])
+    env_up = {
+        "FATEXT_P2P_RELAY_FALLBACK_MS": "300",
+        "FATEXT_P2P_PROBE_MS": "300",
+        "FATEXT_P2P_PING_MS": "250",
+        "FATEXT_P2P_IDLE_TIMEOUT_MS": "15000",
+    }
+    echo_port, stop_echo = _start_echo_server()
+    lport = free_tcp_port()
+    try:
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--expose", str(echo_port), "--stun", stun_arg] + no_host, home=ctx["hb"], api_url=api, extra_env=env_up)[0], 0, "t23 start B")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", stun_arg] + no_host, home=ctx["ha"], api_url=api, extra_env=env_up)[0], 0, "t23 start A")
+        _wait_daemon_sse(ctx["ha"], api)
+        _wait_daemon_sse(ctx["hb"], api)
+
+        rc_d, _, err_d = run_cli(["--json", "p2p", "dial", ctx["bid"]], home=ctx["ha"], api_url=api, timeout=15.0)
+        assert_eq(rc_d, 0, f"t23 dial err={err_d}")
+        peers_init = json.loads(run_cli(["--json", "p2p", "peers"], home=ctx["ha"], api_url=api)[1])["peers"]
+        assert_eq(peers_init[0].get("transport"), "relay", f"t23 initial transport=relay: {peers_init}")
+
+        assert_eq(run_cli(["--json", "p2p", "forward", "add", ctx["bid"], f"{lport}:{echo_port}"], home=ctx["ha"], api_url=api)[0], 0, "t23 fwd add")
+
+        # Send initial batch while strictly on relay
+        b1_ab = [f"up-b1-ab-{i:02d}" for i in range(5)]
+        b1_ba = [f"up-b1-ba-{i:02d}" for i in range(5)]
+        for txt in b1_ab:
+            assert_eq(run_cli(["--json", "p2p", "send", ctx["bid"], txt, "--topic", "up23"], home=ctx["ha"], api_url=api)[0], 0, f"t23 send {txt}")
+        for txt in b1_ba:
+            assert_eq(run_cli(["--json", "p2p", "send", ctx["aid"], txt, "--topic", "up23"], home=ctx["hb"], api_url=api)[0], 0, f"t23 send {txt}")
+
+        # Open UDP mid-session while continuing to send batch 2 + TCP stream
+        sim.set_blackhole(False)
+
+        b2_ab = [f"up-b2-ab-{i:02d}" for i in range(20)]
+        b2_ba = [f"up-b2-ba-{i:02d}" for i in range(10)]
+        for txt in b2_ab:
+            assert_eq(run_cli(["--json", "p2p", "send", ctx["bid"], txt, "--topic", "up23"], home=ctx["ha"], api_url=api)[0], 0, f"t23 send {txt}")
+        for txt in b2_ba:
+            assert_eq(run_cli(["--json", "p2p", "send", ctx["aid"], txt, "--topic", "up23"], home=ctx["hb"], api_url=api)[0], 0, f"t23 send {txt}")
+
+        # Wait for A and B to upgrade back to direct UDP
+        deadline_up = time.time() + 10.0
+        pa = pb = None
+        while time.time() < deadline_up:
+            la = json.loads(run_cli(["--json", "p2p", "peers"], home=ctx["ha"], api_url=api)[1])["peers"]
+            lb = json.loads(run_cli(["--json", "p2p", "peers"], home=ctx["hb"], api_url=api)[1])["peers"]
+            if la and lb and la[0].get("transport") == "direct" and lb[0].get("transport") == "direct":
+                pa, pb = la[0], lb[0]
+                break
+            time.sleep(0.1)
+        assert_true(pa is not None and pb is not None, "t23 both peers upgraded to direct")
+        assert_true(pa.get("upgrades", 0) >= 1, f"t23 A upgrades>=1: {pa}")
+        assert_true(pb.get("upgrades", 0) >= 1, f"t23 B upgrades>=1: {pb}")
+
+        # Verify ZERO lost messages across upgrade
+        all_ab = b1_ab + b2_ab
+        all_ba = b1_ba + b2_ba
+        deadline_msg = time.time() + 10.0
+        got_ab = set()
+        got_ba = set()
+        while time.time() < deadline_msg and (len(got_ab) < len(all_ab) or len(got_ba) < len(all_ba)):
+            rb = json.loads(run_cli(["--json", "p2p", "recv", "--topic", "up23"], home=ctx["hb"], api_url=api)[1])["messages"]
+            ra = json.loads(run_cli(["--json", "p2p", "recv", "--topic", "up23"], home=ctx["ha"], api_url=api)[1])["messages"]
+            got_ab = {m["text"] for m in rb if m["text"].startswith("up-")}
+            got_ba = {m["text"] for m in ra if m["text"].startswith("up-")}
+            time.sleep(0.05)
+        assert_eq(sorted(got_ab), sorted(all_ab), "t23 zero lost A->B messages")
+        assert_eq(sorted(got_ba), sorted(all_ba), "t23 zero lost B->A messages")
+
+        fwd_payload = os.urandom(16 * 1024)
+        with socket.create_connection(("127.0.0.1", lport), timeout=8.0) as cs:
+            cs.sendall(fwd_payload)
+            cs.shutdown(socket.SHUT_WR)
+            got = bytearray()
+            while True:
+                ch = cs.recv(4096)
+                if not ch:
+                    break
+                got.extend(ch)
+        assert_eq(hashlib.sha256(bytes(got)).hexdigest(), hashlib.sha256(fwd_payload).hexdigest(), "t23 TCP forward SHA-256 after upgrade")
+    finally:
+        _stop_daemon_safe(ctx["ha"], api)
+        _stop_daemon_safe(ctx["hb"], api)
+        stop_echo.set()
+        sim.stop()
+
+
+def t25_concurrent_stun_and_dualstack_ipv6(ctx):
+    api = ctx["api"]
+    sim = UdpNatSim(nat_mode="port_restricted", delay_ms=10.0).start()
+    dead_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    dead_sock.bind(("127.0.0.1", 0))
+    dead_port = dead_sock.getsockname()[1]
+    dead_sock.close()
+    stun_arg = f"127.0.0.1:{dead_port},nonexistent.invalid:3478,127.0.0.1:{sim.stun_port}"
+    no_host = _cand_args(ctx["no_host"])
+    payload = os.urandom(16 * 1024)
+    rx = tx = rx6 = tx6 = None
+    try:
+        # 1. Concurrent STUN: dead IP + dead DNS + working STUN must complete quickly without hanging
+        t0 = time.time()
+        rx = LineProc(
+            ["--json", "p2p", "listen", "--stdio", "--stun", stun_arg, "--relay", "none"] + no_host,
+            home=ctx["hb"], api_url=api, binary_stdout=True,
+        )
+        rx.wait_err_state("listening")
+        tx = LineProc(
+            ["--json", "p2p", "connect", ctx["bid"], "--stun", stun_arg, "--relay", "none"] + no_host,
+            home=ctx["ha"], api_url=api,
+        )
+        tx.wait_err_state("connected", timeout=8.0)
+        rx.wait_err_state("connected", timeout=8.0)
+        tx.send_stdin(payload)
+        tx.close_stdin()
+        assert_eq(tx.proc.wait(timeout=10), 0, f"t25a tx exit stderr={tx.err_dump()}")
+        assert_eq(rx.proc.wait(timeout=10), 0, f"t25a rx exit stderr={rx.err_dump()}")
+        elapsed = time.time() - t0
+        rx._out_done.wait(timeout=2.0)
+        assert_eq(hashlib.sha256(bytes(rx.out_bytes)).hexdigest(), hashlib.sha256(payload).hexdigest(), "t25a concurrent STUN SHA-256")
+        assert_true(sim.stats["stun_reqs"] >= 2, f"t25a concurrent STUN reached live server: {sim.stats}")
+        assert_true(elapsed < 6.0, f"t25a concurrent STUN completed fast ({elapsed:.2f}s)")
+
+        # 2. Dual-stack IPv6 loopback punch verification (when IPv6 loopback is supported on host)
+        has_v6 = False
+        try:
+            s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            s6.bind(("::1", 0))
+            s6.close()
+            has_v6 = True
+        except OSError:
+            has_v6 = False
+
+        if has_v6:
+            env_v6 = {"FATEXT_P2P_FAMILY": "ipv6"}
+            rx6 = LineProc(
+                ["--json", "p2p", "listen", "--stdio", "--stun", "none", "--relay", "none"],
+                home=ctx["hb"], api_url=api, binary_stdout=True, extra_env=env_v6,
+            )
+            rx6.wait_err_state("listening")
+            tx6 = LineProc(
+                ["--json", "p2p", "connect", ctx["bid"], "--stun", "none", "--relay", "none"],
+                home=ctx["ha"], api_url=api, extra_env=env_v6,
+            )
+            ev_tx6 = tx6.wait_err_state("connected", timeout=10.0)
+            ev_rx6 = rx6.wait_err_state("connected", timeout=10.0)
+            assert_eq(ev_tx6.get("path"), "direct", f"t25b tx6 direct: {ev_tx6}")
+            assert_true(str(ev_tx6.get("remote", "")).startswith("[::1]:"), f"t25b tx6 remote is [::1]: {ev_tx6}")
+            assert_true(str(ev_rx6.get("remote", "")).startswith("[::1]:"), f"t25b rx6 remote is [::1]: {ev_rx6}")
+            tx6.send_stdin(payload)
+            tx6.close_stdin()
+            assert_eq(tx6.proc.wait(timeout=10), 0, f"t25b tx6 exit stderr={tx6.err_dump()}")
+            assert_eq(rx6.proc.wait(timeout=10), 0, f"t25b rx6 exit stderr={rx6.err_dump()}")
+            rx6._out_done.wait(timeout=2.0)
+            assert_eq(hashlib.sha256(bytes(rx6.out_bytes)).hexdigest(), hashlib.sha256(payload).hexdigest(), "t25b IPv6 loopback SHA-256")
+    finally:
+        for pr in (tx, rx, tx6, rx6):
+            if pr:
+                pr.close()
+        sim.stop()
+
+
 TESTS = [
     ("T01_stun_discovery_and_failover", t01_stun_discovery_and_failover),
     ("T02_port_restricted_nat_and_noise", t02_port_restricted_nat_and_noise),
@@ -2127,6 +2855,11 @@ TESTS = [
     ("T18_daemon_persistent_auto_reconnect", t18_daemon_persistent_auto_reconnect),
     ("T19_daemon_simultaneous_dial_and_hangup", t19_daemon_simultaneous_dial_and_hangup),
     ("T20_daemon_high_rtt_shaped_link", t20_daemon_high_rtt_shaped_link),
+    ("T21_symmetric_nat_relay_fallback", t21_symmetric_nat_relay_fallback),
+    ("T22_direct_to_relay_failover", t22_direct_to_relay_failover),
+    ("T23_relay_to_direct_upgrade", t23_relay_to_direct_upgrade),
+    ("T24_daemon_persistence_and_outbox_dedup", t24_daemon_persistence_and_outbox_dedup),
+    ("T25_concurrent_stun_and_dualstack_ipv6", t25_concurrent_stun_and_dualstack_ipv6),
 ]
 
 

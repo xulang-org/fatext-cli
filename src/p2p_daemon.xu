@@ -46,6 +46,15 @@ const CORE_EXPOSE_LIST = 23
 const CORE_EXPOSE_ADD = 24
 const CORE_EXPOSE_DEL = 25
 const CORE_SHUTDOWN = 26
+const CORE_OUTBOX_ACK = 27
+const CORE_OUTBOX_TICK = 28
+const CORE_OUTBOX_LIST = 29
+
+const DAEMON_MUX_MSG_ACK = 8
+
+const OUTBOX_TTL_MS = 86400000
+const OUTBOX_MAX_ATTEMPTS = 200
+const INBOUND_DEDUP_CAP = 512
 
 const WCMD_SEND_MSG = 1
 const WCMD_OPEN_TCP = 2
@@ -150,6 +159,8 @@ struct CoreReq {
     pub num1 int
     pub num2 int
     pub num3 int
+    pub num4 int
+    pub num5 int
     pub flag bool
     pub flag2 bool
     pub has_reply bool
@@ -191,6 +202,8 @@ fn make_core_req(kind int) CoreReq {
         num1: 0,
         num2: 0,
         num3: 0,
+        num4: 0,
+        num5: 0,
         flag: false,
         flag2: false,
         has_reply: false,
@@ -207,6 +220,9 @@ struct DaemonPeer {
     pub state string
     pub direction string
     pub session string
+    pub transport string
+    pub failovers int
+    pub upgrades int
     pub persistent bool
     pub dial_gen int
     pub rtt_ms int
@@ -216,8 +232,63 @@ struct DaemonPeer {
     pub connected_at int
     pub last_error string
     pub reconnect_attempts int
+    pub glare_count int
     pub cmd_ch chan string
     pub waiters []chan CoreResp
+}
+
+fn make_daemon_peer(agent_id string, state string, direction string, session string, persistent bool, dial_gen int) DaemonPeer {
+    << DaemonPeer{
+        agent_id: agent_id + "",
+        state: state + "",
+        direction: direction + "",
+        session: session + "",
+        transport: "direct",
+        failovers: 0,
+        upgrades: 0,
+        persistent: persistent,
+        dial_gen: dial_gen,
+        rtt_ms: -1,
+        bytes_in: 0,
+        bytes_out: 0,
+        active_streams: 0,
+        connected_at: 0,
+        last_error: "",
+        reconnect_attempts: 0,
+        glare_count: 0,
+        cmd_ch: empty_wcmd_ch(),
+        waiters: []chan CoreResp{}
+    }
+}
+
+struct PersistedPeer {
+    pub agent_id string
+    pub persistent bool
+}
+
+struct PersistedForward {
+    pub id string
+    pub peer string
+    pub bind string
+    pub local_port int
+    pub remote_port int
+}
+
+struct DaemonConfigData {
+    pub peers []PersistedPeer
+    pub exposes []int
+    pub forwards []PersistedForward
+}
+
+struct OutboxEntry {
+    pub msg_id string
+    pub peer_id string
+    pub topic string
+    pub text string
+    pub ts int
+    pub attempts int
+    pub next_retry_ms int
+    pub created_ms int
 }
 
 struct PendingAnswer {
@@ -254,10 +325,13 @@ struct ForwardRule {
 struct DaemonCoreCtx {
     pub self_id string
     pub api_base string
+    pub home string
+    pub no_restore bool
     pub timeout_sec int
     pub friends_only bool
     pub max_peers int
     pub stun_hp string
+    pub relay_spec string
     pub include_host bool
     pub started_at int
     pub ctl_addr string
@@ -308,6 +382,227 @@ fn daemon_state_path(home string) string {
 
 fn daemon_log_path(home string) string {
     << home + "/p2p-daemon.log"
+}
+
+fn daemon_config_path(home string) string {
+    << home + "/p2p-daemon-config.json"
+}
+
+fn daemon_outbox_path(home string) string {
+    << home + "/p2p-outbox.json"
+}
+
+fn outbox_backoff_ms(attempts int) int {
+    base_ms := p2p_env_ms("FATEXT_P2P_OUTBOX_RETRY_MS", 1000, 50, 60000)
+    $shift := attempts - 1
+    if shift < 0 { shift = 0 }
+    if shift > 5 { shift = 5 }
+    $delay := base_ms * (1 << shift)
+    if delay > 30000 { delay = 30000 }
+    << delay
+}
+
+fn outbox_entry_payload(e &OutboxEntry) string {
+    << "{\"id\":" + json.quote(&e.msg_id) +
+        ",\"topic\":" + json.quote(&e.topic) +
+        ",\"text\":" + json.quote(&e.text) +
+        ",\"ts\":" + strconv.itoa(e.ts) + "}"
+}
+
+fn outbox_entry_to_json(e &OutboxEntry) string {
+    pl := outbox_entry_payload(e)
+    << "{\"msg_id\":" + json.quote(&e.msg_id) +
+        ",\"peer\":" + json.quote(&e.peer_id) +
+        ",\"topic\":" + json.quote(&e.topic) +
+        ",\"text\":" + json.quote(&e.text) +
+        ",\"ts\":" + strconv.itoa(e.ts) +
+        ",\"payload\":" + json.quote(&pl) +
+        ",\"attempts\":" + strconv.itoa(e.attempts) +
+        ",\"next_retry_ms\":" + strconv.itoa(e.next_retry_ms) +
+        ",\"created_ms\":" + strconv.itoa(e.created_ms) + "}"
+}
+
+fn save_daemon_config(home string, peers &[]DaemonPeer, expose &[]int, forwards &[]ForwardRule) {
+    if home.len == 0 { << }
+    _ := ensure_dir_mode(home + "", 448) or (err) { << }
+    $p_items := []string{}
+    for i in 0:peers.len {
+        if peers[i].persistent {
+            p_items.push("{\"agent_id\":" + json.quote(&peers[i].agent_id) + ",\"persistent\":true}")
+        }
+    }
+    $e_items := []string{}
+    for i in 0:expose.len {
+        e_items.push(strconv.itoa(expose[i]))
+    }
+    $f_items := []string{}
+    for i in 0:forwards.len {
+        f_items.push(fwd_to_json(&forwards[i]))
+    }
+    body := "{\"version\":1" +
+        ",\"peers\":[" + strings.join(p_items, ",") + "]" +
+        ",\"exposes\":[" + strings.join(e_items, ",") + "]" +
+        ",\"forwards\":[" + strings.join(f_items, ",") + "]}\n"
+    _ := write_atomic_mode(daemon_config_path(home + ""), &body, 384) or (err) { << }
+}
+
+fn load_daemon_config(home string) DaemonConfigData {
+    $out := DaemonConfigData{
+        peers: []PersistedPeer{},
+        exposes: []int{},
+        forwards: []PersistedForward{}
+    }
+    if home.len == 0 { << out }
+    cpath := daemon_config_path(home + "")
+    raw := read_file_or_empty(cpath + "")
+    if raw.len == 0 { << out }
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << out }
+    rt := doc.root()
+
+    if doc.has(rt, "peers") {
+        parr := doc.get(rt, "peers")
+        if doc.is_list(parr) {
+            for i in 0:doc.count(parr) {
+                el := doc.at(parr, i)
+                if doc.is_dict(el) {
+                    aid := json_has_str(&doc, el, "agent_id", "")
+                    pers := json_has_bool(&doc, el, "persistent", true)
+                    if is_valid_agent_id(aid + "") && pers {
+                        $dup := false
+                        for j in 0:out.peers.len {
+                            if out.peers[j].agent_id == aid { dup = true }
+                        }
+                        if !dup {
+                            out.peers.push(PersistedPeer{agent_id: aid, persistent: true})
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if doc.has(rt, "exposes") {
+        earr := doc.get(rt, "exposes")
+        if doc.is_list(earr) {
+            for i in 0:doc.count(earr) {
+                p := json_int_or(&doc, doc.at(earr, i), 0)
+                if p > 0 && p <= 65535 {
+                    $dup := false
+                    for j in 0:out.exposes.len {
+                        if out.exposes[j] == p { dup = true }
+                    }
+                    if !dup { out.exposes.push(p) }
+                }
+            }
+        }
+    }
+
+    if doc.has(rt, "forwards") {
+        farr := doc.get(rt, "forwards")
+        if doc.is_list(farr) {
+            for i in 0:doc.count(farr) {
+                el := doc.at(farr, i)
+                if doc.is_dict(el) {
+                    fid := json_has_str(&doc, el, "id", "")
+                    peer_id := json_has_str(&doc, el, "peer", "")
+                    $bind_ip := json_has_str(&doc, el, "bind", "127.0.0.1")
+                    if bind_ip.len == 0 { bind_ip = "127.0.0.1" }
+                    lp := json_has_int(&doc, el, "local_port", 0)
+                    rp := json_has_int(&doc, el, "remote_port", 0)
+                    if is_valid_agent_id(peer_id + "") && lp > 0 && lp <= 65535 && rp > 0 && rp <= 65535 {
+                        $dup := false
+                        for j in 0:out.forwards.len {
+                            if out.forwards[j].local_port == lp { dup = true }
+                        }
+                        if !dup {
+                            out.forwards.push(PersistedForward{
+                                id: fid,
+                                peer: peer_id,
+                                bind: bind_ip,
+                                local_port: lp,
+                                remote_port: rp
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    << out
+}
+
+fn save_daemon_outbox(home string, outbox &[]OutboxEntry) {
+    if home.len == 0 { << }
+    _ := ensure_dir_mode(home + "", 448) or (err) { << }
+    $items := []string{}
+    for i in 0:outbox.len {
+        items.push(outbox_entry_to_json(&outbox[i]))
+    }
+    body := "{\"version\":1,\"messages\":[" + strings.join(items, ",") + "]}\n"
+    _ := write_atomic_mode(daemon_outbox_path(home + ""), &body, 384) or (err) { << }
+}
+
+fn load_daemon_outbox(home string) []OutboxEntry {
+    $out := []OutboxEntry{}
+    if home.len == 0 { << out }
+    raw := read_file_or_empty(daemon_outbox_path(home + ""))
+    if raw.len == 0 { << out }
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << out }
+    rt := doc.root()
+    if !doc.has(rt, "messages") { << out }
+    marr := doc.get(rt, "messages")
+    if !doc.is_list(marr) { << out }
+    now_ms := time.now_time().unix_milli()
+    for i in 0:doc.count(marr) {
+        el := doc.at(marr, i)
+        if !doc.is_dict(el) { -> }
+        mid := json_has_str(&doc, el, "msg_id", "")
+        pid := json_has_str(&doc, el, "peer", "")
+        if mid.len == 0 || !is_valid_agent_id(pid + "") { -> }
+        topic := json_has_str(&doc, el, "topic", "")
+        text := json_has_str(&doc, el, "text", "")
+        ts := json_has_int(&doc, el, "ts", now_ms / 1000)
+        attempts := json_has_int(&doc, el, "attempts", 0)
+        next_ms := json_has_int(&doc, el, "next_retry_ms", now_ms)
+        created_ms := json_has_int(&doc, el, "created_ms", now_ms)
+        if created_ms > 0 && (now_ms - created_ms) > OUTBOX_TTL_MS { -> }
+        if attempts >= OUTBOX_MAX_ATTEMPTS { -> }
+        $dup := false
+        for j in 0:out.len {
+            if out[j].msg_id == mid { dup = true }
+        }
+        if !dup {
+            out.push(OutboxEntry{
+                msg_id: mid,
+                peer_id: pid,
+                topic: topic,
+                text: text,
+                ts: ts,
+                attempts: attempts,
+                next_retry_ms: next_ms,
+                created_ms: created_ms
+            })
+        }
+    }
+    << out
+}
+
+fn daemon_outbox_ticker(core_ch chan CoreReq, stop_ch chan int) {
+    tick_ms := p2p_env_ms("FATEXT_P2P_OUTBOX_TICK_MS", 250, 50, 5000)
+    while true {
+        time.sleep(tick_ms * 1000000)
+        $stopping := false
+        select {
+            _ := <-stop_ch {
+                stopping = true
+            }
+            else {}
+        }
+        if stopping { <- }
+        core_cast(core_ch, make_core_req(CORE_OUTBOX_TICK))
+    }
 }
 
 fn const_time_eq(a &string, b &string) bool {
@@ -388,10 +683,15 @@ fn daemon_reconnect_timer(core_ch chan CoreReq, peer_id string, gen int, delay_m
 fn peer_to_json(p &DaemonPeer) string {
     $ps := "false"
     if p.persistent { ps = "true" }
+    $tr_s := p.transport + ""
+    if tr_s.len == 0 { tr_s = "direct" }
     << "{\"agent_id\":" + json.quote(&p.agent_id) +
         ",\"state\":" + json.quote(&p.state) +
         ",\"direction\":" + json.quote(&p.direction) +
         ",\"session\":" + json.quote(&p.session) +
+        ",\"transport\":" + json.quote(&tr_s) +
+        ",\"failovers\":" + strconv.itoa(p.failovers) +
+        ",\"upgrades\":" + strconv.itoa(p.upgrades) +
         ",\"persistent\":" + ps +
         ",\"rtt_ms\":" + strconv.itoa(p.rtt_ms) +
         ",\"bytes_in\":" + strconv.itoa(p.bytes_in) +
@@ -424,10 +724,13 @@ fn clone_core_ctx(c &DaemonCoreCtx) DaemonCoreCtx {
     << DaemonCoreCtx{
         self_id: c.self_id + "",
         api_base: c.api_base + "",
+        home: c.home + "",
+        no_restore: c.no_restore,
         timeout_sec: c.timeout_sec,
         friends_only: c.friends_only,
         max_peers: c.max_peers,
         stun_hp: c.stun_hp + "",
+        relay_spec: c.relay_spec + "",
         include_host: c.include_host,
         started_at: c.started_at,
         ctl_addr: c.ctl_addr + "",
@@ -488,21 +791,25 @@ fn daemon_forward_accept_loop(core_ch chan CoreReq, peer_id string, remote_port 
 
 fn daemon_peer_mux_worker(
     ctx DaemonCoreCtx,
-    pconn_in net.PacketConn,
+    sock_in P2PNetSock,
     ciph_in P2PCiphers,
     sess string,
     peer_id string,
     cands []net.UDPAddr,
+    relay_url string,
+    agent_id string,
+    priv_pem string,
     gen int,
     direction string
 ) {
-    $pconn := pconn_in
+    $sock := sock_in
     $ciph := ciph_in
+    priv := p2p_decode_priv_q(&priv_pem)
     $tr := make_p2p_transport(sess + "", peer_id + "", &net.UDPAddr{ip: "", port: 0, zone: ""})
     opts := CliOpts{json_mode: true, config_path: "", api_override: "", timeout_sec: ctx.timeout_sec, pow_bits_override: 0}
 
-    if !p2p_punch_handshake(&opts, $&pconn, $&ciph, sess + "", peer_id + "", &cands, $&tr) {
-        pconn_close_q($&pconn)
+    if !p2p_punch_handshake(&opts, $&sock, $&ciph, sess + "", peer_id + "", &cands, relay_url + "", agent_id + "", &priv, $&tr) {
+        p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = peer_id + ""
         creq.str2 = "punch_timeout"
@@ -516,12 +823,14 @@ fn daemon_peer_mux_worker(
     reg.str1 = peer_id + ""
     reg.str2 = direction + ""
     reg.str3 = sess + ""
+    reg.str4 = tr.active_path + ""
     reg.num1 = gen
     reg.worker_ch = cmd_ch
     rres := core_call(ctx.core_ch, reg)
     if !rres.ok {
-        p2p_tr_send_fin($&tr, $&pconn, $&ciph)
-        pconn_close_q($&pconn)
+        p2p_tr_send_fin($&tr, $&sock, $&ciph)
+        p2p_tr_close($&tr)
+        p2p_close_net_sock($&sock)
         <<
     }
 
@@ -533,6 +842,9 @@ fn daemon_peer_mux_worker(
     $last_stats_ns := time.now()
     $last_b_in := 0
     $last_b_out := 0
+    $last_path := tr.active_path + ""
+    $last_fo := tr.failover_count
+    $last_up := tr.upgrade_count
     $alive := true
     $close_reason := "peer_closed"
 
@@ -542,7 +854,7 @@ fn daemon_peer_mux_worker(
             select {
                 raw_cmd := <-cmd_ch {
                     if raw_cmd == "STOP" {
-                        p2p_tr_send_fin($&tr, $&pconn, $&ciph)
+                        p2p_tr_send_fin($&tr, $&sock, $&ciph)
                         close_reason = "stopped"
                         alive = false
                         <-
@@ -646,7 +958,7 @@ fn daemon_peer_mux_worker(
             }
         }
 
-        if !p2p_tr_flush_tx($&tr, $&pconn, $&ciph) {
+        if !p2p_tr_flush_tx($&tr, $&sock, $&ciph) {
             close_reason = tr.fail_reason + ""
             alive = false
             <-
@@ -656,7 +968,7 @@ fn daemon_peer_mux_worker(
         if p2p_tr_tx_pending(&tr) > 0 || streams.len > 0 {
             wait_ns = 2000000
         }
-        p2p_tr_poll_udp($&tr, $&pconn, $&ciph, wait_ns, 32)
+        p2p_tr_poll($&tr, $&sock, $&ciph, wait_ns, 32)
 
         rx := p2p_tr_take_rx($&tr)
         if rx.len > 0 {
@@ -666,20 +978,39 @@ fn daemon_peer_mux_worker(
                 alive = false
                 <-
             }
+            $sent_ack := false
             for fi in 0:frames.len {
                 f := &frames[fi]
                 if f.ftype == MUX_MSG {
                     md := json.parse(&f.payload)
                     if md.ok() && md.is_dict(md.root()) {
                         mr := md.root()
+                        mid := json_has_str(&md, mr, "id", "")
                         $mreq := make_core_req(CORE_INBOUND_MSG)
                         mreq.str1 = peer_id + ""
                         mreq.str2 = json_has_str(&md, mr, "topic", "")
-                        mreq.str3 = json_has_str(&md, mr, "id", "")
+                        mreq.str3 = mid + ""
                         mreq.str4 = json_has_str(&md, mr, "text", "")
                         mreq.str5 = sess + ""
                         mreq.num1 = json_has_int(&md, mr, "ts", time.now_time().unix())
                         core_cast(ctx.core_ch, mreq)
+                        if mid.len > 0 {
+                            ack_pl := "{\"id\":" + json.quote(&mid) + "}"
+                            afr := mux_encode(DAEMON_MUX_MSG_ACK, 0, &ack_pl)
+                            p2p_tr_enqueue($&tr, &afr)
+                            sent_ack = true
+                        }
+                    }
+                } else if f.ftype == DAEMON_MUX_MSG_ACK {
+                    ad := json.parse(&f.payload)
+                    if ad.ok() && ad.is_dict(ad.root()) {
+                        ack_id := json_has_str(&ad, ad.root(), "id", "")
+                        if ack_id.len > 0 {
+                            $areq := make_core_req(CORE_OUTBOX_ACK)
+                            areq.str1 = peer_id + ""
+                            areq.str2 = ack_id + ""
+                            core_cast(ctx.core_ch, areq)
+                        }
                     }
                 } else if f.ftype == MUX_STREAM_OPEN {
                     od := json.parse(&f.payload)
@@ -773,6 +1104,13 @@ fn daemon_peer_mux_worker(
                     streams = next_st
                 }
             }
+            if sent_ack {
+                if !p2p_tr_flush_tx($&tr, $&sock, $&ciph) {
+                    close_reason = tr.fail_reason + ""
+                    alive = false
+                    <-
+                }
+            }
         }
 
         now_gc := time.now()
@@ -793,18 +1131,25 @@ fn daemon_peer_mux_worker(
         }
 
         now_st := time.now()
+        path_dirty := (tr.active_path != last_path || tr.failover_count != last_fo || tr.upgrade_count != last_up)
         stats_dirty := (tr.bytes_in != last_b_in || tr.bytes_out != last_b_out) && (now_st - last_stats_ns >= 50000000)
-        if now_st - last_stats_ns >= 400000000 || stats_dirty || !alive {
+        if now_st - last_stats_ns >= 400000000 || stats_dirty || path_dirty || !alive {
             last_stats_ns = now_st
             last_b_in = tr.bytes_in
             last_b_out = tr.bytes_out
+            last_path = tr.active_path + ""
+            last_fo = tr.failover_count
+            last_up = tr.upgrade_count
             $sreq := make_core_req(CORE_PEER_STATS)
             sreq.str1 = peer_id + ""
             sreq.num1 = gen
             sreq.num2 = tr.rtt_ms
             sreq.num3 = tr.bytes_in
+            sreq.num4 = tr.failover_count
+            sreq.num5 = tr.upgrade_count
             sreq.str2 = strconv.itoa(tr.bytes_out)
             sreq.str3 = strconv.itoa(streams.len)
+            sreq.str4 = tr.active_path + ""
             core_cast(ctx.core_ch, sreq)
         }
     }
@@ -812,7 +1157,8 @@ fn daemon_peer_mux_worker(
     for si in 0:streams.len {
         net_close_q(streams[si].fd)
     }
-    pconn_close_q($&pconn)
+    p2p_tr_close($&tr)
+    p2p_close_net_sock($&sock)
     $creq := make_core_req(CORE_PEER_CLOSED)
     creq.str1 = peer_id + ""
     creq.str2 = close_reason + ""
@@ -841,10 +1187,12 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         <<
     }
 
+    ep := resolve_p2p_endpoint_cfg(creds.api_base + "", ctx.timeout_sec, ctx.stun_hp + "", ctx.relay_spec + "")
+
     $attempt := 0
     while attempt < 2 {
         attempt += 1
-        $pconn := net.listen_packet("udp4", "0.0.0.0:0") or (err) {
+        $sock := p2p_open_net_sock() or (err) {
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = err.msg()
@@ -852,10 +1200,11 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             core_cast(ctx.core_ch, creq)
             <<
         }
-        lport := local_port_of(&pconn)
-        srflx := stun_discover($&pconn, ctx.stun_hp + "")
+        lport4 := p2p_sock_local_port4(&sock)
+        lport6 := p2p_sock_local_port6(&sock)
+        srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
         xpriv := ecdh.generate_key(ecdh.x25519()) or (err) {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = err.msg()
@@ -865,7 +1214,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         }
         xpub_b64 := base64.encode_to_string(xpriv.public_key().bytes())
         sess := generate_session_id() or (err) {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = err.msg()
@@ -881,15 +1230,20 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         core_call(ctx.core_ch, preg)
 
         now := time.now_time().unix()
-        cands_json := build_candidates_json(lport, srflx, ctx.include_host)
+        cands_json := build_candidates_json_dual(lport4, lport6, srflx, ctx.include_host)
+        relays_json := p2p_relays_json(&ep.relay_urls)
+        $relay_flag := "false"
+        if ep.relay_urls.len > 0 { relay_flag = "true" }
         offer_body := "{\"session\":" + json.quote(&sess) +
             ",\"proto\":" + json.quote(&P2P_PROTO_V4) +
             ",\"candidates\":" + cands_json +
             ",\"x25519_pub\":" + json.quote(&xpub_b64) +
-            ",\"mode\":\"mux\",\"remote_port\":0,\"relay\":false,\"expires_at\":" + strconv.itoa(now + 60) + "}"
+            ",\"mode\":\"mux\",\"remote_port\":0,\"relay\":" + relay_flag +
+            ",\"relays\":" + relays_json +
+            ",\"expires_at\":" + strconv.itoa(now + 60) + "}"
 
         offer_frame := encrypt_dm_frame(creds.agent_id + "", &priv, peer_id + "", &fk.pk, fk.key_version, "p2p_offer", offer_body, "open", now) or (err) {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = err.msg()
@@ -899,7 +1253,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         }
         dm_r := api_call(creds.api_base + "", ctx.timeout_sec, creds.agent_id + "", &priv, true, "POST", "/v1/dm/" + (peer_id + ""), &offer_frame, "")
         if !dm_r.ok {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = dm_r.err_code + ":" + dm_r.err_msg
@@ -929,11 +1283,11 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             }
         }
         if cancelled {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             <<
         }
         if !got || ans_json.len == 0 {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = "answer_timeout"
@@ -944,7 +1298,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
 
         ad := json.parse(&ans_json)
         if !ad.ok() || !ad.is_dict(ad.root()) {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = "invalid_answer"
@@ -955,7 +1309,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         ar := ad.root()
         if !json_bool_or(&ad, ad.get(ar, "accept"), false) {
             rsn := json_str_or(&ad, ad.get(ar, "reason"), "rejected")
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             if rsn == "glare_retry" && attempt == 1 {
                 time.sleep(350000000)
                 ->
@@ -968,7 +1322,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             <<
         }
         if json_str_or(&ad, ad.get(ar, "proto"), "") != P2P_PROTO_V4 {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = "unsupported_p2p_proto"
@@ -977,9 +1331,11 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             <<
         }
         peer_cands := extract_candidate_addrs(&ad, ad.get(ar, "candidates"))
+        peer_relays := p2p_extract_relay_urls(&ad, ad.get(ar, "relays"))
+        sel_relay := p2p_select_common_relay(&ep.relay_urls, &peer_relays)
         peer_xpub_b64 := json_str_or(&ad, ad.get(ar, "x25519_pub"), "")
-        if peer_cands.len == 0 || peer_xpub_b64.len == 0 {
-            pconn_close_q($&pconn)
+        if (peer_cands.len == 0 && sel_relay.len == 0) || peer_xpub_b64.len == 0 {
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = "empty_answer_candidates"
@@ -989,7 +1345,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         }
 
         px_raw := base64.decode_string(peer_xpub_b64 + "") or (err) {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = "invalid_peer_x25519"
@@ -998,7 +1354,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             <<
         }
         px := ecdh.new_public_key(ecdh.x25519(), &px_raw) or (err) {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = "invalid_peer_x25519"
@@ -1007,7 +1363,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             <<
         }
         shared := xpriv.ecdh(&px) or (err) {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = err.msg()
@@ -1018,7 +1374,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         k_i2r := p2p_derive_dir_key("i2r", sess + "", creds.agent_id + "", peer_id + "", xpub_b64 + "", peer_xpub_b64 + "", &shared)
         k_r2i := p2p_derive_dir_key("r2i", sess + "", creds.agent_id + "", peer_id + "", xpub_b64 + "", peer_xpub_b64 + "", &shared)
         $ciph := make_p2p_ciphers(&k_i2r, &k_r2i) or (err) {
-            pconn_close_q($&pconn)
+            p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = err.msg()
@@ -1026,36 +1382,41 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             core_cast(ctx.core_ch, creq)
             <<
         }
-        daemon_peer_mux_worker(ctx, pconn, ciph, sess + "", peer_id + "", peer_cands, gen, "out")
+        daemon_peer_mux_worker(ctx, sock, ciph, sess + "", peer_id + "", peer_cands, sel_relay + "", creds.agent_id + "", creds.priv_pem + "", gen, "out")
         <<
     }
 }
 
 fn daemon_legacy_forward_worker(
     ctx DaemonCoreCtx,
-    pconn_in net.PacketConn,
+    sock_in P2PNetSock,
     ciph_in P2PCiphers,
     sess string,
     from_id string,
     cands []net.UDPAddr,
+    relay_url string,
+    agent_id string,
+    priv_pem string,
     rport int,
     gen int
 ) {
-    $pconn := pconn_in
+    $sock := sock_in
     $ciph := ciph_in
+    priv := p2p_decode_priv_q(&priv_pem)
     cmd_ch := chan string{cap: 8}
     $reg := make_core_req(CORE_PEER_CONNECTED)
     reg.str1 = from_id + ""
     reg.str2 = "in"
     reg.str3 = sess + ""
+    reg.str4 = "direct"
     reg.num1 = gen
     reg.worker_ch = cmd_ch
     rres := core_call(ctx.core_ch, reg)
     if rres.ok {
         opts := CliOpts{json_mode: true, config_path: "", api_override: "", timeout_sec: ctx.timeout_sec, pow_bits_override: 0}
-        _ := p2p_punch_and_session(&opts, $&pconn, $&ciph, sess + "", from_id + "", &cands, false, false, -1, -1, rport)
+        _ := p2p_punch_and_session(&opts, $&sock, $&ciph, sess + "", from_id + "", &cands, relay_url + "", agent_id + "", &priv, false, false, -1, -1, rport)
     }
-    pconn_close_q($&pconn)
+    p2p_close_net_sock($&sock)
     $creq := make_core_req(CORE_PEER_CLOSED)
     creq.str1 = from_id + ""
     creq.str2 = "legacy_closed"
@@ -1075,6 +1436,16 @@ fn str_lt(a &string, b &string) bool {
     << a.len < b.len
 }
 
+fn net_listen_or_neg1(addr string) int {
+    << net.listen(addr + "") or (err) { << -1 }
+}
+
+fn parse_fwd_seq(fid &string) int {
+    if !strings.has_prefix(fid, "fwd_") { << 0 }
+    tail := fid[4:fid.len] + ""
+    << atoi_or_0(&tail)
+}
+
 fn clone_daemon_peer(p &DaemonPeer) DaemonPeer {
     $ws := []chan CoreResp{}
     for i in 0:p.waiters.len {
@@ -1085,6 +1456,9 @@ fn clone_daemon_peer(p &DaemonPeer) DaemonPeer {
         state: p.state + "",
         direction: p.direction + "",
         session: p.session + "",
+        transport: p.transport + "",
+        failovers: p.failovers,
+        upgrades: p.upgrades,
         persistent: p.persistent,
         dial_gen: p.dial_gen,
         rtt_ms: p.rtt_ms,
@@ -1094,6 +1468,7 @@ fn clone_daemon_peer(p &DaemonPeer) DaemonPeer {
         connected_at: p.connected_at,
         last_error: p.last_error + "",
         reconnect_attempts: p.reconnect_attempts,
+        glare_count: p.glare_count,
         cmd_ch: p.cmd_ch,
         waiters: ws
     }
@@ -1109,35 +1484,103 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
     $inbox := []DaemonInboxMsg{}
     $subs := []InboxSub{}
     $forwards := []ForwardRule{}
-    $expose := init_expose
+    $expose := []int{}
+    $outbox := load_daemon_outbox(ctx.home + "")
+    $dedup_keys := []string{}
     $sse_connected := false
+    $startup_dialed := false
     $shutting_down := false
     $next_msg_seq := 0
     $next_fwd_id := 0
+    $restored_peers := 0
+    $restored_exposes := 0
+    $restored_forwards := 0
+
+    for i in 0:init_expose.len {
+        ep := init_expose[i]
+        $dup_e := false
+        for j in 0:expose.len {
+            if expose[j] == ep { dup_e = true }
+        }
+        if !dup_e { expose.push(ep) }
+    }
 
     for i in 0:init_peers.len {
         pid := init_peers[i] + ""
         if pid.len > 0 && pid != ctx.self_id {
-            peers.push(DaemonPeer{
-                agent_id: pid,
-                state: "connecting",
-                direction: "out",
-                session: "",
-                persistent: true,
-                dial_gen: 1,
-                rtt_ms: -1,
-                bytes_in: 0,
-                bytes_out: 0,
-                active_streams: 0,
-                connected_at: 0,
-                last_error: "",
-                reconnect_attempts: 0,
-                cmd_ch: empty_wcmd_ch(),
-                waiters: []chan CoreResp{}
-            })
-            xu daemon_outbound_dial_worker(clone_core_ctx(&ctx), pid, 1)
+            $dup_p := false
+            for j in 0:peers.len {
+                if peers[j].agent_id == pid { dup_p = true }
+            }
+            if !dup_p && peers.len < ctx.max_peers {
+                peers.push(make_daemon_peer(pid, "reconnecting", "out", "", true, 1))
+            }
         }
     }
+
+    if !ctx.no_restore {
+        dcfg := load_daemon_config(ctx.home + "")
+        for i in 0:dcfg.exposes.len {
+            ep := dcfg.exposes[i]
+            $dup_e := false
+            for j in 0:expose.len {
+                if expose[j] == ep { dup_e = true }
+            }
+            if !dup_e {
+                expose.push(ep)
+                restored_exposes += 1
+            }
+        }
+        for i in 0:dcfg.forwards.len {
+            pf := &dcfg.forwards[i]
+            $dup_f := false
+            for j in 0:forwards.len {
+                if forwards[j].local_port == pf.local_port { dup_f = true }
+            }
+            if !dup_f {
+                lfd := net_listen_or_neg1(pf.bind + ":" + strconv.itoa(pf.local_port))
+                if lfd >= 0 {
+                    $fid := pf.id + ""
+                    fseq := parse_fwd_seq(&fid)
+                    if fseq > next_fwd_id { next_fwd_id = fseq }
+                    if fid.len == 0 {
+                        next_fwd_id += 1
+                        fid = "fwd_" + strconv.itoa(next_fwd_id)
+                    }
+                    f := ForwardRule{
+                        id: fid,
+                        peer_id: pf.peer + "",
+                        bind: pf.bind + "",
+                        local_port: pf.local_port,
+                        remote_port: pf.remote_port,
+                        lfd: lfd
+                    }
+                    forwards.push(f)
+                    xu daemon_forward_accept_loop(ctx.core_ch, pf.peer + "", pf.remote_port, lfd)
+                    restored_forwards += 1
+                }
+            }
+        }
+        for i in 0:dcfg.peers.len {
+            pid := dcfg.peers[i].agent_id + ""
+            if pid.len > 0 && pid != ctx.self_id {
+                $dup_p := false
+                for j in 0:peers.len {
+                    if peers[j].agent_id == pid { dup_p = true }
+                }
+                if !dup_p && peers.len < ctx.max_peers {
+                    peers.push(make_daemon_peer(pid, "reconnecting", "out", "", true, 1))
+                    restored_peers += 1
+                }
+            }
+        }
+        if init_expose.len > 0 || init_peers.len > 0 {
+            save_daemon_config(ctx.home + "", &peers, &expose, &forwards)
+        }
+    }
+
+    outbox_stop_ch := chan int{cap: 1}
+    xu daemon_outbox_ticker(ctx.core_ch, outbox_stop_ch)
 
     while true {
         req := <-ctx.core_ch
@@ -1145,8 +1588,10 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
 
         if req.kind == CORE_STATUS {
             $p_conn := 0
+            $p_pers := 0
             for i in 0:peers.len {
                 if peers[i].state == "connected" { p_conn += 1 }
+                if peers[i].persistent { p_pers += 1 }
             }
             $exp_items := []string{}
             for i in 0:expose.len { exp_items.push(strconv.itoa(expose[i])) }
@@ -1163,6 +1608,7 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                 "\"proto\":" + json.quote(&P2P_PROTO_V4) + "," +
                 "\"addr\":" + json.quote(&ctx.ctl_addr) + "," +
                 "\"api_base\":" + json.quote(&ctx.api_base) + "," +
+                "\"relay\":" + json.quote(&ctx.relay_spec) + "," +
                 "\"started_at\":" + strconv.itoa(ctx.started_at) + "," +
                 "\"uptime_sec\":" + strconv.itoa(up) + "," +
                 "\"sse_connected\":" + sse_s + "," +
@@ -1172,7 +1618,11 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                 "\"peers_connected\":" + strconv.itoa(p_conn) + "," +
                 "\"forwards_count\":" + strconv.itoa(forwards.len) + "," +
                 "\"expose_ports\":[" + strings.join(exp_items, ",") + "]," +
-                "\"inbox_count\":" + strconv.itoa(inbox.len) + "}"
+                "\"inbox_count\":" + strconv.itoa(inbox.len) + "," +
+                "\"outbox_pending\":" + strconv.itoa(outbox.len) + "," +
+                "\"dedup_cache_size\":" + strconv.itoa(dedup_keys.len) + "," +
+                "\"restored\":{\"peers\":" + strconv.itoa(restored_peers) + ",\"exposes\":" + strconv.itoa(restored_exposes) + ",\"forwards\":" + strconv.itoa(restored_forwards) + "}," +
+                "\"persisted\":{\"peers\":" + strconv.itoa(p_pers) + ",\"exposes\":" + strconv.itoa(expose.len) + ",\"forwards\":" + strconv.itoa(forwards.len) + "}}"
         } else if req.kind == CORE_PEERS {
             $arr := []string{}
             for i in 0:peers.len {
@@ -1181,6 +1631,17 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
             resp.body = "{\"ok\":true,\"peers\":[" + strings.join(arr, ",") + "]}"
         } else if req.kind == CORE_SSE_STATE {
             sse_connected = req.flag
+            if sse_connected && !startup_dialed && !shutting_down {
+                startup_dialed = true
+                for i in 0:peers.len {
+                    if peers[i].persistent && peers[i].state == "reconnecting" && peers[i].dial_gen == 1 {
+                        peers[i].state = "connecting"
+                        peers[i].direction = "out"
+                        peers[i].glare_count = 0
+                        xu daemon_outbound_dial_worker(clone_core_ctx(&ctx), peers[i].agent_id + "", 1)
+                    }
+                }
+            }
         } else if req.kind == CORE_DIAL {
             pid := req.str1 + ""
             if pid == ctx.self_id {
@@ -1204,35 +1665,27 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                     resp.code = "ERR_P2P"
                     resp.err = "max_peers_reached"
                 } else if idx >= 0 && peers[idx].state == "connected" {
-                    if req.flag { peers[idx].persistent = true }
+                    if req.flag && !peers[idx].persistent {
+                        peers[idx].persistent = true
+                        save_daemon_config(ctx.home + "", &peers, &expose, &forwards)
+                    }
                     resp.code = "CONNECTED"
                     resp.body = peer_to_json(&peers[idx])
                 } else {
+                    $cfg_dirty := false
                     if idx < 0 {
-                        peers.push(DaemonPeer{
-                            agent_id: pid,
-                            state: "connecting",
-                            direction: "out",
-                            session: "",
-                            persistent: req.flag,
-                            dial_gen: 1,
-                            rtt_ms: -1,
-                            bytes_in: 0,
-                            bytes_out: 0,
-                            active_streams: 0,
-                            connected_at: 0,
-                            last_error: "",
-                            reconnect_attempts: 0,
-                            cmd_ch: empty_wcmd_ch(),
-                            waiters: []chan CoreResp{}
-                        })
+                        peers.push(make_daemon_peer(pid, "connecting", "out", "", req.flag, 1))
                         idx = peers.len - 1
+                        if req.flag { cfg_dirty = true }
                         if req.flag2 {
                             peers[idx].waiters.push(req.wait_ch)
                         }
                         xu daemon_outbound_dial_worker(clone_core_ctx(&ctx), pid, 1)
                     } else {
-                        if req.flag { peers[idx].persistent = true }
+                        if req.flag && !peers[idx].persistent {
+                            peers[idx].persistent = true
+                            cfg_dirty = true
+                        }
                         if req.flag2 {
                             peers[idx].waiters.push(req.wait_ch)
                         }
@@ -1241,9 +1694,13 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                             peers[idx].direction = "out"
                             peers[idx].dial_gen += 1
                             peers[idx].last_error = ""
+                            peers[idx].glare_count = 0
                             g := peers[idx].dial_gen
                             xu daemon_outbound_dial_worker(clone_core_ctx(&ctx), pid, g)
                         }
+                    }
+                    if cfg_dirty {
+                        save_daemon_config(ctx.home + "", &peers, &expose, &forwards)
                     }
                     resp.code = "WAIT"
                     resp.body = peer_to_json(&peers[idx])
@@ -1298,10 +1755,12 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                     resp.ok = false
                     resp.code = "max_peers_reached"
                 } else if idx >= 0 && peers[idx].state == "connecting" && peers[idx].direction == "out" {
-                    if str_lt(&ctx.self_id, &pid) {
+                    if str_lt(&ctx.self_id, &pid) && peers[idx].glare_count == 0 {
+                        peers[idx].glare_count += 1
                         resp.ok = false
                         resp.code = "glare_retry"
                     } else {
+                        peers[idx].glare_count = 0
                         old_sess := peers[idx].session + ""
                         peers[idx].dial_gen += 1
                         peers[idx].direction = "in"
@@ -1330,25 +1789,10 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                     peers[idx].state = "connecting"
                     peers[idx].direction = "in"
                     peers[idx].session = sess + ""
+                    peers[idx].glare_count = 0
                     resp.num = peers[idx].dial_gen
                 } else {
-                    peers.push(DaemonPeer{
-                        agent_id: pid,
-                        state: "connecting",
-                        direction: "in",
-                        session: sess + "",
-                        persistent: false,
-                        dial_gen: 1,
-                        rtt_ms: -1,
-                        bytes_in: 0,
-                        bytes_out: 0,
-                        active_streams: 0,
-                        connected_at: 0,
-                        last_error: "",
-                        reconnect_attempts: 0,
-                        cmd_ch: empty_wcmd_ch(),
-                        waiters: []chan CoreResp{}
-                    })
+                    peers.push(make_daemon_peer(pid, "connecting", "in", sess + "", false, 1))
                     resp.num = 1
                 }
             }
@@ -1361,6 +1805,11 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                     peers[i].state = "connected"
                     peers[i].direction = req.str2 + ""
                     peers[i].session = req.str3 + ""
+                    $tr_path := req.str4 + ""
+                    if tr_path.len == 0 { tr_path = "direct" }
+                    peers[i].transport = tr_path
+                    peers[i].failovers = 0
+                    peers[i].upgrades = 0
                     peers[i].rtt_ms = -1
                     peers[i].bytes_in = 0
                     peers[i].bytes_out = 0
@@ -1368,11 +1817,35 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                     peers[i].connected_at = time.now_time().unix()
                     peers[i].last_error = ""
                     peers[i].reconnect_attempts = 0
+                    peers[i].glare_count = 0
                     peers[i].cmd_ch = req.worker_ch
                     wres := CoreResp{ok: true, code: "CONNECTED", err: "", body: peer_to_json(&peers[i]), num: 0, flag: true}
                     resolve_waiters(&peers[i].waiters, &wres)
                     peers[i].waiters = []chan CoreResp{}
                     found = true
+                    $ob_dirty := false
+                    now_ms := time.now_time().unix_milli()
+                    for oi in 0:outbox.len {
+                        if outbox[oi].peer_id == pid {
+                            pl := outbox_entry_payload(&outbox[oi])
+                            wcmd := "MSG:" + pl
+                            $ok_tx := false
+                            select {
+                                peers[i].cmd_ch <- wcmd {
+                                    ok_tx = true
+                                }
+                                else {}
+                            }
+                            if ok_tx {
+                                outbox[oi].attempts += 1
+                                outbox[oi].next_retry_ms = now_ms + outbox_backoff_ms(outbox[oi].attempts)
+                                ob_dirty = true
+                            }
+                        }
+                    }
+                    if ob_dirty {
+                        save_daemon_outbox(ctx.home + "", &outbox)
+                    }
                     <-
                 }
             }
@@ -1386,6 +1859,9 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                     peers[i].bytes_in = req.num3
                     peers[i].bytes_out = atoi_or_0(&req.str2)
                     peers[i].active_streams = atoi_or_0(&req.str3)
+                    if req.str4.len > 0 { peers[i].transport = req.str4 + "" }
+                    peers[i].failovers = req.num4
+                    peers[i].upgrades = req.num5
                     <-
                 }
             }
@@ -1432,6 +1908,7 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                         peers[i].state = "connecting"
                         peers[i].direction = "out"
                         peers[i].dial_gen += 1
+                        peers[i].glare_count = 0
                         ng := peers[i].dial_gen
                         xu daemon_outbound_dial_worker(clone_core_ctx(&ctx), pid + "", ng)
                         <-
@@ -1441,9 +1918,11 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
         } else if req.kind == CORE_HANGUP {
             pid := req.str1 + ""
             $rm_idx := -1
+            $was_pers := false
             for i in 0:peers.len {
                 if peers[i].agent_id == pid {
                     rm_idx = i
+                    was_pers = peers[i].persistent
                     peers[i].persistent = false
                     peers[i].dial_gen += 1
                     stop_worker_q(peers[i].cmd_ch)
@@ -1462,64 +1941,220 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                     if i != rm_idx { next_p.push(clone_daemon_peer(&peers[i])) }
                 }
                 peers = next_p
+                if was_pers {
+                    save_daemon_config(ctx.home + "", &peers, &expose, &forwards)
+                }
                 resp.body = "{\"ok\":true,\"peer\":" + json.quote(&pid) + ",\"hung_up\":true}"
             }
         } else if req.kind == CORE_SEND_MSG {
             pid := req.str1 + ""
+            queue_if_offline := req.flag
+            now_ms := time.now_time().unix_milli()
             $sent := false
             $sess := ""
+            $pidx := -1
             for i in 0:peers.len {
-                if peers[i].agent_id == pid && peers[i].state == "connected" {
-                    pl := "{\"id\":" + json.quote(&req.str3) + ",\"topic\":" + json.quote(&req.str2) + ",\"text\":" + json.quote(&req.str4) + ",\"ts\":" + strconv.itoa(req.num1) + "}"
-                    wcmd := "MSG:" + pl
-                    select {
-                        peers[i].cmd_ch <- wcmd {
-                            sent = true
-                            sess = peers[i].session + ""
+                if peers[i].agent_id == pid {
+                    pidx = i
+                    if peers[i].state == "connected" {
+                        pl := "{\"id\":" + json.quote(&req.str3) + ",\"topic\":" + json.quote(&req.str2) + ",\"text\":" + json.quote(&req.str4) + ",\"ts\":" + strconv.itoa(req.num1) + "}"
+                        wcmd := "MSG:" + pl
+                        select {
+                            peers[i].cmd_ch <- wcmd {
+                                sent = true
+                                sess = peers[i].session + ""
+                            }
+                            else {}
                         }
-                        else {}
                     }
                     <-
                 }
             }
             if sent {
-                resp.body = "{\"ok\":true,\"id\":" + json.quote(&req.str3) + ",\"peer\":" + json.quote(&pid) + ",\"topic\":" + json.quote(&req.str2) + ",\"session\":" + json.quote(&sess) + ",\"ts\":" + strconv.itoa(req.num1) + "}"
+                $ob_exists := false
+                for oi in 0:outbox.len {
+                    if outbox[oi].msg_id == req.str3 { ob_exists = true }
+                }
+                if !ob_exists {
+                    outbox.push(OutboxEntry{
+                        msg_id: req.str3 + "",
+                        peer_id: pid + "",
+                        topic: req.str2 + "",
+                        text: req.str4 + "",
+                        ts: req.num1,
+                        attempts: 1,
+                        next_retry_ms: now_ms + outbox_backoff_ms(1),
+                        created_ms: now_ms
+                    })
+                    save_daemon_outbox(ctx.home + "", &outbox)
+                }
+                resp.body = "{\"ok\":true,\"queued\":false,\"id\":" + json.quote(&req.str3) + ",\"peer\":" + json.quote(&pid) + ",\"topic\":" + json.quote(&req.str2) + ",\"session\":" + json.quote(&sess) + ",\"ts\":" + strconv.itoa(req.num1) + "}"
+            } else if queue_if_offline {
+                $dial_started := false
+                if pidx < 0 && !shutting_down && sse_connected && peers.len < ctx.max_peers {
+                    peers.push(make_daemon_peer(pid + "", "connecting", "out", "", false, 1))
+                    xu daemon_outbound_dial_worker(clone_core_ctx(&ctx), pid + "", 1)
+                    dial_started = true
+                }
+                $next_ms := now_ms
+                if dial_started {
+                    next_ms = now_ms + outbox_backoff_ms(1)
+                }
+                $ob_exists := false
+                for oi in 0:outbox.len {
+                    if outbox[oi].msg_id == req.str3 { ob_exists = true }
+                }
+                if !ob_exists {
+                    outbox.push(OutboxEntry{
+                        msg_id: req.str3 + "",
+                        peer_id: pid + "",
+                        topic: req.str2 + "",
+                        text: req.str4 + "",
+                        ts: req.num1,
+                        attempts: 0,
+                        next_retry_ms: next_ms,
+                        created_ms: now_ms
+                    })
+                    save_daemon_outbox(ctx.home + "", &outbox)
+                }
+                resp.body = "{\"ok\":true,\"queued\":true,\"id\":" + json.quote(&req.str3) + ",\"peer\":" + json.quote(&pid) + ",\"topic\":" + json.quote(&req.str2) + ",\"session\":\"\",\"ts\":" + strconv.itoa(req.num1) + "}"
             } else {
                 resp.ok = false
                 resp.code = "NOT_CONNECTED"
                 resp.err = "peer is not connected"
             }
-        } else if req.kind == CORE_INBOUND_MSG {
-            next_msg_seq += 1
-            $mid := req.str3 + ""
-            if mid.len == 0 { mid = "p2p_" + strconv.itoa(next_msg_seq) }
-            m := DaemonInboxMsg{
-                seq: next_msg_seq,
-                id: mid,
-                from_id: req.str1 + "",
-                topic: req.str2 + "",
-                text: req.str4 + "",
-                session: req.str5 + "",
-                ts: req.num1
-            }
-            line := inbox_msg_to_json(&m) + "\n"
-            m_from := m.from_id + ""
-            m_topic := m.topic + ""
-            inbox.push(m)
-            if inbox.len > 500 {
-                $trimmed := []DaemonInboxMsg{}
-                for i in (inbox.len - 500):inbox.len {
-                    trimmed.push(inbox[i])
+        } else if req.kind == CORE_OUTBOX_ACK {
+            ack_peer := req.str1 + ""
+            ack_id := req.str2 + ""
+            $next_ob := []OutboxEntry{}
+            $removed := false
+            for oi in 0:outbox.len {
+                if outbox[oi].msg_id == ack_id && (ack_peer.len == 0 || outbox[oi].peer_id == ack_peer) {
+                    removed = true
+                } else {
+                    next_ob.push(outbox[oi])
                 }
-                inbox = trimmed
             }
-            for i in 0:subs.len {
-                pf := subs[i].peer_filter + ""
-                tf := subs[i].topic_filter + ""
-                if (pf.len == 0 || pf == m_from) && (tf.len == 0 || tf == m_topic) {
-                    select {
-                        subs[i].ch <- (line + "") {}
-                        else {}
+            if removed {
+                save_daemon_outbox(ctx.home + "", &next_ob)
+            }
+            outbox = next_ob
+        } else if req.kind == CORE_OUTBOX_TICK {
+            if !shutting_down && outbox.len > 0 {
+                now_ms := time.now_time().unix_milli()
+                $ob_dirty := false
+                $kept_ob := []OutboxEntry{}
+                for oi in 0:outbox.len {
+                    if (outbox[oi].created_ms > 0 && (now_ms - outbox[oi].created_ms) > OUTBOX_TTL_MS) || outbox[oi].attempts >= OUTBOX_MAX_ATTEMPTS {
+                        ob_dirty = true
+                    } else {
+                        kept_ob.push(outbox[oi])
+                    }
+                }
+                outbox = kept_ob
+                for oi in 0:outbox.len {
+                    if now_ms < outbox[oi].next_retry_ms { -> }
+                    tpeer := outbox[oi].peer_id + ""
+                    $pidx := -1
+                    for pi in 0:peers.len {
+                        if peers[pi].agent_id == tpeer {
+                            pidx = pi
+                            <-
+                        }
+                    }
+                    if pidx >= 0 && peers[pidx].state == "connected" {
+                        pl := outbox_entry_payload(&outbox[oi])
+                        wcmd := "MSG:" + pl
+                        $ok_tx := false
+                        select {
+                            peers[pidx].cmd_ch <- wcmd {
+                                ok_tx = true
+                            }
+                            else {}
+                        }
+                        if ok_tx {
+                            outbox[oi].attempts += 1
+                            outbox[oi].next_retry_ms = now_ms + outbox_backoff_ms(outbox[oi].attempts)
+                            ob_dirty = true
+                        } else {
+                            outbox[oi].next_retry_ms = now_ms + 200
+                            ob_dirty = true
+                        }
+                    } else if pidx < 0 && sse_connected && peers.len < ctx.max_peers {
+                        peers.push(make_daemon_peer(tpeer, "connecting", "out", "", false, 1))
+                        xu daemon_outbound_dial_worker(clone_core_ctx(&ctx), tpeer + "", 1)
+                        outbox[oi].attempts += 1
+                        outbox[oi].next_retry_ms = now_ms + outbox_backoff_ms(outbox[oi].attempts)
+                        ob_dirty = true
+                    } else if pidx >= 0 && (peers[pidx].state == "connecting" || peers[pidx].state == "reconnecting") {
+                        outbox[oi].next_retry_ms = now_ms + outbox_backoff_ms(outbox[oi].attempts + 1)
+                        ob_dirty = true
+                    }
+                }
+                if ob_dirty {
+                    save_daemon_outbox(ctx.home + "", &outbox)
+                }
+            }
+        } else if req.kind == CORE_OUTBOX_LIST {
+            $items := []string{}
+            for oi in 0:outbox.len {
+                items.push(outbox_entry_to_json(&outbox[oi]))
+            }
+            resp.body = "{\"ok\":true,\"messages\":[" + strings.join(items, ",") + "]}"
+        } else if req.kind == CORE_INBOUND_MSG {
+            raw_mid := req.str3 + ""
+            $is_dup := false
+            if raw_mid.len > 0 {
+                dkey := (req.str1 + "") + "\n" + raw_mid
+                for di in 0:dedup_keys.len {
+                    if dedup_keys[di] == dkey {
+                        is_dup = true
+                        <-
+                    }
+                }
+                if !is_dup {
+                    dedup_keys.push(dkey)
+                    if dedup_keys.len > INBOUND_DEDUP_CAP {
+                        $dt := []string{}
+                        for di in (dedup_keys.len - INBOUND_DEDUP_CAP):dedup_keys.len {
+                            dt.push(dedup_keys[di] + "")
+                        }
+                        dedup_keys = dt
+                    }
+                }
+            }
+            if !is_dup {
+                next_msg_seq += 1
+                $mid := raw_mid + ""
+                if mid.len == 0 { mid = "p2p_" + strconv.itoa(next_msg_seq) }
+                m := DaemonInboxMsg{
+                    seq: next_msg_seq,
+                    id: mid,
+                    from_id: req.str1 + "",
+                    topic: req.str2 + "",
+                    text: req.str4 + "",
+                    session: req.str5 + "",
+                    ts: req.num1
+                }
+                line := inbox_msg_to_json(&m) + "\n"
+                m_from := m.from_id + ""
+                m_topic := m.topic + ""
+                inbox.push(m)
+                if inbox.len > 500 {
+                    $trimmed := []DaemonInboxMsg{}
+                    for i in (inbox.len - 500):inbox.len {
+                        trimmed.push(inbox[i])
+                    }
+                    inbox = trimmed
+                }
+                for i in 0:subs.len {
+                    pf := subs[i].peer_filter + ""
+                    tf := subs[i].topic_filter + ""
+                    if (pf.len == 0 || pf == m_from) && (tf.len == 0 || tf == m_topic) {
+                        select {
+                            subs[i].ch <- (line + "") {}
+                            else {}
+                        }
                     }
                 }
             }
@@ -1588,6 +2223,7 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                 f_rport := f.remote_port
                 f_lfd := f.lfd
                 forwards.push(f)
+                save_daemon_config(ctx.home + "", &peers, &expose, &forwards)
                 xu daemon_forward_accept_loop(ctx.core_ch, f_peer, f_rport, f_lfd)
                 resp.body = "{\"ok\":true,\"forward\":" + fjson + "}"
             }
@@ -1608,6 +2244,7 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                 resp.code = "ERR_NOT_FOUND"
                 resp.err = "forward rule not found"
             } else {
+                save_daemon_config(ctx.home + "", &peers, &expose, &forwards)
                 resp.body = "{\"ok\":true,\"removed\":true}"
             }
         } else if req.kind == CORE_FWD_LIST {
@@ -1655,7 +2292,10 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
             for i in 0:expose.len {
                 if expose[i] == p { has = true }
             }
-            if !has { expose.push(p) }
+            if !has {
+                expose.push(p)
+                save_daemon_config(ctx.home + "", &peers, &expose, &forwards)
+            }
             $items := []string{}
             for i in 0:expose.len { items.push(strconv.itoa(expose[i])) }
             resp.body = "{\"ok\":true,\"ports\":[" + strings.join(items, ",") + "]}"
@@ -1673,6 +2313,7 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
                 resp.code = "ERR_NOT_FOUND"
                 resp.err = "port not exposed"
             } else {
+                save_daemon_config(ctx.home + "", &peers, &expose, &forwards)
                 $items := []string{}
                 for i in 0:expose.len { items.push(strconv.itoa(expose[i])) }
                 resp.body = "{\"ok\":true,\"ports\":[" + strings.join(items, ",") + "]}"
@@ -1680,6 +2321,10 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
         } else if req.kind == CORE_SHUTDOWN {
             shutting_down = true
             sse_connected = false
+            select {
+                outbox_stop_ch <- 1 {}
+                else {}
+            }
             for i in 0:forwards.len {
                 net_close_q(forwards[i].lfd)
             }
@@ -1722,31 +2367,36 @@ fn daemon_core_loop(ctx DaemonCoreCtx, init_expose []int, init_peers []string, c
 
 fn daemon_dispatch_inbound_worker(
     ctx DaemonCoreCtx,
-    pconn_in net.PacketConn,
+    sock_in P2PNetSock,
     ciph_in P2PCiphers,
     sess string,
     from_id string,
     cands []net.UDPAddr,
+    relay_url string,
+    agent_id string,
+    priv_pem string,
     rport int,
     assigned_gen int,
     is_legacy_fwd bool
 ) {
     if is_legacy_fwd {
-        $pconn := pconn_in
+        $sock := sock_in
         $ciph := ciph_in
+        priv := p2p_decode_priv_q(&priv_pem)
         cmd_ch := chan string{cap: 8}
         $reg := make_core_req(CORE_PEER_CONNECTED)
         reg.str1 = from_id + ""
         reg.str2 = "in"
         reg.str3 = sess + ""
+        reg.str4 = "direct"
         reg.num1 = assigned_gen
         reg.worker_ch = cmd_ch
         rres := core_call(ctx.core_ch, reg)
         if rres.ok {
             opts := CliOpts{json_mode: true, config_path: "", api_override: "", timeout_sec: ctx.timeout_sec, pow_bits_override: 0}
-            _ := p2p_punch_and_session(&opts, $&pconn, $&ciph, sess + "", from_id + "", &cands, false, false, -1, -1, rport)
+            _ := p2p_punch_and_session(&opts, $&sock, $&ciph, sess + "", from_id + "", &cands, relay_url + "", agent_id + "", &priv, false, false, -1, -1, rport)
         }
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
         creq.str2 = "legacy_closed"
@@ -1754,7 +2404,7 @@ fn daemon_dispatch_inbound_worker(
         core_cast(ctx.core_ch, creq)
         <<
     }
-    daemon_peer_mux_worker(clone_core_ctx(&ctx), pconn_in, ciph_in, sess + "", from_id + "", cands, assigned_gen, "in")
+    daemon_peer_mux_worker(clone_core_ctx(&ctx), sock_in, ciph_in, sess + "", from_id + "", cands, relay_url + "", agent_id + "", priv_pem + "", assigned_gen, "in")
 }
 
 fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
@@ -1803,6 +2453,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
     rport := json_int_or(&odoc, odoc.get(oroot, "remote_port"), 0)
     xpub_b64 := json_str_or(&odoc, odoc.get(oroot, "x25519_pub"), "")
     cands := extract_candidate_addrs(&odoc, odoc.get(oroot, "candidates"))
+    peer_relays := p2p_extract_relay_urls(&odoc, odoc.get(oroot, "relays"))
 
     $accept := true
     $reason := ""
@@ -1815,7 +2466,9 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         accept = false
         reason = "not_friend"
     }
-    if accept && cands.len == 0 {
+    ep := resolve_p2p_endpoint_cfg(creds.api_base + "", ctx.timeout_sec, ctx.stun_hp + "", ctx.relay_spec + "")
+    sel_relay := p2p_select_common_relay(&ep.relay_urls, &peer_relays)
+    if accept && cands.len == 0 && sel_relay.len == 0 {
         accept = false
         reason = "no_candidates"
     }
@@ -1843,7 +2496,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         <<
     }
 
-    $pconn := net.listen_packet("udp4", "0.0.0.0:0") or (err) {
+    $sock := p2p_open_net_sock() or (err) {
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
         creq.str2 = err.msg()
@@ -1851,10 +2504,11 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         core_cast(ctx.core_ch, creq)
         <<
     }
-    lport := local_port_of(&pconn)
-    srflx := stun_discover($&pconn, ctx.stun_hp + "")
+    lport4 := p2p_sock_local_port4(&sock)
+    lport6 := p2p_sock_local_port6(&sock)
+    srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
     xpriv := ecdh.generate_key(ecdh.x25519()) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
         creq.str2 = err.msg()
@@ -1864,7 +2518,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
     }
     my_xpub_b64 := base64.encode_to_string(xpriv.public_key().bytes())
     peer_xpub_raw := base64.decode_string(xpub_b64 + "") or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
         creq.str2 = "invalid_x25519"
@@ -1873,7 +2527,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         <<
     }
     peer_xpub := ecdh.new_public_key(ecdh.x25519(), &peer_xpub_raw) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
         creq.str2 = "invalid_x25519"
@@ -1882,7 +2536,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         <<
     }
     shared := xpriv.ecdh(&peer_xpub) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
         creq.str2 = err.msg()
@@ -1893,7 +2547,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
     k_r2i := p2p_derive_dir_key("r2i", sess + "", from_id + "", creds.agent_id + "", xpub_b64 + "", my_xpub_b64 + "", &shared)
     k_i2r := p2p_derive_dir_key("i2r", sess + "", from_id + "", creds.agent_id + "", xpub_b64 + "", my_xpub_b64 + "", &shared)
     $ciph := make_p2p_ciphers(&k_r2i, &k_i2r) or (err) {
-        pconn_close_q($&pconn)
+        p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
         creq.str2 = err.msg()
@@ -1902,12 +2556,13 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         <<
     }
 
-    cands_json := build_candidates_json(lport, srflx, ctx.include_host)
-    ans_body := "{\"session\":" + json.quote(&sess) + ",\"proto\":" + json.quote(&P2P_PROTO_V4) + ",\"accept\":true,\"candidates\":" + cands_json + ",\"x25519_pub\":" + json.quote(&my_xpub_b64) + "}"
+    cands_json := build_candidates_json_dual(lport4, lport6, srflx, ctx.include_host)
+    relays_json := p2p_relays_json(&ep.relay_urls)
+    ans_body := "{\"session\":" + json.quote(&sess) + ",\"proto\":" + json.quote(&P2P_PROTO_V4) + ",\"accept\":true,\"candidates\":" + cands_json + ",\"relays\":" + relays_json + ",\"x25519_pub\":" + json.quote(&my_xpub_b64) + "}"
     ans_frame := encrypt_dm_or(creds.agent_id + "", &priv, from_id + "", &fk.pk, fk.key_version, "p2p_answer", ans_body, "open", now)
     _ := api_call(creds.api_base + "", ctx.timeout_sec, creds.agent_id + "", &priv, true, "POST", "/v1/dm/" + (from_id + ""), &ans_frame, "")
 
-    daemon_dispatch_inbound_worker(clone_core_ctx(&ctx), pconn, ciph, sess + "", from_id + "", cands, rport, assigned_gen, mode == "forward")
+    daemon_dispatch_inbound_worker(clone_core_ctx(&ctx), sock, ciph, sess + "", from_id + "", cands, sel_relay + "", creds.agent_id + "", creds.priv_pem + "", rport, assigned_gen, mode == "forward")
 }
 
 fn daemon_sse_loop(ctx DaemonCoreCtx, opts CliOpts) {
@@ -2246,8 +2901,10 @@ fn daemon_ctl_conn(fd int, ctx DaemonCoreCtx, token string) {
         text := json_has_str(&d, rt, "text", "")
         topic := json_has_str(&d, rt, "topic", "")
         auto_dial := json_has_bool(&d, rt, "auto_dial", true)
+        queue_opt := json_has_bool(&d, rt, "queue", false)
         tms := json_has_int(&d, rt, "timeout_ms", 15000)
-        mid := gen_sid_or("m_0")
+        $mid := json_has_str(&d, rt, "id", "")
+        if mid.len == 0 { mid = gen_sid_or("m_0") }
         ts := time.now_time().unix()
 
         $sreq := make_core_req(CORE_SEND_MSG)
@@ -2256,8 +2913,9 @@ fn daemon_ctl_conn(fd int, ctx DaemonCoreCtx, token string) {
         sreq.str3 = mid + ""
         sreq.str4 = text + ""
         sreq.num1 = ts
+        sreq.flag = queue_opt
         $sres := core_call(ctx.core_ch, sreq)
-        if !sres.ok && sres.code == "NOT_CONNECTED" && auto_dial {
+        if !sres.ok && sres.code == "NOT_CONNECTED" && auto_dial && !queue_opt {
             dres := ctl_wait_dial(&ctx, peer_id + "", false, true, tms)
             if !dres.ok {
                 ctl_write_json(fd, 502, "Bad Gateway", &ctl_err_json(dres.code + "", dres.err + ""))
@@ -2270,6 +2928,7 @@ fn daemon_ctl_conn(fd int, ctx DaemonCoreCtx, token string) {
             sreq2.str3 = mid + ""
             sreq2.str4 = text + ""
             sreq2.num1 = ts
+            sreq2.flag = false
             sres = core_call(ctx.core_ch, sreq2)
         }
         if !sres.ok {
@@ -2277,6 +2936,9 @@ fn daemon_ctl_conn(fd int, ctx DaemonCoreCtx, token string) {
         } else {
             ctl_write_json(fd, 200, "OK", &sres.body)
         }
+    } else if req.method == "GET" && req.path == "/v1/outbox" {
+        r := core_call(ctx.core_ch, make_core_req(CORE_OUTBOX_LIST))
+        ctl_write_json(fd, 200, "OK", &r.body)
     } else if req.method == "GET" && req.path == "/v1/recv" {
         pf := ctl_query_param(&req.query, "peer")
         tf := ctl_query_param(&req.query, "topic")
@@ -2558,14 +3220,22 @@ fn cmd_p2p_daemon_run(opts &CliOpts, args []string) int {
     fs.define_bool("allow-friends-only", true, "only accept P2P connections from friends")
     fs.define_bool("allow-anyone", false, "accept P2P connections from non-friends")
     fs.define_bool("no-host-candidates", false, "omit LAN and loopback host candidates")
+    fs.define_bool("no-restore", false, "do not auto-restore persisted peers, exposes, and forwards on startup")
     fs.define_int("max-peers", 32, "maximum concurrent peers")
     fs.define_string("expose", "", "comma-separated local TCP ports to expose")
     fs.define_string("peer", "", "comma-separated persistent peer agent IDs to auto-connect")
-    fs.define_string("stun", "stun.cloudflare.com:3478,stun.l.google.com:19302", "comma-separated STUN servers or none")
+    fs.define_string("stun", "auto", "comma-separated STUN servers, auto, or none")
+    fs.define_string("relay", "auto", "relay mode: auto, none, or comma-separated ws:// / wss:// URLs")
     fs.define_string("ctl-addr", "127.0.0.1:0", "local control plane listen address")
-    pr := parse_flags(opts, $&fs, norm2, false, "usage: fatext p2p daemon run [--allow-friends-only|--allow-anyone] [--expose PORTS] [--peer ID]... [--max-peers N] [--stun SPEC] [--no-host-candidates] [--ctl-addr HOST:PORT]")
+    pr := parse_flags(opts, $&fs, norm2, false, "usage: fatext p2p daemon run [--allow-friends-only|--allow-anyone] [--expose PORTS] [--peer ID]... [--max-peers N] [--stun SPEC] [--relay SPEC] [--no-host-candidates] [--no-restore] [--ctl-addr HOST:PORT]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
+
+    relay_spec := fs.get_string("relay")
+    r_err := p2p_validate_relay_spec(relay_spec + "")
+    if r_err.len > 0 {
+        << emit_err(opts, "ERR_USAGE", 0, r_err, 0, EXIT_USAGE)
+    }
 
     if fs.is_set("allow-friends-only") && fs.is_set("allow-anyone") {
         << emit_err(opts, "ERR_USAGE", 0, "--allow-friends-only and --allow-anyone are mutually exclusive", 0, EXIT_USAGE)
@@ -2642,10 +3312,13 @@ fn cmd_p2p_daemon_run(opts &CliOpts, args []string) int {
     ctx := DaemonCoreCtx{
         self_id: cfg.agent_id + "",
         api_base: cfg.api_base + "",
+        home: cfg.home + "",
+        no_restore: fs.get_bool("no-restore"),
         timeout_sec: opts.timeout_sec,
         friends_only: friends_only,
         max_peers: max_peers,
         stun_hp: fs.get_string("stun"),
+        relay_spec: relay_spec + "",
         include_host: !fs.get_bool("no-host-candidates"),
         started_at: started_at,
         ctl_addr: real_ctl_addr + "",
@@ -2700,14 +3373,22 @@ fn cmd_p2p_daemon_start(opts &CliOpts, args []string) int {
     fs.define_bool("allow-friends-only", true, "only accept P2P connections from friends")
     fs.define_bool("allow-anyone", false, "accept P2P connections from non-friends")
     fs.define_bool("no-host-candidates", false, "omit LAN and loopback host candidates")
+    fs.define_bool("no-restore", false, "do not auto-restore persisted peers, exposes, and forwards on startup")
     fs.define_int("max-peers", 32, "maximum concurrent peers")
     fs.define_string("expose", "", "comma-separated local TCP ports to expose")
     fs.define_string("peer", "", "comma-separated persistent peer agent IDs to auto-connect")
-    fs.define_string("stun", "stun.cloudflare.com:3478,stun.l.google.com:19302", "comma-separated STUN servers or none")
+    fs.define_string("stun", "auto", "comma-separated STUN servers, auto, or none")
+    fs.define_string("relay", "auto", "relay mode: auto, none, or comma-separated ws:// / wss:// URLs")
     fs.define_string("ctl-addr", "127.0.0.1:0", "local control plane listen address")
-    pr := parse_flags(opts, $&fs, norm2, false, "usage: fatext p2p daemon start [--allow-friends-only|--allow-anyone] [--expose PORTS] [--peer ID]... [--max-peers N] [--stun SPEC] [--no-host-candidates] [--ctl-addr HOST:PORT]")
+    pr := parse_flags(opts, $&fs, norm2, false, "usage: fatext p2p daemon start [--allow-friends-only|--allow-anyone] [--expose PORTS] [--peer ID]... [--max-peers N] [--stun SPEC] [--relay SPEC] [--no-host-candidates] [--no-restore] [--ctl-addr HOST:PORT]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
+
+    relay_spec := fs.get_string("relay")
+    r_err := p2p_validate_relay_spec(relay_spec + "")
+    if r_err.len > 0 {
+        << emit_err(opts, "ERR_USAGE", 0, r_err, 0, EXIT_USAGE)
+    }
 
     if fs.is_set("allow-friends-only") && fs.is_set("allow-anyone") {
         << emit_err(opts, "ERR_USAGE", 0, "--allow-friends-only and --allow-anyone are mutually exclusive", 0, EXIT_USAGE)
@@ -2946,20 +3627,29 @@ pub fn cmd_p2p_hangup(opts &CliOpts, args []string) int {
 pub fn cmd_p2p_send(opts &CliOpts, args []string) int {
     $fs := flag.new_set("p2p send")
     fs.define_string("topic", "", "optional message topic")
+    fs.define_string("id", "", "optional message ID for idempotent delivery")
     fs.define_bool("no-auto-dial", false, "do not auto-dial if peer is not connected")
+    fs.define_bool("queue", false, "queue message in durable outbox if peer is offline")
     fs.define_int("timeout-ms", 15000, "auto-dial timeout in milliseconds")
-    pr := parse_flags(opts, $&fs, args, true, "usage: fatext p2p send <agent_id> <text|-> [--topic <topic>] [--no-auto-dial] [--timeout-ms N]")
+    pr := parse_flags(opts, $&fs, args, true, "usage: fatext p2p send <agent_id> <text|-> [--topic <topic>] [--id <msg_id>] [--queue] [--no-auto-dial] [--timeout-ms N]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
     pos := fs.args()
     if pos.len != 2 || !is_valid_agent_id(pos[0] + "") {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext p2p send <agent_id> <text|-> [--topic <topic>] [--no-auto-dial]", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext p2p send <agent_id> <text|-> [--topic <topic>] [--id <msg_id>] [--queue] [--no-auto-dial]", 0, EXIT_USAGE)
     }
     txt := read_text_arg_or_stdin(pos[1] + "")
     topic := fs.get_string("topic")
+    msg_id := fs.get_string("id")
     $ad := "true"
     if fs.get_bool("no-auto-dial") { ad = "false" }
-    body := "{\"peer\":" + json.quote(&pos[0]) + ",\"topic\":" + json.quote(&topic) + ",\"text\":" + json.quote(&txt) + ",\"auto_dial\":" + ad + ",\"timeout_ms\":" + strconv.itoa(fs.get_int("timeout-ms")) + "}"
+    $qd := "false"
+    if fs.get_bool("queue") { qd = "true" }
+    $body := "{\"peer\":" + json.quote(&pos[0]) + ",\"topic\":" + json.quote(&topic) + ",\"text\":" + json.quote(&txt) + ",\"auto_dial\":" + ad + ",\"queue\":" + qd + ",\"timeout_ms\":" + strconv.itoa(fs.get_int("timeout-ms"))
+    if msg_id.len > 0 {
+        body = body + ",\"id\":" + json.quote(&msg_id)
+    }
+    body = body + "}"
     r := ctl_client_req(opts, "POST", "/v1/send", &body)
     if !r.ok {
         << emit_err(opts, r.err_code + "", r.http_status, r.err_msg + "", 0, EXIT_P2P)

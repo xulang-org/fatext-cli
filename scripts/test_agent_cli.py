@@ -322,7 +322,7 @@ def make_mock_handler(state: MockState):
                 try:
                     while True:
                         try:
-                            msg = q.get(timeout=0.5)
+                            msg = q.get(timeout=0.2)
                         except queue.Empty:
                             msg = b": ping\n\n"
                         self.wfile.write(msg)
@@ -889,7 +889,12 @@ def run_mock_mode():
         run_cli(["daemon", "stop", "--json"], env_home=h_b, api_url=base_url, timeout=10)
         if h_b in daemons:
             daemons.remove(h_b)
-        time.sleep(0.8)
+        t_wait = time.time() + 6.0
+        while time.time() < t_wait:
+            with state.lock:
+                if not state.sse_queues.get(b_id):
+                    break
+            time.sleep(0.1)
         rc_qdm, out_qdm, err_qdm = run_cli(["dm", "send", b_id, "ro-non-destructive-dm", "--queue", "--json"], env_home=h_a, api_url=base_url)
         assert_eq(rc_qdm, 0, f"queue dm to b: {err_qdm}")
         assert_eq(json.loads(out_qdm).get("delivered"), "queued", out_qdm)

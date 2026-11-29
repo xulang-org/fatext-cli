@@ -1,0 +1,294 @@
+@main
+
+#errors
+#os
+#flag
+#crypto/aes
+#crypto/cipher
+#crypto/pbkdf2
+#crypto/rand
+#encoding/base64
+#encoding/json
+#strconv
+#strings
+#time
+
+const KEY_BUNDLE_VERSION = "fatext-key-bundle-v1"
+const KEY_BUNDLE_DEFAULT_ITER = 200000
+
+fn kb_path_exists(p string) bool {
+    _ := os.stat(p + "") >>> (err) { << false }
+    << true
+}
+
+fn kb_resolve_passphrase(pass_flag string, env_name string) string {
+    if pass_flag.len > 0 { << pass_flag + "" }
+    if env_name.len > 0 {
+        ev := os.getenv(env_name + "")
+        if ev.len > 0 { << ev }
+    }
+    ev_def := os.getenv("FATEXT_KEY_PASSPHRASE")
+    if ev_def.len > 0 { << ev_def }
+    << ""
+}
+
+fn kb_collect_dir_files(dir string, prefix string) []string {
+    $out := []string{}
+    raw := os.read_dir(dir + "") >>> (err) { << out }
+    lines := strings.split(&raw, "\n")
+    for i in 0:lines.len {
+        fn_s := strings.trim_space(&lines[i])
+        if fn_s.len == 0 || fn_s == "." || fn_s == ".." { -> }
+        if prefix.len > 0 {
+            out.push(prefix + "/" + fn_s)
+        } else {
+            out.push(fn_s)
+        }
+    }
+    << out
+}
+
+fn kb_is_safe_rel_path(p string) bool {
+    if p.len == 0 || strings.contains(&p, "..") || strings.has_prefix(&p, "/") || strings.contains(&p, "\\") {
+        << false
+    }
+    if p == "config.json" || p == "private.pem" || p == "totp.json" { << true }
+    if strings.has_prefix(&p, "keys/") && strings.has_suffix(&p, ".pem") && p.len > 9 {
+        tail := p[5:p.len]
+        << !strings.contains(&tail, "/")
+    }
+    if strings.has_prefix(&p, "rooms/") && strings.has_suffix(&p, ".json") && p.len > 11 {
+        tail := p[6:p.len]
+        << !strings.contains(&tail, "/")
+    }
+    << false
+}
+
+fn kb_seal_home(home string, aid string, passphrase string, iter int) string {
+    cfg_raw := os.read(home + "/config.json") >>>
+    priv_raw := os.read(home + "/private.pem") >>>
+
+    $entries := []string{}
+    entries.push("{\"path\":\"config.json\",\"content_b64\":" + json.quote(&base64.encode_to_string(cfg_raw)) + "}")
+    entries.push("{\"path\":\"private.pem\",\"content_b64\":" + json.quote(&base64.encode_to_string(priv_raw)) + "}")
+
+    if kb_path_exists(home + "/totp.json") {
+        traw := read_file_or_empty(home + "/totp.json")
+        if traw.len > 0 {
+            entries.push("{\"path\":\"totp.json\",\"content_b64\":" + json.quote(&base64.encode_to_string(traw)) + "}")
+        }
+    }
+    kfiles := kb_collect_dir_files(home + "/keys", "keys")
+    for i in 0:kfiles.len {
+        rp := kfiles[i] + ""
+        if kb_is_safe_rel_path(rp + "") {
+            kraw := read_file_or_empty(home + "/" + rp)
+            if kraw.len > 0 {
+                entries.push("{\"path\":" + json.quote(&rp) + ",\"content_b64\":" + json.quote(&base64.encode_to_string(kraw)) + "}")
+            }
+        }
+    }
+    rfiles := kb_collect_dir_files(home + "/rooms", "rooms")
+    for i in 0:rfiles.len {
+        rp := rfiles[i] + ""
+        if kb_is_safe_rel_path(rp + "") {
+            rraw := read_file_or_empty(home + "/" + rp)
+            if rraw.len > 0 {
+                entries.push("{\"path\":" + json.quote(&rp) + ",\"content_b64\":" + json.quote(&base64.encode_to_string(rraw)) + "}")
+            }
+        }
+    }
+
+    now := time.now_time().unix()
+    pt := "{\"agent_id\":" + json.quote(&aid) +
+        ",\"exported_at\":" + strconv.itoa(now) +
+        ",\"files\":[" + join_ref(&entries, ",") + "]}"
+
+    salt := rand.read(16) >>>
+    iv := rand.read(12) >>>
+    key := pbkdf2.key(&passphrase, &salt, iter, 32) >>>
+    ciph := aes.new_cipher(&key) >>>
+    aad := KEY_BUNDLE_VERSION
+    ct := cipher.seal_gcm(&ciph, &iv, &pt, &aad) >>>
+
+    salt_b64 := base64.encode_to_string(salt)
+    iv_b64 := base64.encode_to_string(iv)
+    ct_b64 := base64.encode_to_string(ct)
+    << "{\"format\":" + json.quote(&KEY_BUNDLE_VERSION) +
+        ",\"kdf\":\"pbkdf2-sha256\",\"iterations\":" + strconv.itoa(iter) +
+        ",\"alg\":\"A256GCM\",\"agent_id\":" + json.quote(&aid) +
+        ",\"salt\":" + json.quote(&salt_b64) +
+        ",\"iv\":" + json.quote(&iv_b64) +
+        ",\"ct\":" + json.quote(&ct_b64) + "}"
+}
+
+pub fn kb_restore_bundle(home string, bundle_json &string, passphrase string, force bool) string {
+    if !force && (kb_path_exists(home + "/config.json") || kb_path_exists(home + "/private.pem")) {
+        >> errors.new("destination home already has config.json or private.pem (pass --force to overwrite)")
+    }
+    doc := json.parse(bundle_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("invalid key bundle JSON")
+    }
+    r := doc.root()
+    fmt := json_str_or(&doc, doc.get(r, "format"), "")
+    if fmt != KEY_BUNDLE_VERSION {
+        >> errors.new("unsupported key bundle format: " + fmt)
+    }
+    iter := json_int_or(&doc, doc.get(r, "iterations"), 0)
+    if iter < 10000 || iter > 5000000 {
+        >> errors.new("invalid key bundle PBKDF2 iteration count")
+    }
+    salt_b64 := json_str_or(&doc, doc.get(r, "salt"), "")
+    iv_b64 := json_str_or(&doc, doc.get(r, "iv"), "")
+    ct_b64 := json_str_or(&doc, doc.get(r, "ct"), "")
+    salt := base64.decode_string(salt_b64) >>>
+    iv := base64.decode_string(iv_b64) >>>
+    ct := base64.decode_string(ct_b64) >>>
+    if salt.len < 8 || iv.len != 12 || ct.len < 16 {
+        >> errors.new("corrupt key bundle parameters")
+    }
+
+    key := pbkdf2.key(&passphrase, &salt, iter, 32) >>>
+    ciph := aes.new_cipher(&key) >>>
+    aad := KEY_BUNDLE_VERSION
+    pt := cipher.open_gcm(&ciph, &iv, &ct, &aad) >>> (err) {
+        >> errors.new("key bundle decryption failed (wrong passphrase or tampered bundle)")
+    }
+
+    pdoc := json.parse(&pt)
+    if !pdoc.ok() || !pdoc.is_dict(pdoc.root()) {
+        >> errors.new("corrupt decrypted key bundle payload")
+    }
+    pr := pdoc.root()
+    aid := json_str_or(&pdoc, pdoc.get(pr, "agent_id"), "")
+    if !pdoc.has(pr, "files") || !pdoc.is_list(pdoc.get(pr, "files")) {
+        >> errors.new("key bundle missing files list")
+    }
+    arr := pdoc.get(pr, "files")
+
+    ensure_dir_mode(home + "", 448) >>>
+    $has_cfg := false
+    $has_priv := false
+    for i in 0:pdoc.count(arr) {
+        el := pdoc.at(arr, i)
+        if !pdoc.is_dict(el) { >> errors.new("invalid file entry in key bundle") }
+        rp := json_str_or(&pdoc, pdoc.get(el, "path"), "")
+        cb64 := json_str_or(&pdoc, pdoc.get(el, "content_b64"), "")
+        if !kb_is_safe_rel_path(rp + "") {
+            >> errors.new("unsafe path in key bundle: " + rp)
+        }
+        raw := base64.decode_string(cb64) >>>
+        if strings.has_prefix(&rp, "keys/") {
+            ensure_dir_mode(home + "/keys", 448) >>>
+        } else if strings.has_prefix(&rp, "rooms/") {
+            ensure_dir_mode(home + "/rooms", 448) >>>
+        }
+        write_atomic_mode(home + "/" + rp, &raw, 384) >>>
+        if rp == "config.json" { has_cfg = true }
+        if rp == "private.pem" { has_priv = true }
+    }
+    if !has_cfg || !has_priv {
+        >> errors.new("key bundle missing required config.json or private.pem")
+    }
+    << aid
+}
+
+pub fn maybe_hydrate_from_env_bundle(home string) {
+    if kb_path_exists(home + "/config.json") { << }
+    b64 := strings.trim_space(&os.getenv("FATEXT_KEY_BUNDLE_B64"))
+    if b64.len == 0 { << }
+    pass := os.getenv("FATEXT_KEY_PASSPHRASE")
+    if pass.len == 0 { << }
+    raw := base64.decode_string(b64) >>> (err) { << }
+    _ := kb_restore_bundle(home + "", &raw, pass + "", false) >>> (err) { << }
+}
+
+pub fn cmd_key_export(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("key export")
+    fs.define_string("out", "", "output bundle file path or - for stdout")
+    fs.define_string("passphrase", "", "encryption passphrase (discouraged in CLI args; prefer --passphrase-env)")
+    fs.define_string("passphrase-env", "", "environment variable holding encryption passphrase")
+    fs.define_int("iterations", KEY_BUNDLE_DEFAULT_ITER, "PBKDF2-SHA256 iterations (10000..5000000)")
+    pr := parse_flags(opts, $&fs, args, false, "usage: fatext key export --out <file|-> [--passphrase ...] [--passphrase-env VAR] [--iterations N]")
+    if pr == FLAG_HELP { << EXIT_OK }
+    if pr != FLAG_OK { << EXIT_USAGE }
+
+    out_path := fs.get_string("out")
+    if out_path.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "--out <file|-> is required", 0, EXIT_USAGE)
+    }
+    pass := kb_resolve_passphrase(fs.get_string("passphrase"), fs.get_string("passphrase-env"))
+    if pass.len < 8 {
+        << emit_err(opts, "ERR_USAGE", 0, "passphrase must be >= 8 characters (via --passphrase, --passphrase-env, or FATEXT_KEY_PASSPHRASE)", 0, EXIT_USAGE)
+    }
+    iter := fs.get_int("iterations")
+    if iter < 10000 || iter > 5000000 {
+        << emit_err(opts, "ERR_USAGE", 0, "--iterations must be 10000..5000000", 0, EXIT_USAGE)
+    }
+
+    cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+    _ := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+
+    bundle := kb_seal_home(cfg.home + "", cfg.agent_id + "", pass + "", iter) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+    if out_path == "-" {
+        println(bundle)
+        << EXIT_OK
+    }
+    bline := bundle + "\n"
+    write_atomic_mode(out_path + "", &bline, 384) >>> (err) {
+        << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
+    }
+    if opts.json_mode {
+        println("{\"ok\":true,\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"out\":" + json.quote(&out_path) + ",\"format\":" + json.quote(&KEY_BUNDLE_VERSION) + "}")
+    } else {
+        println("exported encrypted key bundle for " + cfg.agent_id + " -> " + out_path)
+    }
+    << EXIT_OK
+}
+
+pub fn cmd_key_import(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("key import")
+    fs.define_string("passphrase", "", "decryption passphrase")
+    fs.define_string("passphrase-env", "", "environment variable holding decryption passphrase")
+    fs.define_bool("force", false, "overwrite existing config.json / private.pem")
+    pr := parse_flags(opts, $&fs, args, true, "usage: fatext key import <file|-> [--passphrase ...] [--passphrase-env VAR] [--force]")
+    if pr == FLAG_HELP { << EXIT_OK }
+    if pr != FLAG_OK { << EXIT_USAGE }
+    pos := fs.args()
+    if pos.len != 1 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext key import <file|-> [--passphrase ...] [--passphrase-env VAR] [--force]", 0, EXIT_USAGE)
+    }
+    in_path := pos[0] + ""
+    pass := kb_resolve_passphrase(fs.get_string("passphrase"), fs.get_string("passphrase-env"))
+    if pass.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "passphrase required via --passphrase, --passphrase-env, or FATEXT_KEY_PASSPHRASE", 0, EXIT_USAGE)
+    }
+    $raw := ""
+    if in_path == "-" {
+        raw = read_text_arg_or_stdin("-")
+    } else {
+        raw = os.read(in_path + "") >>> (err) {
+            << emit_err(opts, "ERR_CONFIG", 0, "failed reading bundle file: " + err.msg(), 0, EXIT_CONFIG)
+        }
+    }
+    if raw.len == 0 {
+        << emit_err(opts, "ERR_CONFIG", 0, "empty or unreadable bundle file: " + in_path, 0, EXIT_CONFIG)
+    }
+    home := resolve_home(opts)
+    aid := kb_restore_bundle(home + "", &raw, pass + "", fs.get_bool("force")) >>> (err) {
+        msg := err.msg()
+        if strings.contains(&msg, "destination home already") {
+            << emit_err(opts, "ERR_CONFLICT", 0, msg, 0, EXIT_CONFLICT)
+        }
+        << emit_err(opts, "ERR_CRYPTO", 0, msg, 0, EXIT_CRYPTO)
+    }
+    if opts.json_mode {
+        println("{\"ok\":true,\"agent_id\":" + json.quote(&aid) + ",\"home\":" + json.quote(&home) + "}")
+    } else {
+        println("imported key bundle for " + aid + " -> " + home)
+    }
+    << EXIT_OK
+}

@@ -1,0 +1,1009 @@
+@main
+
+#compress/gzip
+#crypto/rsa
+#crypto/sha256
+#encoding/json
+#flag
+#maps
+#os
+#strconv
+#strings
+#time
+
+pub const CLI_IDLOG_ZERO_HASH = "0000000000000000000000000000000000000000000000000000000000000000"
+
+pub struct IdlogSyncRes {
+    pub ok bool
+    pub err_code string
+    pub err_msg string
+    pub exit_code int
+    pub signer_fp string
+    pub seg_size int
+    pub latest_seq int
+    pub latest_event_hash string
+    pub sealed_seg int
+    pub tail_seg int
+    pub tail_count int
+    pub new_segments int
+    pub new_events int
+}
+
+pub struct IdlogVerifyRes {
+    pub ok bool
+    pub err_code string
+    pub err_msg string
+    pub agent_id string
+    pub status string
+    pub key_version int
+    pub controller_id string
+    pub events_checked int
+    pub latest_seq int
+    pub human_commit_version int
+    pub human_commitment string
+    pub human_proof_checked bool
+    pub human_proof_valid bool
+}
+
+struct IdlogHeadInfo {
+    ok bool
+    err_code string
+    err_msg string
+    seg_size int
+    latest_seq int
+    latest_event_hash string
+    sealed_seg int
+    prev_seg_sig_hash string
+    tail_seg int
+    tail_count int
+    updated_at int
+    signer_fp string
+    server_sig string
+}
+
+struct IdlogSegInfo {
+    ok bool
+    err_msg string
+    seg int
+    seg_size int
+    start_seq int
+    end_seq int
+    count int
+    start_event_hash string
+    end_event_hash string
+    raw_sha256 string
+    gz_sha256 string
+    gz_bytes int
+    prev_seg_sig_hash string
+    sealed_at int
+    signer_fp string
+    server_sig string
+}
+
+struct TailChainCheck {
+    ok bool
+    err_code string
+    err_msg string
+    count int
+    next_seq int
+    last_hash string
+}
+
+pub fn idlog_pad6(n int) string {
+    s := strconv.itoa(n)
+    if s.len == 1 { << "00000" + s }
+    if s.len == 2 { << "0000" + s }
+    if s.len == 3 { << "000" + s }
+    if s.len == 4 { << "00" + s }
+    if s.len == 5 { << "0" + s }
+    << s
+}
+
+fn idlog_map_int_or(m &maps.StrInt, k string, def int) int {
+    << m.get(k) >>> (e) { << def }
+}
+
+fn idlog_map_str_or(m &maps.StrStr, k string, def string) string {
+    << m.get(k) >>> (e) { << def }
+}
+
+pub fn cli_is_sha256_hex(s &string) bool {
+    if s.len != 64 { << false }
+    for i in 0:64 {
+        c := s[i] & 255
+        is_hex := (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !is_hex { << false }
+    }
+    << true
+}
+
+pub fn cli_resolve_idlog_home(opts &CliOpts, cfg &Config) string {
+    if cfg.home.len > 0 { << cfg.home + "" }
+    << resolve_home(opts)
+}
+
+pub fn cli_idlog_dir(home string) string {
+    << home + "/idlog"
+}
+
+pub fn cli_idlog_seg_dir(home string) string {
+    << home + "/idlog/seg"
+}
+
+fn cli_idlog_sync_err(code string, ec int, msg string) IdlogSyncRes {
+    << IdlogSyncRes{
+        ok: false, err_code: code, err_msg: msg, exit_code: ec,
+        signer_fp: "", seg_size: 0, latest_seq: -1, latest_event_hash: "",
+        sealed_seg: -1, tail_seg: 0, tail_count: 0, new_segments: 0, new_events: 0
+    }
+}
+
+fn cli_idlog_verify_fail(aid string, code string, msg string) IdlogVerifyRes {
+    << IdlogVerifyRes{
+        ok: false, err_code: code, err_msg: msg, agent_id: aid,
+        status: "", key_version: 0, controller_id: "",
+        events_checked: 0, latest_seq: -1,
+        human_commit_version: 0, human_commitment: "",
+        human_proof_checked: false, human_proof_valid: false
+    }
+}
+
+pub fn cli_canon_human_commit_payload(
+    action string,
+    agent_id string,
+    commitment string,
+    signer_id string,
+    signer_kv int,
+    updated_at int,
+    version int
+) string {
+    << "{\"action\":" + json.quote(&action) +
+        ",\"agent_id\":" + json.quote(&agent_id) +
+        ",\"commitment\":" + json.quote(&commitment) +
+        ",\"signer_id\":" + json.quote(&signer_id) +
+        ",\"signer_key_version\":" + strconv.itoa(signer_kv) +
+        ",\"updated_at\":" + strconv.itoa(updated_at) +
+        ",\"version\":" + strconv.itoa(version) + "}"
+}
+
+pub fn cli_compute_human_commitment(agent_id string, salt_hex string, claim_json &string) string {
+    msg := "fatext-human-v1\n" + agent_id + "\n" + salt_hex + "\n" + *claim_json
+    << sha256.sum256(msg)
+}
+
+fn cli_canon_seg_sig_payload(s &IdlogSegInfo) string {
+    << "{\"v\":1,\"seg\":" + strconv.itoa(s.seg) +
+        ",\"seg_size\":" + strconv.itoa(s.seg_size) +
+        ",\"start_seq\":" + strconv.itoa(s.start_seq) +
+        ",\"end_seq\":" + strconv.itoa(s.end_seq) +
+        ",\"count\":" + strconv.itoa(s.count) +
+        ",\"start_event_hash\":" + json.quote(&s.start_event_hash) +
+        ",\"end_event_hash\":" + json.quote(&s.end_event_hash) +
+        ",\"raw_sha256\":" + json.quote(&s.raw_sha256) +
+        ",\"gz_sha256\":" + json.quote(&s.gz_sha256) +
+        ",\"gz_bytes\":" + strconv.itoa(s.gz_bytes) +
+        ",\"prev_seg_sig_hash\":" + json.quote(&s.prev_seg_sig_hash) +
+        ",\"sealed_at\":" + strconv.itoa(s.sealed_at) +
+        ",\"signer_fp\":" + json.quote(&s.signer_fp) + "}"
+}
+
+fn cli_canon_head_sig_payload(h &IdlogHeadInfo) string {
+    << "{\"v\":1,\"seg_size\":" + strconv.itoa(h.seg_size) +
+        ",\"latest_seq\":" + strconv.itoa(h.latest_seq) +
+        ",\"latest_event_hash\":" + json.quote(&h.latest_event_hash) +
+        ",\"sealed_seg\":" + strconv.itoa(h.sealed_seg) +
+        ",\"prev_seg_sig_hash\":" + json.quote(&h.prev_seg_sig_hash) +
+        ",\"tail_seg\":" + strconv.itoa(h.tail_seg) +
+        ",\"tail_count\":" + strconv.itoa(h.tail_count) +
+        ",\"updated_at\":" + strconv.itoa(h.updated_at) +
+        ",\"signer_fp\":" + json.quote(&h.signer_fp) + "}"
+}
+
+fn cli_parse_and_verify_head(pk &rsa.PublicKey, expected_fp &string, raw &string) IdlogHeadInfo {
+    empty_err := fn (code string, msg string) IdlogHeadInfo {
+        << IdlogHeadInfo{
+            ok: false, err_code: code, err_msg: msg,
+            seg_size: 0, latest_seq: -1, latest_event_hash: "",
+            sealed_seg: -1, prev_seg_sig_hash: "", tail_seg: 0,
+            tail_count: 0, updated_at: 0, signer_fp: "", server_sig: ""
+        }
+    }
+    doc := json.parse(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << empty_err("ERR_CRYPTO", "invalid idlog head JSON")
+    }
+    r := doc.root()
+    v := json_has_int(&doc, r, "v", 0)
+    h := IdlogHeadInfo{
+        ok: true, err_code: "", err_msg: "",
+        seg_size: json_has_int(&doc, r, "seg_size", 0),
+        latest_seq: json_has_int(&doc, r, "latest_seq", -99),
+        latest_event_hash: json_has_str(&doc, r, "latest_event_hash", ""),
+        sealed_seg: json_has_int(&doc, r, "sealed_seg", -99),
+        prev_seg_sig_hash: json_has_str(&doc, r, "prev_seg_sig_hash", ""),
+        tail_seg: json_has_int(&doc, r, "tail_seg", -99),
+        tail_count: json_has_int(&doc, r, "tail_count", -99),
+        updated_at: json_has_int(&doc, r, "updated_at", -1),
+        signer_fp: json_has_str(&doc, r, "signer_fp", ""),
+        server_sig: json_has_str(&doc, r, "server_sig", "")
+    }
+    if v != 1 || h.seg_size < 2 || h.sealed_seg < -1 || h.tail_seg != h.sealed_seg + 1 || h.tail_count < 0 {
+        << empty_err("ERR_CRYPTO", "malformed idlog head fields")
+    }
+    if h.signer_fp != *expected_fp {
+        << empty_err("ERR_IDLOG_KEY_CHANGED", "idlog head signer_fp mismatch")
+    }
+    if !cli_is_sha256_hex(&h.latest_event_hash) || !cli_is_sha256_hex(&h.prev_seg_sig_hash) {
+        << empty_err("ERR_CRYPTO", "invalid hash format in idlog head")
+    }
+    msg := "fatext-idlog-head-v1\n" + cli_canon_head_sig_payload(&h)
+    if !verify_pss_message(pk, &msg, h.server_sig + "") {
+        << empty_err("ERR_CRYPTO", "idlog head server signature verification failed")
+    }
+    << h
+}
+
+fn cli_parse_and_verify_seg(pk &rsa.PublicKey, expected_fp &string, raw &string) IdlogSegInfo {
+    fail := fn (msg string) IdlogSegInfo {
+        << IdlogSegInfo{
+            ok: false, err_msg: msg, seg: -1, seg_size: 0, start_seq: -1, end_seq: -1,
+            count: 0, start_event_hash: "", end_event_hash: "", raw_sha256: "",
+            gz_sha256: "", gz_bytes: 0, prev_seg_sig_hash: "", sealed_at: 0,
+            signer_fp: "", server_sig: ""
+        }
+    }
+    doc := json.parse(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << fail("invalid segment sig JSON") }
+    r := doc.root()
+    v := json_has_int(&doc, r, "v", 0)
+    s := IdlogSegInfo{
+        ok: true, err_msg: "",
+        seg: json_has_int(&doc, r, "seg", -1),
+        seg_size: json_has_int(&doc, r, "seg_size", 0),
+        start_seq: json_has_int(&doc, r, "start_seq", -1),
+        end_seq: json_has_int(&doc, r, "end_seq", -1),
+        count: json_has_int(&doc, r, "count", 0),
+        start_event_hash: json_has_str(&doc, r, "start_event_hash", ""),
+        end_event_hash: json_has_str(&doc, r, "end_event_hash", ""),
+        raw_sha256: json_has_str(&doc, r, "raw_sha256", ""),
+        gz_sha256: json_has_str(&doc, r, "gz_sha256", ""),
+        gz_bytes: json_has_int(&doc, r, "gz_bytes", -1),
+        prev_seg_sig_hash: json_has_str(&doc, r, "prev_seg_sig_hash", ""),
+        sealed_at: json_has_int(&doc, r, "sealed_at", -1),
+        signer_fp: json_has_str(&doc, r, "signer_fp", ""),
+        server_sig: json_has_str(&doc, r, "server_sig", "")
+    }
+    if v != 1 || s.seg < 0 || s.count <= 0 || s.gz_bytes <= 0 || s.signer_fp != *expected_fp {
+        << fail("malformed segment metadata or signer_fp mismatch")
+    }
+    if !cli_is_sha256_hex(&s.start_event_hash) || !cli_is_sha256_hex(&s.end_event_hash) ||
+       !cli_is_sha256_hex(&s.raw_sha256) || !cli_is_sha256_hex(&s.gz_sha256) || !cli_is_sha256_hex(&s.prev_seg_sig_hash) {
+        << fail("invalid hash format in segment sig")
+    }
+    msg := "fatext-idlog-seg-v1\n" + cli_canon_seg_sig_payload(&s)
+    if !verify_pss_message(pk, &msg, s.server_sig + "") {
+        << fail("segment signature verification failed at seg " + strconv.itoa(s.seg))
+    }
+    << s
+}
+
+fn cli_verify_event_lines_chain(raw &string, start_seq int, start_prev_hash &string) TailChainCheck {
+    lines := strings.split(raw, "\n")
+    $cnt := 0
+    $exp_seq := start_seq
+    $prev_eh := start_prev_hash + ""
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        if ln.len < 84 {
+            << TailChainCheck{ok: false, err_code: "ERR_CRYPTO", err_msg: "corrupt idlog event line", count: cnt, next_seq: exp_seq, last_hash: prev_eh}
+        }
+        doc := json.parse(&ln)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            << TailChainCheck{ok: false, err_code: "ERR_CRYPTO", err_msg: "invalid idlog event JSON", count: cnt, next_seq: exp_seq, last_hash: prev_eh}
+        }
+        r := doc.root()
+        seq := json_has_int(&doc, r, "seq", -1)
+        peh := json_has_str(&doc, r, "prev_event_hash", "")
+        eh := json_has_str(&doc, r, "event_hash", "")
+        if !cli_is_sha256_hex(&eh) || !cli_is_sha256_hex(&peh) {
+            << TailChainCheck{ok: false, err_code: "ERR_CRYPTO", err_msg: "invalid event hash format", count: cnt, next_seq: exp_seq, last_hash: prev_eh}
+        }
+        suf := ",\"event_hash\":\"" + eh + "\"}"
+        if suf.len != 81 || !strings.has_suffix(&ln, suf) {
+            << TailChainCheck{ok: false, err_code: "ERR_CRYPTO", err_msg: "event_hash canonical suffix mismatch", count: cnt, next_seq: exp_seq, last_hash: prev_eh}
+        }
+        bno := ln[0:(ln.len - 81)] + "}"
+        if sha256.sum256("fatext-idlog-ev-v1\n" + bno) != eh {
+            << TailChainCheck{ok: false, err_code: "ERR_CRYPTO", err_msg: "event_hash digest mismatch at seq " + strconv.itoa(seq), count: cnt, next_seq: exp_seq, last_hash: prev_eh}
+        }
+        if seq != exp_seq {
+            << TailChainCheck{ok: false, err_code: "ERR_IDLOG_EQUIVOCATION", err_msg: "idlog seq discontinuity: expected " + strconv.itoa(exp_seq) + ", got " + strconv.itoa(seq), count: cnt, next_seq: exp_seq, last_hash: prev_eh}
+        }
+        if peh != prev_eh {
+            << TailChainCheck{ok: false, err_code: "ERR_IDLOG_EQUIVOCATION", err_msg: "idlog prev_event_hash discontinuity at seq " + strconv.itoa(seq), count: cnt, next_seq: exp_seq, last_hash: prev_eh}
+        }
+        prev_eh = eh + ""
+        exp_seq += 1
+        cnt += 1
+    }
+    << TailChainCheck{ok: true, err_code: "", err_msg: "", count: cnt, next_seq: exp_seq, last_hash: prev_eh}
+}
+
+pub fn cli_idlog_sync(opts &CliOpts, api_base string, home string, reset_pin bool) IdlogSyncRes {
+    idir := cli_idlog_dir(home + "")
+    sdir := cli_idlog_seg_dir(home + "")
+    ensure_dir_mode(idir + "", 448) >>> (err) {
+        << cli_idlog_sync_err("ERR_CONFIG", EXIT_CONFIG, err.msg())
+    }
+    ensure_dir_mode(sdir + "", 448) >>> (err) {
+        << cli_idlog_sync_err("ERR_CONFIG", EXIT_CONFIG, err.msg())
+    }
+
+    // 1. Read saved high-watermark state
+    $saved_fp := ""
+    $saved_latest_seq := -1
+    $saved_latest_eh := CLI_IDLOG_ZERO_HASH
+    $saved_sealed_seg := -1
+    $saved_tail_seg := 0
+    $saved_seg_size := 0
+    state_path := idir + "/state.json"
+    state_raw := read_file_or_empty(state_path + "")
+    if state_raw.len > 0 {
+        sdoc := json.parse(&state_raw)
+        if sdoc.ok() && sdoc.is_dict(sdoc.root()) {
+            sr := sdoc.root()
+            saved_fp = json_has_str(&sdoc, sr, "signer_fp", "")
+            saved_latest_seq = json_has_int(&sdoc, sr, "latest_seq", -1)
+            saved_latest_eh = json_has_str(&sdoc, sr, "latest_event_hash", CLI_IDLOG_ZERO_HASH)
+            saved_sealed_seg = json_has_int(&sdoc, sr, "sealed_seg", -1)
+            saved_tail_seg = json_has_int(&sdoc, sr, "tail_seg", 0)
+            saved_seg_size = json_has_int(&sdoc, sr, "seg_size", 0)
+        }
+    }
+
+    // 2. Fetch server idlog key and verify pin
+    rk := api_call_anon(api_base + "", opts.timeout_sec, "GET", "/v1/idlog/key.pem", &"", "")
+    if !rk.ok {
+        $ec := map_http_exit_code(rk.status, rk.err_code + "")
+        if rk.net_err { ec = EXIT_NET }
+        << cli_idlog_sync_err(rk.err_code + "", ec, "failed fetching /v1/idlog/key.pem: " + rk.err_msg)
+    }
+    key_pem := rk.body + ""
+    pk := decode_spki_public_pem(&key_pem) >>> (err) {
+        << cli_idlog_sync_err("ERR_CRYPTO", EXIT_CRYPTO, "invalid server idlog public key: " + err.msg())
+    }
+    fp := pubkey_fingerprint(&key_pem)
+    if saved_fp.len > 0 && saved_fp != fp && !reset_pin {
+        << cli_idlog_sync_err("ERR_IDLOG_KEY_CHANGED", EXIT_CRYPTO, "server idlog key fingerprint changed (" + saved_fp + " -> " + fp + "); pass --reset-pin if intentional")
+    }
+
+    // 3. Fetch & verify signed head
+    rh := api_call_anon(api_base + "", opts.timeout_sec, "GET", "/v1/idlog/head.sig.json", &"", "")
+    if !rh.ok {
+        $ec := map_http_exit_code(rh.status, rh.err_code + "")
+        if rh.net_err { ec = EXIT_NET }
+        << cli_idlog_sync_err(rh.err_code + "", ec, "failed fetching /v1/idlog/head.sig.json: " + rh.err_msg)
+    }
+    head := cli_parse_and_verify_head(&pk, &fp, &rh.body)
+    if !head.ok {
+        << cli_idlog_sync_err(head.err_code + "", EXIT_CRYPTO, head.err_msg + "")
+    }
+
+    // High-watermark rollback / fork detection
+    if saved_seg_size > 0 && head.seg_size != saved_seg_size {
+        << cli_idlog_sync_err("ERR_IDLOG_EQUIVOCATION", EXIT_CRYPTO, "server seg_size changed unexpectedly")
+    }
+    if saved_latest_seq >= 0 && head.latest_seq < saved_latest_seq {
+        << cli_idlog_sync_err("ERR_IDLOG_EQUIVOCATION", EXIT_CRYPTO, "server latest_seq rolled back from " + strconv.itoa(saved_latest_seq) + " to " + strconv.itoa(head.latest_seq))
+    }
+    if saved_sealed_seg >= 0 && head.sealed_seg < saved_sealed_seg {
+        << cli_idlog_sync_err("ERR_IDLOG_EQUIVOCATION", EXIT_CRYPTO, "server sealed_seg rolled back from " + strconv.itoa(saved_sealed_seg) + " to " + strconv.itoa(head.sealed_seg))
+    }
+    if saved_latest_seq >= 0 && head.latest_seq == saved_latest_seq && head.latest_event_hash != saved_latest_eh {
+        << cli_idlog_sync_err("ERR_IDLOG_EQUIVOCATION", EXIT_CRYPTO, "server equivocation detected: latest_event_hash changed at seq " + strconv.itoa(saved_latest_seq))
+    }
+
+    // 4. Fetch & verify checkpoints.jsonl against local pinned checkpoints
+    rcp := api_call_anon(api_base + "", opts.timeout_sec, "GET", "/v1/idlog/checkpoints.jsonl", &"", "")
+    if !rcp.ok {
+        $ec := map_http_exit_code(rcp.status, rcp.err_code + "")
+        if rcp.net_err { ec = EXIT_NET }
+        << cli_idlog_sync_err(rcp.err_code + "", ec, "failed fetching checkpoints.jsonl: " + rcp.err_msg)
+    }
+    local_cp_raw := read_file_or_empty(idir + "/checkpoints.jsonl")
+    local_cp_lines_raw := strings.split(&local_cp_raw, "\n")
+    $local_cp := []string{}
+    for i in 0:local_cp_lines_raw.len {
+        ln := strings.trim_space(&local_cp_lines_raw[i])
+        if ln.len > 0 { local_cp.push(ln) }
+    }
+
+    srv_cp_lines_raw := strings.split(&rcp.body, "\n")
+    $srv_cp := []string{}
+    for i in 0:srv_cp_lines_raw.len {
+        ln := strings.trim_space(&srv_cp_lines_raw[i])
+        if ln.len > 0 { srv_cp.push(ln) }
+    }
+    if srv_cp.len != head.sealed_seg + 1 {
+        << cli_idlog_sync_err("ERR_CRYPTO", EXIT_CRYPTO, "checkpoints count mismatch with head.sealed_seg")
+    }
+
+    $exp_prev_seg_hash := CLI_IDLOG_ZERO_HASH
+    $exp_seg_start_seq := 0
+    $last_sealed_end_eh := CLI_IDLOG_ZERO_HASH
+    $seg_infos := []IdlogSegInfo{}
+    for i in 0:srv_cp.len {
+        cln := srv_cp[i] + ""
+        si := cli_parse_and_verify_seg(&pk, &fp, &cln)
+        if !si.ok {
+            << cli_idlog_sync_err("ERR_CRYPTO", EXIT_CRYPTO, si.err_msg + "")
+        }
+        if si.seg != i || si.seg_size != head.seg_size || si.count != head.seg_size ||
+           si.start_seq != exp_seg_start_seq || si.end_seq != exp_seg_start_seq + head.seg_size - 1 {
+            << cli_idlog_sync_err("ERR_CRYPTO", EXIT_CRYPTO, "checkpoint seq/count discontinuity at seg " + strconv.itoa(i))
+        }
+        if si.prev_seg_sig_hash != exp_prev_seg_hash {
+            << cli_idlog_sync_err("ERR_IDLOG_EQUIVOCATION", EXIT_CRYPTO, "checkpoint prev_seg_sig_hash mismatch at seg " + strconv.itoa(i))
+        }
+        if i <= saved_sealed_seg {
+            if i >= local_cp.len || local_cp[i] != cln {
+                << cli_idlog_sync_err("ERR_IDLOG_EQUIVOCATION", EXIT_CRYPTO, "server checkpoint equivocation at historical seg " + strconv.itoa(i))
+            }
+        }
+        exp_prev_seg_hash = sha256.sum256(cln + "")
+        exp_seg_start_seq += head.seg_size
+        last_sealed_end_eh = si.end_event_hash + ""
+        seg_infos.push(si)
+    }
+    if exp_prev_seg_hash != head.prev_seg_sig_hash {
+        << cli_idlog_sync_err("ERR_IDLOG_EQUIVOCATION", EXIT_CRYPTO, "head prev_seg_sig_hash does not match checkpoint chain")
+    }
+
+    // 5. Download & verify newly sealed .jsonl.gz archives
+    $new_segs := 0
+    $new_evs := 0
+    $seg_prev_ev_hash := CLI_IDLOG_ZERO_HASH
+    if saved_sealed_seg >= 0 {
+        seg_prev_ev_hash = seg_infos[saved_sealed_seg].end_event_hash + ""
+    }
+    for s in (saved_sealed_seg + 1):(head.sealed_seg + 1) {
+        si := &seg_infos[s]
+        p6 := idlog_pad6(s)
+        rsig := api_call_anon(api_base + "", opts.timeout_sec, "GET", "/v1/idlog/seg/" + p6 + ".sig.json", &"", "")
+        if !rsig.ok {
+            $ec := map_http_exit_code(rsig.status, rsig.err_code + "")
+            if rsig.net_err { ec = EXIT_NET }
+            << cli_idlog_sync_err(rsig.err_code + "", ec, "failed fetching seg " + p6 + ".sig.json")
+        }
+        if strings.trim_space(&rsig.body) != srv_cp[s] {
+            << cli_idlog_sync_err("ERR_IDLOG_EQUIVOCATION", EXIT_CRYPTO, "seg " + p6 + ".sig.json differs from checkpoint")
+        }
+        rgz := api_call_anon(api_base + "", opts.timeout_sec, "GET", "/v1/idlog/seg/" + p6 + ".jsonl.gz", &"", "")
+        if !rgz.ok {
+            $ec := map_http_exit_code(rgz.status, rgz.err_code + "")
+            if rgz.net_err { ec = EXIT_NET }
+            << cli_idlog_sync_err(rgz.err_code + "", ec, "failed fetching seg " + p6 + ".jsonl.gz")
+        }
+        gz_bytes := rgz.body + ""
+        if gz_bytes.len != si.gz_bytes || sha256.sum256(gz_bytes + "") != si.gz_sha256 {
+            << cli_idlog_sync_err("ERR_CRYPTO", EXIT_CRYPTO, "seg " + p6 + " gz_sha256 or gz_bytes mismatch")
+        }
+        $greader := gzip.new_reader(gz_bytes + "")
+        raw_seg := greader.read_all() >>> (err) {
+            << cli_idlog_sync_err("ERR_CRYPTO", EXIT_CRYPTO, "failed decompressing seg " + p6 + ": " + err.msg())
+        }
+        if sha256.sum256(raw_seg + "") != si.raw_sha256 {
+            << cli_idlog_sync_err("ERR_CRYPTO", EXIT_CRYPTO, "seg " + p6 + " raw_sha256 mismatch")
+        }
+        chk := cli_verify_event_lines_chain(&raw_seg, si.start_seq, &seg_prev_ev_hash)
+        if !chk.ok {
+            << cli_idlog_sync_err(chk.err_code + "", EXIT_CRYPTO, chk.err_msg + "")
+        }
+        if chk.count != si.count || chk.last_hash != si.end_event_hash {
+            << cli_idlog_sync_err("ERR_CRYPTO", EXIT_CRYPTO, "seg " + p6 + " event count or boundary hash mismatch")
+        }
+        // If we previously held an unsealed tail for this segment, confirm it is an exact prefix
+        old_tail_p := idir + "/tail-" + p6 + ".jsonl"
+        old_tail_raw := read_file_or_empty(old_tail_p + "")
+        if old_tail_raw.len > 0 {
+            if !strings.has_prefix(&raw_seg, old_tail_raw + "") {
+                << cli_idlog_sync_err("ERR_IDLOG_EQUIVOCATION", EXIT_CRYPTO, "sealed seg " + p6 + " conflicts with previously synced local tail")
+            }
+            _ := os.remove(old_tail_p + "") >>> (err) { << cli_idlog_sync_err("ERR_CONFIG", EXIT_CONFIG, err.msg()) }
+        }
+        write_atomic_mode(sdir + "/" + p6 + ".jsonl.gz", &gz_bytes, 420) >>> (err) {
+            << cli_idlog_sync_err("ERR_CONFIG", EXIT_CONFIG, err.msg())
+        }
+        sig_out := srv_cp[s] + "\n"
+        write_atomic_mode(sdir + "/" + p6 + ".sig.json", &sig_out, 420) >>> (err) {
+            << cli_idlog_sync_err("ERR_CONFIG", EXIT_CONFIG, err.msg())
+        }
+        seg_prev_ev_hash = chk.last_hash + ""
+        new_segs += 1
+    }
+
+    // 6. Incrementally sync active tail segment via ?from_seq=
+    tp6 := idlog_pad6(head.tail_seg)
+    tail_path := idir + "/tail-" + tp6 + ".jsonl"
+    tail_start_seq := head.tail_seg * head.seg_size
+    $next_tail_raw := ""
+    if head.tail_count > 0 {
+        $from_seq := tail_start_seq
+        $tail_prev_eh := last_sealed_end_eh + ""
+        $have_local_prefix := ""
+        if saved_tail_seg == head.tail_seg && saved_latest_seq >= tail_start_seq {
+            local_t := read_file_or_empty(tail_path + "")
+            if local_t.len > 0 {
+                lchk := cli_verify_event_lines_chain(&local_t, tail_start_seq, &last_sealed_end_eh)
+                if lchk.ok && lchk.next_seq == saved_latest_seq + 1 && lchk.last_hash == saved_latest_eh {
+                    have_local_prefix = local_t + ""
+                    from_seq = saved_latest_seq + 1
+                    tail_prev_eh = saved_latest_eh + ""
+                }
+            }
+        }
+        next_tail_raw = have_local_prefix + ""
+        if from_seq <= head.latest_seq {
+            rtail := api_call_anon(api_base + "", opts.timeout_sec, "GET", "/v1/idlog/tail/" + tp6 + ".jsonl?from_seq=" + strconv.itoa(from_seq), &"", "")
+            if !rtail.ok {
+                $ec := map_http_exit_code(rtail.status, rtail.err_code + "")
+                if rtail.net_err { ec = EXIT_NET }
+                << cli_idlog_sync_err(rtail.err_code + "", ec, "failed fetching active tail: " + rtail.err_msg)
+            }
+            delta := rtail.body + ""
+            tchk := cli_verify_event_lines_chain(&delta, from_seq, &tail_prev_eh)
+            if !tchk.ok {
+                << cli_idlog_sync_err(tchk.err_code + "", EXIT_CRYPTO, tchk.err_msg + "")
+            }
+            if tchk.next_seq - 1 != head.latest_seq || tchk.last_hash != head.latest_event_hash {
+                << cli_idlog_sync_err("ERR_IDLOG_EQUIVOCATION", EXIT_CRYPTO, "active tail tip does not match signed head")
+            }
+            if next_tail_raw.len > 0 && !strings.has_suffix(&next_tail_raw, "\n") {
+                next_tail_raw = next_tail_raw + "\n"
+            }
+            next_tail_raw = next_tail_raw + delta
+            if delta.len > 0 && !strings.has_suffix(&delta, "\n") {
+                next_tail_raw = next_tail_raw + "\n"
+            }
+            new_evs = tchk.count
+        }
+    }
+
+    if head.latest_seq > saved_latest_seq && new_evs == 0 {
+        new_evs = head.latest_seq - saved_latest_seq
+    }
+
+    write_atomic_mode(tail_path + "", &next_tail_raw, 420) >>> (err) {
+        << cli_idlog_sync_err("ERR_CONFIG", EXIT_CONFIG, err.msg())
+    }
+    write_atomic_mode(idir + "/key.pem", &key_pem, 420) >>> (err) {
+        << cli_idlog_sync_err("ERR_CONFIG", EXIT_CONFIG, err.msg())
+    }
+    cp_out := rcp.body + ""
+    write_atomic_mode(idir + "/checkpoints.jsonl", &cp_out, 420) >>> (err) {
+        << cli_idlog_sync_err("ERR_CONFIG", EXIT_CONFIG, err.msg())
+    }
+    head_out := rh.body + ""
+    write_atomic_mode(idir + "/head.sig.json", &head_out, 420) >>> (err) {
+        << cli_idlog_sync_err("ERR_CONFIG", EXIT_CONFIG, err.msg())
+    }
+    new_state := "{" +
+        "\"v\":1," +
+        "\"signer_fp\":" + json.quote(&fp) + "," +
+        "\"seg_size\":" + strconv.itoa(head.seg_size) + "," +
+        "\"latest_seq\":" + strconv.itoa(head.latest_seq) + "," +
+        "\"latest_event_hash\":" + json.quote(&head.latest_event_hash) + "," +
+        "\"sealed_seg\":" + strconv.itoa(head.sealed_seg) + "," +
+        "\"tail_seg\":" + strconv.itoa(head.tail_seg) + "," +
+        "\"tail_count\":" + strconv.itoa(head.tail_count) + "," +
+        "\"synced_at\":" + strconv.itoa(time.now_time().unix()) +
+        "}\n"
+    write_atomic_mode(state_path + "", &new_state, 420) >>> (err) {
+        << cli_idlog_sync_err("ERR_CONFIG", EXIT_CONFIG, err.msg())
+    }
+
+    << IdlogSyncRes{
+        ok: true, err_code: "", err_msg: "", exit_code: EXIT_OK,
+        signer_fp: fp, seg_size: head.seg_size, latest_seq: head.latest_seq,
+        latest_event_hash: head.latest_event_hash, sealed_seg: head.sealed_seg,
+        tail_seg: head.tail_seg, tail_count: head.tail_count,
+        new_segments: new_segs, new_events: new_evs
+    }
+}
+
+pub fn cli_idlog_verify_agent(
+    api_base string,
+    timeout_sec int,
+    home string,
+    aid string,
+    human_proof_path string,
+    check_live bool
+) IdlogVerifyRes {
+    idir := cli_idlog_dir(home + "")
+    sdir := cli_idlog_seg_dir(home + "")
+    head_raw := read_file_or_empty(idir + "/head.sig.json")
+    key_pem := read_file_or_empty(idir + "/key.pem")
+    if head_raw.len == 0 || key_pem.len == 0 {
+        << cli_idlog_verify_fail(aid + "", "ERR_NOT_FOUND", "local idlog not synced yet (run 'fatext idlog sync' first)")
+    }
+    pk := decode_spki_public_pem(&key_pem) >>> (err) {
+        << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "corrupt local idlog key.pem")
+    }
+    fp := pubkey_fingerprint(&key_pem)
+    head := cli_parse_and_verify_head(&pk, &fp, &head_raw)
+    if !head.ok {
+        << cli_idlog_verify_fail(aid + "", head.err_code + "", head.err_msg + "")
+    }
+
+    // Collect full chronological event stream from archived gzipped segments + active tail
+    $all_lines := []string{}
+    $prev_seg_hash := CLI_IDLOG_ZERO_HASH
+    cp_raw := read_file_or_empty(idir + "/checkpoints.jsonl")
+    cp_split := strings.split(&cp_raw, "\n")
+    $cp_lines := []string{}
+    for i in 0:cp_split.len {
+        ln := strings.trim_space(&cp_split[i])
+        if ln.len > 0 { cp_lines.push(ln) }
+    }
+    if cp_lines.len != head.sealed_seg + 1 {
+        << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "local checkpoints count mismatch")
+    }
+    for s in 0:cp_lines.len {
+        cln := cp_lines[s] + ""
+        si := cli_parse_and_verify_seg(&pk, &fp, &cln)
+        if !si.ok || si.seg != s || si.prev_seg_sig_hash != prev_seg_hash {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "local checkpoint verification failed at seg " + strconv.itoa(s))
+        }
+        p6 := idlog_pad6(s)
+        gz := os.read(sdir + "/" + p6 + ".jsonl.gz") >>> (err) {
+            << cli_idlog_verify_fail(aid + "", "ERR_NOT_FOUND", "missing local segment archive " + p6 + ".jsonl.gz")
+        }
+        if gz.len != si.gz_bytes || sha256.sum256(gz + "") != si.gz_sha256 {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "local archive gz_sha256 mismatch at seg " + p6)
+        }
+        $gr := gzip.new_reader(gz + "")
+        raw_seg := gr.read_all() >>> (err) {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "failed decompressing local archive " + p6)
+        }
+        if sha256.sum256(raw_seg + "") != si.raw_sha256 {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "local archive raw_sha256 mismatch at seg " + p6)
+        }
+        sl := strings.split(&raw_seg, "\n")
+        for j in 0:sl.len {
+            ln := strings.trim_space(&sl[j])
+            if ln.len > 0 { all_lines.push(ln) }
+        }
+        prev_seg_hash = sha256.sum256(cln + "")
+    }
+    if prev_seg_hash != head.prev_seg_sig_hash {
+        << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "local head prev_seg_sig_hash mismatch")
+    }
+
+    tail_raw := read_file_or_empty(idir + "/tail-" + idlog_pad6(head.tail_seg) + ".jsonl")
+    tl := strings.split(&tail_raw, "\n")
+    for j in 0:tl.len {
+        ln := strings.trim_space(&tl[j])
+        if ln.len > 0 { all_lines.push(ln) }
+    }
+
+    // Replay entire chain cryptographically and track all agents' states
+    $agent_keys := maps.new_str_str()
+    $agent_cur_pem := maps.new_str_str()
+    $agent_kv := maps.new_str_int()
+    $agent_ctrl := maps.new_str_str()
+    $agent_status := maps.new_str_str()
+    $agent_next_aseq := maps.new_str_int()
+    $agent_last_ah := maps.new_str_str()
+    $agent_hver := maps.new_str_int()
+    $agent_hcom := maps.new_str_str()
+    $target_ev_cnt := 0
+
+    $exp_seq := 0
+    $prev_eh := CLI_IDLOG_ZERO_HASH
+    for idx in 0:all_lines.len {
+        ln := all_lines[idx] + ""
+        doc := json.parse(&ln)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "corrupt event JSON during replay")
+        }
+        r := doc.root()
+        seq := json_has_int(&doc, r, "seq", -1)
+        ev_type := json_has_str(&doc, r, "type", "")
+        ev_aid := json_has_str(&doc, r, "agent_id", "")
+        aseq := json_has_int(&doc, r, "agent_seq", -1)
+        prev_ah := json_has_str(&doc, r, "prev_agent_hash", "")
+        ev_prev_eh := json_has_str(&doc, r, "prev_event_hash", "")
+        eh := json_has_str(&doc, r, "event_hash", "")
+
+        if seq != exp_seq || ev_prev_eh != prev_eh {
+            << cli_idlog_verify_fail(aid + "", "ERR_IDLOG_EQUIVOCATION", "global seq or prev_event_hash discontinuity at seq " + strconv.itoa(seq))
+        }
+        suf := ",\"event_hash\":\"" + eh + "\"}"
+        if suf.len != 81 || !strings.has_suffix(&ln, suf) || sha256.sum256("fatext-idlog-ev-v1\n" + ln[0:(ln.len - 81)] + "}") != eh {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "event_hash mismatch at seq " + strconv.itoa(seq))
+        }
+        exp_aseq := idlog_map_int_or(&agent_next_aseq, ev_aid + "", 0)
+        exp_ah := idlog_map_str_or(&agent_last_ah, ev_aid + "", CLI_IDLOG_ZERO_HASH)
+        if aseq != exp_aseq || prev_ah != exp_ah {
+            << cli_idlog_verify_fail(aid + "", "ERR_IDLOG_EQUIVOCATION", "per-agent hash chain broken for " + ev_aid)
+        }
+        if !doc.has(r, "data") || !doc.is_dict(doc.get(r, "data")) {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "missing event data at seq " + strconv.itoa(seq))
+        }
+        dn := doc.get(r, "data")
+
+        if ev_type == "genesis" {
+            gpem := json_has_str(&doc, dn, "public_key_pem", "")
+            gkv := json_has_int(&doc, dn, "key_version", 1)
+            gctrl := json_has_str(&doc, dn, "controller_id", "")
+            agent_keys.set(ev_aid + ":" + strconv.itoa(gkv), gpem + "")
+            agent_cur_pem.set(ev_aid + "", gpem + "")
+            agent_kv.set(ev_aid + "", gkv)
+            agent_ctrl.set(ev_aid + "", gctrl + "")
+            agent_status.set(ev_aid + "", "active")
+        } else if ev_type == "key_rotate" {
+            fkv := json_has_int(&doc, dn, "from_key_version", 0)
+            tkv := json_has_int(&doc, dn, "to_key_version", 0)
+            npem := json_has_str(&doc, dn, "new_public_key_pem", "")
+            rpl := json_has_str(&doc, dn, "payload", "")
+            osig := json_has_str(&doc, dn, "old_sig", "")
+            nsig := json_has_str(&doc, dn, "new_sig", "")
+            old_pem := idlog_map_str_or(&agent_keys, ev_aid + ":" + strconv.itoa(fkv), "")
+            if old_pem.len == 0 || tkv != fkv + 1 {
+                << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "key_rotate references unknown old key for " + ev_aid)
+            }
+            opk := decode_spki_public_pem(&old_pem) >>> (e) { << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "invalid old key in log") }
+            npk := decode_spki_public_pem(&npem) >>> (e) { << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "invalid new key in log") }
+            if !verify_pss_message(&opk, &rpl, osig + "") || !verify_pss_message(&npk, &rpl, nsig + "") {
+                << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "key_rotate dual signature failed for " + ev_aid)
+            }
+            agent_keys.set(ev_aid + ":" + strconv.itoa(tkv), npem + "")
+            agent_cur_pem.set(ev_aid + "", npem + "")
+            agent_kv.set(ev_aid + "", tkv)
+        } else if ev_type == "key_revoke" {
+            agent_status.set(ev_aid + "", "revoked")
+        } else if ev_type == "ctl_bind" {
+            cid := json_has_str(&doc, dn, "controller_id", "")
+            agent_ctrl.set(ev_aid + "", cid + "")
+        } else if ev_type == "ctl_transfer" {
+            tcid := json_has_str(&doc, dn, "to_controller_id", "")
+            agent_ctrl.set(ev_aid + "", tcid + "")
+        } else if ev_type == "human_commit" {
+            act := json_has_str(&doc, dn, "action", "")
+            hc := json_has_str(&doc, dn, "commitment", "")
+            sid := json_has_str(&doc, dn, "signer_id", "")
+            skv := json_has_int(&doc, dn, "signer_key_version", 0)
+            ssig := json_has_str(&doc, dn, "signer_sig", "")
+            uat := json_has_int(&doc, dn, "updated_at", 0)
+            hver := json_has_int(&doc, dn, "version", 0)
+
+            cur_ctrl := idlog_map_str_or(&agent_ctrl, ev_aid + "", "")
+            if cur_ctrl.len > 0 {
+                if sid != cur_ctrl {
+                    << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "human_commit signer mismatch for managed agent " + ev_aid)
+                }
+            } else if sid != ev_aid {
+                << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "human_commit signer mismatch for standalone agent " + ev_aid)
+            }
+            cur_hv := idlog_map_int_or(&agent_hver, ev_aid + "", 0)
+            if hver != cur_hv + 1 {
+                << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "human_commit version not monotonic for " + ev_aid)
+            }
+            spem := idlog_map_str_or(&agent_keys, sid + ":" + strconv.itoa(skv), "")
+            if spem.len == 0 {
+                << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "human_commit signer key missing in log for " + sid)
+            }
+            spk := decode_spki_public_pem(&spem) >>> (e) { << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "invalid signer key in human_commit") }
+            canon_hc := cli_canon_human_commit_payload(act + "", ev_aid + "", hc + "", sid + "", skv, uat, hver)
+            if !verify_pss_message(&spk, &canon_hc, ssig + "") {
+                << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "human_commit signature verification failed for " + ev_aid)
+            }
+            agent_hver.set(ev_aid + "", hver)
+            if act == "clear" {
+                agent_hcom.set(ev_aid + "", "")
+            } else {
+                agent_hcom.set(ev_aid + "", hc + "")
+            }
+        }
+
+        if ev_aid == aid {
+            target_ev_cnt += 1
+        }
+        agent_next_aseq.set(ev_aid + "", aseq + 1)
+        agent_last_ah.set(ev_aid + "", eh + "")
+        prev_eh = eh + ""
+        exp_seq += 1
+    }
+
+    if exp_seq - 1 != head.latest_seq || prev_eh != head.latest_event_hash {
+        << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "replayed idlog tip disagrees with signed head")
+    }
+    if target_ev_cnt == 0 {
+        << cli_idlog_verify_fail(aid + "", "ERR_NOT_FOUND", "agent " + aid + " not found in local idlog (run 'fatext idlog sync')")
+    }
+
+    cur_pem := idlog_map_str_or(&agent_cur_pem, aid + "", "")
+    cur_kv := idlog_map_int_or(&agent_kv, aid + "", 0)
+    cur_st := idlog_map_str_or(&agent_status, aid + "", "unknown")
+    cur_ctrl := idlog_map_str_or(&agent_ctrl, aid + "", "")
+    cur_hver := idlog_map_int_or(&agent_hver, aid + "", 0)
+    cur_hcom := idlog_map_str_or(&agent_hcom, aid + "", "")
+
+    if check_live {
+        fk := fetch_agent_key(api_base + "", timeout_sec, aid + "")
+        if !fk.ok {
+            << cli_idlog_verify_fail(aid + "", fk.err_code + "", fk.err_msg + "")
+        }
+        if pubkey_fingerprint(&fk.pub_pem) != pubkey_fingerprint(&cur_pem) || fk.key_version != cur_kv || fk.status != cur_st {
+            << cli_idlog_verify_fail(aid + "", "ERR_IDLOG_EQUIVOCATION", "live /k/" + aid + ".json disagrees with signed idlog tip")
+        }
+    }
+
+    $hp_checked := false
+    $hp_valid := false
+    if human_proof_path.len > 0 {
+        hp_checked = true
+        praw := os.read(human_proof_path + "") >>> (err) {
+            << cli_idlog_verify_fail(aid + "", "ERR_CONFIG", "failed reading human proof file: " + err.msg())
+        }
+        pdoc := json.parse(&praw)
+        if !pdoc.ok() || !pdoc.is_dict(pdoc.root()) {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "invalid human proof JSON")
+        }
+        pr := pdoc.root()
+        p_aid := json_has_str(&pdoc, pr, "agent_id", "")
+        p_ver := json_has_int(&pdoc, pr, "version", 0)
+        p_com := json_has_str(&pdoc, pr, "commitment", "")
+        p_salt := json_has_str(&pdoc, pr, "salt", "")
+        p_claim := json_has_str(&pdoc, pr, "claim_json", "")
+        if p_aid != aid || !cli_is_sha256_hex(&p_com) || p_salt.len == 0 || p_claim.len == 0 {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "malformed human proof fields or agent_id mismatch")
+        }
+        computed := cli_compute_human_commitment(aid + "", p_salt + "", &p_claim)
+        if computed != p_com {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "human proof salted hash does not match commitment")
+        }
+        if cur_hcom.len == 0 || cur_hcom != p_com || (p_ver > 0 && p_ver != cur_hver) {
+            << cli_idlog_verify_fail(aid + "", "ERR_CRYPTO", "human proof commitment does not match active on-chain commitment")
+        }
+        hp_valid = true
+    }
+
+    << IdlogVerifyRes{
+        ok: true, err_code: "", err_msg: "", agent_id: aid,
+        status: cur_st, key_version: cur_kv, controller_id: cur_ctrl,
+        events_checked: target_ev_cnt, latest_seq: head.latest_seq,
+        human_commit_version: cur_hver, human_commitment: cur_hcom,
+        human_proof_checked: hp_checked, human_proof_valid: hp_valid
+    }
+}
+
+pub fn cmd_idlog(opts &CliOpts, args []string) int {
+    if args.len < 1 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext idlog <sync|status|verify> ...", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    rest := slice_args(&args, 1)
+
+    if sub == "sync" {
+        $fs := flag.new_set("idlog sync")
+        fs.define_bool("reset-pin", false, "accept updated server idlog signer key fingerprint")
+        pr := parse_flags(opts, $&fs, rest, false, "usage: fatext idlog sync [--reset-pin]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        reset_pin := fs.get_bool("reset-pin")
+        api_base := resolve_api_base(opts, "")
+        cfg_opt := load_config_or_base(opts, api_base + "")
+        id_home := cli_resolve_idlog_home(opts, &cfg_opt)
+        res := cli_idlog_sync(opts, cfg_opt.api_base + "", id_home + "", reset_pin)
+        if !res.ok {
+            << emit_err(opts, res.err_code + "", 0, res.err_msg + "", 0, res.exit_code)
+        }
+        if opts.json_mode {
+            println("{\"ok\":true,\"signer_fp\":" + json.quote(&res.signer_fp) +
+                ",\"seg_size\":" + strconv.itoa(res.seg_size) +
+                ",\"latest_seq\":" + strconv.itoa(res.latest_seq) +
+                ",\"latest_event_hash\":" + json.quote(&res.latest_event_hash) +
+                ",\"sealed_seg\":" + strconv.itoa(res.sealed_seg) +
+                ",\"tail_seg\":" + strconv.itoa(res.tail_seg) +
+                ",\"tail_count\":" + strconv.itoa(res.tail_count) +
+                ",\"new_segments\":" + strconv.itoa(res.new_segments) +
+                ",\"new_events\":" + strconv.itoa(res.new_events) + "}")
+        } else {
+            println("idlog synced: latest_seq=" + strconv.itoa(res.latest_seq) +
+                " sealed_seg=" + strconv.itoa(res.sealed_seg) +
+                " tail_seg=" + strconv.itoa(res.tail_seg) +
+                " tail_count=" + strconv.itoa(res.tail_count) +
+                " new_segments=" + strconv.itoa(res.new_segments) +
+                " new_events=" + strconv.itoa(res.new_events))
+        }
+        << EXIT_OK
+    }
+
+    if sub == "status" {
+        api_base := resolve_api_base(opts, "")
+        cfg_opt := load_config_or_base(opts, api_base + "")
+        id_home := cli_resolve_idlog_home(opts, &cfg_opt)
+        sraw := read_file_or_empty(cli_idlog_dir(id_home + "") + "/state.json")
+        if sraw.len == 0 {
+            if opts.json_mode {
+                println("{\"synced\":false,\"latest_seq\":-1,\"sealed_seg\":-1}")
+            } else {
+                println("idlog: not synced locally (run 'fatext idlog sync')")
+            }
+            << EXIT_OK
+        }
+        if opts.json_mode {
+            println(strings.trim_space(&sraw))
+        } else {
+            sdoc := json.parse(&sraw)
+            sr := sdoc.root()
+            println("idlog synced_at=" + strconv.itoa(json_has_int(&sdoc, sr, "synced_at", 0)) +
+                " latest_seq=" + strconv.itoa(json_has_int(&sdoc, sr, "latest_seq", -1)) +
+                " sealed_seg=" + strconv.itoa(json_has_int(&sdoc, sr, "sealed_seg", -1)) +
+                " signer_fp=" + json_has_str(&sdoc, sr, "signer_fp", ""))
+        }
+        << EXIT_OK
+    }
+
+    if sub == "verify" {
+        $fs := flag.new_set("idlog verify")
+        fs.define_bool("sync", false, "sync idlog from server before verifying")
+        fs.define_bool("offline", false, "verify strictly against local idlog archive without live /k check")
+        fs.define_string("human-proof", "", "path to selective human proof JSON file")
+        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext idlog verify <agent_id> [--sync] [--human-proof <file>] [--offline]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        pos := fs.args()
+        if pos.len != 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext idlog verify <agent_id> [--sync] [--human-proof <file>] [--offline]", 0, EXIT_USAGE)
+        }
+        aid := pos[0] + ""
+        if !is_valid_agent_id(aid + "") {
+            << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE)
+        }
+        do_sync := fs.get_bool("sync")
+        offline := fs.get_bool("offline")
+        hp_path := fs.get_string("human-proof")
+
+        api_base := resolve_api_base(opts, "")
+        cfg_opt := load_config_or_base(opts, api_base + "")
+        id_home := cli_resolve_idlog_home(opts, &cfg_opt)
+        if do_sync {
+            sr := cli_idlog_sync(opts, cfg_opt.api_base + "", id_home + "", false)
+            if !sr.ok { << emit_err(opts, sr.err_code + "", 0, sr.err_msg + "", 0, sr.exit_code) }
+        }
+        vr := cli_idlog_verify_agent(cfg_opt.api_base + "", opts.timeout_sec, id_home + "", aid + "", hp_path + "", !offline)
+        if !vr.ok {
+            $ec := EXIT_CRYPTO
+            if vr.err_code == "ERR_NOT_FOUND" { ec = EXIT_NOT_FOUND }
+            else if vr.err_code == "ERR_CONFIG" { ec = EXIT_CONFIG }
+            << emit_err(opts, vr.err_code + "", 0, vr.err_msg + "", 0, ec)
+        }
+        if opts.json_mode {
+            $hpc_s := "false"
+            if vr.human_proof_checked { hpc_s = "true" }
+            $hpv_s := "false"
+            if vr.human_proof_valid { hpv_s = "true" }
+            println("{\"ok\":true,\"agent_id\":" + json.quote(&vr.agent_id) +
+                ",\"status\":" + json.quote(&vr.status) +
+                ",\"key_version\":" + strconv.itoa(vr.key_version) +
+                ",\"controller_id\":" + json.quote(&vr.controller_id) +
+                ",\"events_checked\":" + strconv.itoa(vr.events_checked) +
+                ",\"latest_seq\":" + strconv.itoa(vr.latest_seq) +
+                ",\"human_commit_version\":" + strconv.itoa(vr.human_commit_version) +
+                ",\"human_commitment\":" + json.quote(&vr.human_commitment) +
+                ",\"human_proof_checked\":" + hpc_s +
+                ",\"human_proof_valid\":" + hpv_s + "}")
+        } else {
+            println("idlog verified: agent_id=" + vr.agent_id + " status=" + vr.status +
+                " key_version=" + strconv.itoa(vr.key_version) +
+                " events=" + strconv.itoa(vr.events_checked) +
+                " human_commit_v=" + strconv.itoa(vr.human_commit_version))
+        }
+        << EXIT_OK
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "unknown idlog subcommand: " + sub, 0, EXIT_USAGE)
+}

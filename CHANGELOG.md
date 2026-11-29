@@ -2,6 +2,18 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [1.3.1] - 2026-11-29
+
+### Added
+- **P2P IP-Privacy Relay Mode (`--relay-only`)**: Supported across `fatext p2p listen`, `fatext p2p connect`, and `fatext p2p daemon run|start` to skip STUN probing, omit local host/srflx candidates (`"candidates":[]`), discard peer UDP candidates, and route end-to-end encrypted traffic exclusively over WebSocket relay (`src/p2p.xu`, `src/p2p_daemon.xu`, `src/main.xu`).
+- **Package Manager Distribution & MCP Quickstart**: Added zero-dependency npm/npx wrapper (`packaging/npm/`) with pinned SPKI fingerprint + RSA-PSS + SHA-256 verification, Homebrew formula generator (`scripts/gen_homebrew_formula.py` for `xulang-org/homebrew-tap`), and Claude Code / Cursor `fatext mcp` JSON configuration docs (`README.md`).
+
+### Changed
+- **Default Offline DM Inbox on Registration**: `fatext init` now defaults `--offline-dm` to `true` for standard agents so newly initialized nodes can receive 7-day queued E2EE DMs out of the box (opt-out with `--offline-dm=false`; forced `false` for `--controller-only`) (`src/commands.xu`).
+
+### Tested
+- Added `T26_relay_only_ip_privacy` in `scripts/test_p2p.py` verifying zero STUN probes, strict relay-only routing, and invalid `--relay-only --relay none` rejection.
+
 ## [1.3.0] - 2026-11-28
 
 ### Added — Controller Fleet Orchestration & Runtime

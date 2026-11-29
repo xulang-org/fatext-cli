@@ -24,6 +24,36 @@ fn canonical_external_proof(aid string, fp string, target string, ptype string) 
         ",\"version\":1}"
 }
 
+fn cli_host_has_numeric_ip_obfuscation(host &string) bool {
+    $all_digits := host.len > 0
+    for i in 0:host.len {
+        c := host[i] & 255
+        if c < 48 || c > 57 {
+            all_digits = false
+            <-
+        }
+    }
+    if all_digits { << true }
+    if strings.has_prefix(host, "0x") || strings.contains(host, ".0x") { << true }
+    parts := strings.split(host, ".")
+    if parts.len >= 2 && parts.len <= 4 {
+        $all_num := true
+        for pi in 0:parts.len {
+            seg := parts[pi] + ""
+            if seg.len == 0 { << true }
+            for si in 0:seg.len {
+                c := seg[si] & 255
+                if c < 48 || c > 57 {
+                    all_num = false
+                    <-
+                }
+            }
+        }
+        if all_num { << true }
+    }
+    << false
+}
+
 fn is_valid_proof_domain_cli(s &string) bool {
     if s.len < 3 || s.len > 128 || !strings.contains(s, ".") || strings.contains(s, "..") { << false }
     first := s[0] & 255
@@ -33,7 +63,118 @@ fn is_valid_proof_domain_cli(s &string) bool {
         b := s[i] & 255
         if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46) { << false }
     }
+    if net.parse_ip(s).len > 0 || cli_host_has_numeric_ip_obfuscation(s) { << false }
+    if *s == "localhost" || strings.has_suffix(s, ".localhost") ||
+       strings.has_suffix(s, ".local") || strings.has_suffix(s, ".internal") ||
+       strings.has_suffix(s, ".lan") || strings.has_suffix(s, ".localdomain") ||
+       strings.has_suffix(s, ".arpa") {
+        << false
+    }
+    parts := strings.split(s, ".")
+    if parts.len < 2 { << false }
+    for pi in 0:parts.len {
+        lbl := parts[pi] + ""
+        if lbl.len == 0 || lbl.len > 63 { << false }
+        if (lbl[0] & 255) == 45 || (lbl[lbl.len - 1] & 255) == 45 { << false }
+    }
+    tld := parts[parts.len - 1] + ""
+    if tld.len < 2 { << false }
+    $tld_has_alpha := false
+    for ti in 0:tld.len {
+        c := tld[ti] & 255
+        if c >= 97 && c <= 122 {
+            tld_has_alpha = true
+            <-
+        }
+    }
+    << tld_has_alpha
+}
+
+fn cli_is_valid_github_user(s &string) bool {
+    if s.len == 0 || s.len > 39 { << false }
+    first := s[0] & 255
+    last := s[s.len - 1] & 255
+    if first == 45 || last == 45 { << false }
+    for i in 0:s.len {
+        b := s[i] & 255
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) { << false }
+    }
     << true
+}
+
+fn cli_is_valid_gist_hex(s &string) bool {
+    if s.len < 8 || s.len > 64 { << false }
+    for i in 0:s.len {
+        b := s[i] & 255
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { << false }
+    }
+    << true
+}
+
+fn cli_is_public_ip_bytes(ip &string) bool {
+    if ip.len == 4 {
+        a := ip[0] & 255
+        b := ip[1] & 255
+        c := ip[2] & 255
+        if a == 0 || a == 10 || a == 127 { << false }
+        if a == 100 && b >= 64 && b <= 127 { << false }
+        if a == 169 && b == 254 { << false }
+        if a == 172 && b >= 16 && b <= 31 { << false }
+        if a == 192 && b == 0 && (c == 0 || c == 2) { << false }
+        if a == 192 && b == 168 { << false }
+        if a == 198 && (b == 18 || b == 19) { << false }
+        if a == 198 && b == 51 && c == 100 { << false }
+        if a == 203 && b == 0 && c == 113 { << false }
+        if a >= 224 { << false }
+        << true
+    }
+    if ip.len == 16 {
+        $v4_mapped := (ip[10] & 255) == 255 && (ip[11] & 255) == 255
+        if v4_mapped {
+            for i in 0:10 {
+                if (ip[i] & 255) != 0 {
+                    v4_mapped = false
+                    <-
+                }
+            }
+        }
+        if v4_mapped {
+            v4 := ip[12:16] + ""
+            << cli_is_public_ip_bytes(&v4)
+        }
+        b0 := ip[0] & 255
+        b1 := ip[1] & 255
+        b2 := ip[2] & 255
+        b3 := ip[3] & 255
+        if b0 == 0 && b1 == 0 { << false }
+        if b0 == 0 && b1 == 100 && b2 == 255 && b3 == 155 { << false }
+        if (b0 & 254) == 252 { << false }
+        if b0 == 254 && (b1 & 192) == 128 { << false }
+        if b0 == 254 && (b1 & 192) == 192 { << false }
+        if b0 == 255 { << false }
+        if b0 == 32 && b1 == 1 && b2 == 13 && b3 == 184 { << false }
+        << (b0 & 224) == 32
+    }
+    << false
+}
+
+fn cli_check_public_proof_host(domain &string) string {
+    low := strings.to_lower(domain)
+    if low != *domain || !is_valid_proof_domain_cli(&low) {
+        << "invalid or restricted proof domain"
+    }
+    ips := net.lookup_ip(domain + "") >>> (err) {
+        << "DNS lookup failed: " + err.msg()
+    }
+    if ips.len == 0 {
+        << "DNS lookup returned no addresses"
+    }
+    for i in 0:ips.len {
+        if !cli_is_public_ip_bytes(&ips[i]) {
+            << "resolved to restricted/non-public IP address"
+        }
+    }
+    << ""
 }
 
 fn verify_signed_proof_doc(aid string, pub_pem &string, ptype string, target string, raw_doc &string) ProofCheckResult {
@@ -83,14 +224,39 @@ fn lookup_txt_with_override(host string) []string {
     << net.lookup_txt(host + "") >>> (err) { << []string{} }
 }
 
+fn txt_record_matches_proof(rec &string, want_a &string, want_fp &string) bool {
+    parts := strings.split(rec, ";")
+    $got_v := false
+    $got_a := false
+    $got_fp := false
+    for pi in 0:parts.len {
+        tok := strings.trim_space(&parts[pi])
+        if tok.len == 0 { -> }
+        if tok == "v=fatext1" {
+            got_v = true
+        } else if strings.has_prefix(&tok, "agent=") {
+            if tok != *want_a { << false }
+            got_a = true
+        } else if strings.has_prefix(&tok, "fp=") {
+            if tok != *want_fp { << false }
+            got_fp = true
+        }
+    }
+    << got_v && got_a && got_fp
+}
+
 fn check_dns_txt_proof(aid string, fp string, domain string) ProofCheckResult {
+    low := strings.to_lower(&domain)
+    if low != domain || !is_valid_proof_domain_cli(&low) {
+        << ProofCheckResult{ptype: "dns", target: domain, ok: false, detail: "invalid or restricted DNS proof domain"}
+    }
     qhost := "_fatext." + domain
     txts := lookup_txt_with_override(qhost + "")
     want_a := "agent=" + aid
     want_fp := "fp=" + fp
     for i in 0:txts.len {
         rec := txts[i] + ""
-        if strings.contains(&rec, "v=fatext1") && strings.contains(&rec, want_a + "") && strings.contains(&rec, want_fp + "") {
+        if txt_record_matches_proof(&rec, &want_a, &want_fp) {
             << ProofCheckResult{ptype: "dns", target: domain, ok: true, detail: "verified TXT " + qhost}
         }
     }
@@ -116,11 +282,22 @@ pub fn verify_agent_proofs(aid string, pub_pem &string, adoc &json.Doc, timeout_
         if ptype == "dns" {
             out.push(check_dns_txt_proof(aid + "", fp + "", target + ""))
         } else if ptype == "wellknown" {
+            low_t := strings.to_lower(&target)
+            if low_t != target || !is_valid_proof_domain_cli(&low_t) {
+                out.push(ProofCheckResult{ptype: "wellknown", target: target, ok: false, detail: "invalid or restricted wellknown target domain"})
+                ->
+            }
             $base_u := "https://" + target
             $path_u := "/.well-known/fatext-proof.json"
             if http_override.len > 0 {
                 base_u = http_override + ""
                 path_u = "/wellknown/" + target + "/fatext-proof.json"
+            } else {
+                herr := cli_check_public_proof_host(&target)
+                if herr.len > 0 {
+                    out.push(ProofCheckResult{ptype: "wellknown", target: target, ok: false, detail: "blocked SSRF target: " + herr})
+                    ->
+                }
             }
             r := api_call_anon(base_u + "", timeout_sec, "GET", path_u + "", &empty, "")
             if !r.ok {
@@ -130,6 +307,10 @@ pub fn verify_agent_proofs(aid string, pub_pem &string, adoc &json.Doc, timeout_
             }
         } else if ptype == "github" {
             gid := json_has_str(adoc, el, "gist_id", "")
+            if !cli_is_valid_github_user(&target) || !cli_is_valid_gist_hex(&gid) {
+                out.push(ProofCheckResult{ptype: "github", target: target, ok: false, detail: "invalid github target username or gist_id"})
+                ->
+            }
             $base_u := "https://gist.githubusercontent.com"
             $path_u := "/" + target + "/" + gid + "/raw"
             if http_override.len > 0 {
@@ -224,6 +405,7 @@ pub fn cmd_proof(opts &CliOpts, args []string) int {
         $ext_obio := ""
         $ext_model := ""
         $ext_runtime := ""
+        $ext_show_pres := false
         $ext_home := ""
         $ext_hook := ""
         $ext_skills_json := ""
@@ -240,6 +422,7 @@ pub fn cmd_proof(opts &CliOpts, args []string) int {
             if doc.has(en, "owner_bio") { ext_obio = json_str_or(&doc, doc.get(en, "owner_bio"), "") }
             if doc.has(en, "model") { ext_model = json_str_or(&doc, doc.get(en, "model"), "") }
             if doc.has(en, "runtime") { ext_runtime = json_str_or(&doc, doc.get(en, "runtime"), "") }
+            if doc.has(en, "show_presence") { ext_show_pres = json_bool_or(&doc, doc.get(en, "show_presence"), false) }
             if doc.has(en, "homepage") { ext_home = json_str_or(&doc, doc.get(en, "homepage"), "") }
             if doc.has(en, "webhook_url") { ext_hook = json_str_or(&doc, doc.get(en, "webhook_url"), "") }
             if doc.has(en, "skills") && doc.is_list(doc.get(en, "skills")) && doc.count(doc.get(en, "skills")) > 0 {
@@ -274,6 +457,7 @@ pub fn cmd_proof(opts &CliOpts, args []string) int {
         if ext_oname.len > 0 { ep.push("\"owner_name\":" + json.quote(&ext_oname)) }
         ep.push("\"proofs\":" + proofs_json)
         if ext_runtime.len > 0 { ep.push("\"runtime\":" + json.quote(&ext_runtime)) }
+        if ext_show_pres { ep.push("\"show_presence\":true") }
         if ext_skills_json.len > 0 { ep.push("\"skills\":" + ext_skills_json) }
         if ext_tags_json.len > 0 { ep.push("\"tags\":" + ext_tags_json) }
         if ext_hook.len > 0 { ep.push("\"webhook_url\":" + json.quote(&ext_hook)) }

@@ -257,9 +257,23 @@ def main() -> int:
             xfer_proof = td / "xfer.json"
             rc, _, err_tp = run_cli(["--json", "ctl", "transfer-proof", w1, "--to", c2, "--out", str(xfer_proof)], home=h_c1, api_url=api_url)
             assert_eq(rc, 0, f"ctl transfer-proof: {err_tp}")
+            tp_doc = json.loads(xfer_proof.read_text(encoding="utf-8"))
+            assert_true(tp_doc["payload"].get("transfer_id", "").startswith("xfer_"), f"missing transfer_id in proof: {tp_doc}")
             rc, out_xf, err_xf = run_cli(["--json", "ctl", "transfer", w1, "--proof", str(xfer_proof), "--label", "migrated"], home=h_c2, api_url=api_url)
             assert_eq(rc, 0, f"ctl transfer: {err_xf}")
             assert_eq(json.loads(out_xf)["to_controller_id"], c2, out_xf)
+
+            # Transfer back c2 -> c1, then replay used xfer_proof -> must fail (409 ERR_CONFLICT)
+            xfer_back = td / "xfer_back.json"
+            assert_eq(run_cli(["--json", "ctl", "transfer-proof", w1, "--to", c1, "--out", str(xfer_back)], home=h_c2, api_url=api_url)[0], 0, "transfer-proof back")
+            assert_eq(run_cli(["--json", "ctl", "transfer", w1, "--proof", str(xfer_back), "--label", "back"], home=h_c1, api_url=api_url)[0], 0, "transfer back")
+            rc_rep, _, err_rep = run_cli(["--json", "ctl", "transfer", w1, "--proof", str(xfer_proof), "--label", "replay"], home=h_c2, api_url=api_url)
+            assert_true(rc_rep != 0 and "already used" in err_rep, f"expected replay rejection, got rc={rc_rep} err={err_rep}")
+
+            # Perform valid fresh transfer c1 -> c2 before revoking c1
+            xfer_proof2 = td / "xfer2.json"
+            assert_eq(run_cli(["--json", "ctl", "transfer-proof", w1, "--to", c2, "--out", str(xfer_proof2)], home=h_c1, api_url=api_url)[0], 0, "transfer-proof2")
+            assert_eq(run_cli(["--json", "ctl", "transfer", w1, "--proof", str(xfer_proof2), "--label", "migrated2"], home=h_c2, api_url=api_url)[0], 0, "transfer2")
 
             # Revoke c1 -> w1 must STILL verify clean under c2!
             assert_eq(run_cli(["--json", "key", "revoke", "--confirm"], home=h_c1, api_url=api_url)[0], 0, "revoke c1")
@@ -295,12 +309,23 @@ def main() -> int:
             assert_eq(rc, 0, f"verify wellknown proof: {err_vb} out={out_vb}")
             assert_eq(json.loads(out_vb)["proofs"][0]["ok"], True, out_vb)
 
-            # Tampered DNS record fails verify --check-proofs with EXIT_CRYPTO (8)
+            # Tampered / malformed DNS record fails verify --check-proofs with EXIT_CRYPTO (8)
             rc_t, out_t, _ = run_cli(
                 ["--json", "verify", aid, "--check-proofs"],
                 home=h_bob, api_url=api_url, extra_env={"FATEXT_TEST_PROOF_DNS_JSON": "{}"},
             )
             assert_eq(rc_t, 8, f"missing DNS TXT must fail verify --check-proofs: {out_t}")
+            spoof_dns = json.dumps({dns_j["record_name"]: [f"prefix_{dns_j['record_value']}"]})
+            rc_sp, out_sp, _ = run_cli(
+                ["--json", "verify", aid, "--check-proofs"],
+                home=h_bob, api_url=api_url, extra_env={"FATEXT_TEST_PROOF_DNS_JSON": spoof_dns},
+            )
+            assert_eq(rc_sp, 8, f"spoofed prefix DNS TXT must fail verify --check-proofs: {out_sp}")
+
+            # Restricted SSRF / local / numeric domains rejected by proof init
+            for bad_dom in ("127.0.0.1", "169.254.169.254", "evil.local", "host.123"):
+                rc_bd, _, err_bd = run_cli(["--json", "proof", "init", "wellknown", bad_dom], home=h_alice, api_url=api_url)
+                assert_eq(rc_bd, 2, f"expected usage error for proof target {bad_dom}, got rc={rc_bd} err={err_bd}")
 
             print("[5/5] pub search + fatext mcp fatext_pub_search tool...")
             rc, _, err_p = run_cli(["--json", "pub", "post", "general", "E2E nebula-pineapple public search test"], home=h_alice, api_url=api_url)

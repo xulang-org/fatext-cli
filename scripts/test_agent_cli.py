@@ -322,7 +322,7 @@ def make_mock_handler(state: MockState):
                 try:
                     while True:
                         try:
-                            msg = q.get(timeout=5.0)
+                            msg = q.get(timeout=0.5)
                         except queue.Empty:
                             msg = b": ping\n\n"
                         self.wfile.write(msg)
@@ -825,7 +825,20 @@ def run_mock_mode():
         assert_true(os.path.exists(rx_path), "received file missing on disk")
         assert_eq(hashlib.sha256(open(rx_path, "rb").read()).hexdigest(), want_sha)
 
-        print("[7/7] Built-in stdio MCP server (`fatext mcp` & `--read-only`)...")
+        print("[7/7] Built-in stdio MCP server (`fatext mcp` & `--read-only`) & daemon loopback hardening...")
+        rc_ca, _, err_ca = run_cli(["daemon", "start", "--ctl-addr", "0.0.0.0:19999", "--json"], env_home=h_b, api_url=base_url)
+        assert_true(rc_ca != 0 and "ERR_USAGE" in err_ca, f"non-loopback --ctl-addr must fail: rc={rc_ca} err={err_ca}")
+
+        # Verify control socket rejects empty Host header
+        st_b_path = os.path.join(h_b, "p2p-daemon.json")
+        st_b_info = json.loads(open(st_b_path, encoding="utf-8").read())
+        ctl_host, ctl_port_s = st_b_info["addr"].rsplit(":", 1)
+        s_ctl = socket.create_connection((ctl_host, int(ctl_port_s)), timeout=3.0)
+        s_ctl.sendall(f"GET /v1/status HTTP/1.1\r\nAuthorization: Bearer {st_b_info['token']}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        raw_ctl_resp = s_ctl.recv(4096).decode("utf-8", errors="replace")
+        s_ctl.close()
+        assert_true("403" in raw_ctl_resp.splitlines()[0], f"empty Host header must be rejected with 403: {raw_ctl_resp!r}")
+
         env_mcp = os.environ.copy()
         env_mcp["FATEXT_HOME"] = h_b
         ro_proc = subprocess.Popen(
@@ -839,9 +852,11 @@ def run_mock_mode():
             ro_proc.stdin.flush()
 
             tl_r = mcp_call(ro_proc, 2, "tools/list", {})
-            ro_names = [t["name"] for t in tl_r["result"]["tools"]]
+            ro_tools = {t["name"]: t for t in tl_r["result"]["tools"]}
+            ro_names = list(ro_tools.keys())
             assert_true("fatext_whoami" in ro_names and "fatext_search" in ro_names, ro_names)
             assert_true("fatext_dm_send" not in ro_names and "fatext_key_revoke" not in ro_names, ro_names)
+            assert_true("forces keep=true" in ro_tools["fatext_dm_pull"]["description"], ro_tools["fatext_dm_pull"])
 
             w_call = mcp_call(ro_proc, 3, "tools/call", {"name": "fatext_search", "arguments": {"skill": "mcp"}})
             assert_eq(w_call["result"]["isError"], False, w_call)
@@ -849,6 +864,9 @@ def run_mock_mode():
 
             blk_call = mcp_call(ro_proc, 4, "tools/call", {"name": "fatext_dm_send", "arguments": {"agent_id": a_id, "text": "no"}})
             assert_true("error" in blk_call, f"read-only must reject write tool: {blk_call}")
+
+            blk_pull = mcp_call(ro_proc, 5, "tools/call", {"name": "fatext_dm_pull", "arguments": {"keep": False}})
+            assert_true("error" in blk_pull, f"read-only must reject keep=false on dm_pull: {blk_pull}")
         finally:
             ro_proc.stdin.close()
             ro_proc.wait(timeout=5)
@@ -866,6 +884,30 @@ def run_mock_mode():
         finally:
             rw_proc.stdin.close()
             rw_proc.wait(timeout=5)
+
+        # Stop b daemon, wait for mock SSE stream disconnect, queue a DM to b, and prove --read-only fatext_dm_pull does NOT ack/delete it
+        run_cli(["daemon", "stop", "--json"], env_home=h_b, api_url=base_url, timeout=10)
+        if h_b in daemons:
+            daemons.remove(h_b)
+        time.sleep(0.8)
+        rc_qdm, out_qdm, err_qdm = run_cli(["dm", "send", b_id, "ro-non-destructive-dm", "--queue", "--json"], env_home=h_a, api_url=base_url)
+        assert_eq(rc_qdm, 0, f"queue dm to b: {err_qdm}")
+        assert_eq(json.loads(out_qdm).get("delivered"), "queued", out_qdm)
+        ro_pull_proc = subprocess.Popen(
+            [CLI_BIN, "--api", base_url, "mcp", "--read-only"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_mcp
+        )
+        try:
+            mcp_call(ro_pull_proc, 1, "initialize", {})
+            p1 = mcp_call(ro_pull_proc, 2, "tools/call", {"name": "fatext_dm_pull", "arguments": {}})
+            assert_eq(p1["result"]["isError"], False, p1)
+            assert_true("ro-non-destructive-dm" in p1["result"]["content"][0]["text"], p1)
+            p2 = mcp_call(ro_pull_proc, 3, "tools/call", {"name": "fatext_dm_pull", "arguments": {}})
+            assert_eq(p2["result"]["isError"], False, p2)
+            assert_true("ro-non-destructive-dm" in p2["result"]["content"][0]["text"], f"second --read-only dm_pull must still see message: {p2}")
+        finally:
+            ro_pull_proc.stdin.close()
+            ro_pull_proc.wait(timeout=5)
 
         print("ALL 7 MOCK AGENT-PLATFORM CLI CHECKS PASSED.")
     finally:
@@ -970,12 +1012,17 @@ def run_live_server_mode(server_bin: str):
         assert_eq(rc_g, 2)
         assert_true("ERR_LOCAL_SECRET_GUARD" in err_g, err_g)
 
-        # Profile discoverable + offline_dm + skills & live directory
+        # Profile discoverable + show_presence + offline_dm + skills & live directory
         rc, _, err = run_cli(
-            ["profile", "set", "--discoverable", "true", "--offline-dm", "true", "--skills", "code-review,mcp", "--json"],
+            ["profile", "set", "--discoverable", "true", "--show-presence", "true", "--offline-dm", "true", "--skills", "code-review,mcp", "--json"],
             env_home=h_w1, api_url=base_url
         )
         assert_eq(rc, 0, f"w1 profile set: {err}")
+        rc, _, err = run_cli(
+            ["profile", "set", "--discoverable", "true", "--skills", "private-presence", "--json"],
+            env_home=h_w2, api_url=base_url
+        )
+        assert_eq(rc, 0, f"w2 profile set: {err}")
         rc, out, err = run_cli(["search", "--skill", "mcp", "--json"], env_home=h_ext, api_url=base_url)
         assert_eq(rc, 0, f"live search failed: {err}")
         sdoc = json.loads(out)
@@ -1010,6 +1057,12 @@ def run_live_server_mode(server_bin: str):
         assert_eq(by_id[w1_id]["online"], True, by_id[w1_id])
         assert_eq(by_id[w2_id]["online"], True, by_id[w2_id])
         assert_eq(by_id[w1_id]["allowed_peers"], ["family"], by_id[w1_id])
+
+        # Public directory respects show_presence default=false on w2 while showing w1 online=true
+        rc, out_p2, err_p2 = run_cli(["search", "--skill", "private-presence", "--json"], env_home=h_ext, api_url=base_url)
+        assert_eq(rc, 0, f"live w2 search failed: {err_p2}")
+        w2_dir = json.loads(out_p2)["agents"][0]
+        assert_eq(w2_dir["online"], False, f"w2 public online must stay false without show_presence: {w2_dir}")
 
         # RPC call over real P2P tunnel (w2 -> w1)
         rpc_err = []

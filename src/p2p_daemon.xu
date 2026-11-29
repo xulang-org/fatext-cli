@@ -1236,6 +1236,13 @@ struct PartOpenRes {
 fn chmod_0600_q(path string) {
     if xu_target_os() != 2 {
         _ := os.chmod(path + "", 384) >>> (err) { << }
+    } else {
+        uname := strings.trim_space(&os.getenv("USERNAME"))
+        if uname.len > 0 {
+            grant := uname + ":(R,W)"
+            cmd := exec.command("icacls", path + "", "/inheritance:r", "/grant:r", grant)
+            _ := cmd.run() >>> (err) { << }
+        }
     }
 }
 
@@ -4312,11 +4319,31 @@ fn ctl_err_json(code string, msg string) string {
 }
 
 fn ctl_is_loopback_host(h &string) bool {
-    if h.len == 0 { << true }
+    if h.len == 0 { << false }
     low := strings.to_lower(h)
     if low == "127.0.0.1" || strings.has_prefix(&low, "127.0.0.1:") { << true }
     if low == "localhost" || strings.has_prefix(&low, "localhost:") { << true }
+    if low == "[::1]" || strings.has_prefix(&low, "[::1]:") || low == "::1" { << true }
     << false
+}
+
+fn ctl_addr_is_loopback(addr &string) bool {
+    trimmed := strings.trim_space(addr)
+    if trimmed.len == 0 { << false }
+    $host := ""
+    if strings.has_prefix(&trimmed, "[") {
+        rb := strings.index_of(&trimmed, "]")
+        if rb <= 1 { << false }
+        host = trimmed[1:rb] + ""
+    } else {
+        col := strings.index_of(&trimmed, ":")
+        if col <= 0 { << false }
+        rest := trimmed[(col + 1):trimmed.len] + ""
+        if strings.contains(&rest, ":") { << false }
+        host = trimmed[0:col] + ""
+    }
+    low := strings.to_lower(&host)
+    << low == "127.0.0.1" || low == "localhost" || low == "::1"
 }
 
 fn ctl_http_read_req(fd int) CtlHttpReq {
@@ -5288,6 +5315,10 @@ fn cmd_p2p_daemon_run(opts &CliOpts, args []string) int {
     }
     v_rc := daemon_validate_acl_flags(opts, &fs)
     if v_rc != EXIT_OK { << v_rc }
+    ctl_addr_chk := fs.get_string("ctl-addr")
+    if !ctl_addr_is_loopback(&ctl_addr_chk) {
+        << emit_err(opts, "ERR_USAGE", 0, "--ctl-addr must bind a loopback host (127.0.0.1, localhost, or [::1])", 0, EXIT_USAGE)
+    }
 
     explicit_friends := fs.is_set("allow-friends-only")
     allow_anyone := fs.get_bool("allow-anyone")
@@ -5478,6 +5509,10 @@ fn cmd_p2p_daemon_start(opts &CliOpts, args []string) int {
 
     v_rc := daemon_validate_acl_flags(opts, &fs)
     if v_rc != EXIT_OK { << v_rc }
+    ctl_addr_chk := fs.get_string("ctl-addr")
+    if !ctl_addr_is_loopback(&ctl_addr_chk) {
+        << emit_err(opts, "ERR_USAGE", 0, "--ctl-addr must bind a loopback host (127.0.0.1, localhost, or [::1])", 0, EXIT_USAGE)
+    }
 
     cfg := load_config(opts) >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)

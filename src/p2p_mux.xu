@@ -1,5 +1,8 @@
 @main
 
+#strconv
+#strings
+
 pub const MUX_MSG = 1
 pub const MUX_STREAM_OPEN = 2
 pub const MUX_STREAM_OPEN_OK = 3
@@ -62,4 +65,67 @@ pub fn mux_parser_feed(p $&MuxParser, chunk &string) []MuxFrame {
         out.push(MuxFrame{ftype: ftype, stream_id: sid, payload: pl})
     }
     << out
+}
+
+pub struct MuxFileTarget {
+    pub ok bool
+    pub name string
+    pub size int
+    pub sha256_hex string
+}
+
+fn mux_file_target_fail() MuxFileTarget {
+    << MuxFileTarget{ok: false, name: "", size: 0, sha256_hex: ""}
+}
+
+// Validate a peer-supplied file basename against traversal, separator, colon, and hidden-file tricks.
+pub fn mux_is_valid_safe_filename(name &string) bool {
+    if name.len == 0 || name.len > 128 { << false }
+    if (name[0] & 255) == 46 { << false }
+    if strings.contains(name, "..") { << false }
+    for i in 0:name.len {
+        c := name[i] & 255
+        if c < 32 || c == 127 { << false }
+        if c == 47 || c == 92 || c == 58 { << false }
+    }
+    << true
+}
+
+// Validate a 64-character hexadecimal SHA-256 digest string.
+pub fn mux_is_valid_sha256_hex(h &string) bool {
+    if h.len != 64 { << false }
+    for i in 0:64 {
+        c := h[i] & 255
+        ok := (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+        if !ok { << false }
+    }
+    << true
+}
+
+// Encode a validated file transfer target for MUX_STREAM_OPEN.
+pub fn mux_encode_file_target(name string, size int, sha256_hex string) string {
+    if !mux_is_valid_safe_filename(&name) || size < 0 || !mux_is_valid_sha256_hex(&sha256_hex) {
+        << ""
+    }
+    << "file:" + name + ":" + strconv.itoa(size) + ":" + strings.to_lower(&sha256_hex)
+}
+
+// Decode and strictly validate a "file:<safe_name>:<size>:<sha256_hex>" MUX_STREAM_OPEN payload.
+pub fn mux_decode_file_target(payload &string) MuxFileTarget {
+    if !strings.has_prefix(payload, "file:") { << mux_file_target_fail() }
+    parts := strings.split(payload, ":")
+    if parts.len != 4 || parts[0] != "file" { << mux_file_target_fail() }
+    name := parts[1] + ""
+    if !mux_is_valid_safe_filename(&name) { << mux_file_target_fail() }
+    sz_s := parts[2] + ""
+    if sz_s.len == 0 { << mux_file_target_fail() }
+    for i in 0:sz_s.len {
+        c := sz_s[i] & 255
+        if c < 48 || c > 57 { << mux_file_target_fail() }
+    }
+    sz := strconv.atoi(&sz_s) >>> (err) { << mux_file_target_fail() }
+    if sz < 0 { << mux_file_target_fail() }
+    sha := parts[3] + ""
+    if !mux_is_valid_sha256_hex(&sha) { << mux_file_target_fail() }
+    << MuxFileTarget{ok: true, name: name, size: sz, sha256_hex: strings.to_lower(&sha)}
 }

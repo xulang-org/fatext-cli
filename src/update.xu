@@ -53,22 +53,22 @@ fn update_format_size(bytes int) string {
 
 fn term_interactive() bool {
     if xu_target_os() == 2 { << true }
-    info := os.stat("/dev/stdout") or (err) { << false }
+    info := os.stat("/dev/stdout") >>> (err) { << false }
     if info.mode < TERM_CHAR_DEVICE_MIN { << false }
     << info.mode < TERM_CHAR_DEVICE_MAX
 }
 
 fn term_write_raw(data string) bool {
     if xu_target_os() == 2 {
-        $console := os.create("CONOUT$$") or (err) { << false }
-        console.write(data) or (err) {
-            console.close() or (err2) { << true }
+        $console := os.create("CONOUT$$") >>> (err) { << false }
+        console.write(data) >>> (err) {
+            console.close() >>> (err2) { << true }
             << false
         }
-        console.close() or (err) { << true }
+        console.close() >>> (err) { << true }
         << true
     }
-    os_fd_write(1, data) or (err) { << false }
+    os_fd_write(1, data) >>> (err) { << false }
     << true
 }
 
@@ -109,7 +109,7 @@ fn update_progress_end() {
 }
 
 fn update_exists(path string) bool {
-    os.stat(path) or (err) { << false }
+    os.stat(path) >>> (err) { << false }
     << true
 }
 
@@ -139,7 +139,7 @@ fn update_real_path(path &string) string {
             ->
         }
         next := filepath.join([done + "", part])
-        link := os.readlink(next + "") or (err) {
+        link := os.readlink(next + "") >>> (err) {
             done = next + ""
             ->
         }
@@ -221,7 +221,7 @@ fn detect_host_platform() string {
         raw_arch = strings.to_lower(&os.getenv("PROCESSOR_ARCHITECTURE"))
     } else {
         $cmd := exec.command("uname", "-m")
-        raw_arch = strings.to_lower(&strings.trim_space(&(cmd.output() or (err) { << "" })))
+        raw_arch = strings.to_lower(&strings.trim_space(&(cmd.output() >>> (err) { << "" })))
     }
     $arch_part := "x64"
     if raw_arch == "arm64" || raw_arch == "aarch64" {
@@ -249,16 +249,16 @@ fn entry_path(dest &string, name &string) string {
 }
 
 fn write_archive_entry(dest &string, name &string, body &string, directory bool, mode int) int {
-    path := entry_path(dest, name) or >>
+    path := entry_path(dest, name) >>>
     if directory {
-        os.mkdir_all(path) or >>
+        os.mkdir_all(path) >>>
         << 0
     }
     parent := filepath.dir(&path)
-    os.mkdir_all(parent) or >>
-    os.write(path + "", body + "") or >>
+    os.mkdir_all(parent) >>>
+    os.write(path + "", body + "") >>>
     if xu_target_os() != 2 {
-        os.chmod(path, mode & 511) or >>
+        os.chmod(path, mode & 511) >>>
     }
     << 0
 }
@@ -266,10 +266,10 @@ fn write_archive_entry(dest &string, name &string, body &string, directory bool,
 fn extract_archive(data &string, dest &string, is_windows bool) int {
     $total_unpacked := 0
     if is_windows {
-        zip.comment(data) or >>
+        zip.comment(data) >>>
         $reader := zip.new_reader(data)
         for _ in 0:UPDATE_MAX_ENTRIES {
-            entry := reader.next() or (err) {
+            entry := reader.next() >>> (err) {
                 if err.msg() == "EOF" { << 0 }
                 >> err
             }
@@ -279,7 +279,7 @@ fn extract_archive(data &string, dest &string, is_windows bool) int {
             }
             name := entry.name + ""
             directory := strings.has_suffix(&name, "/")
-            write_archive_entry(dest, &name, &entry.body, directory, 420) or >>
+            write_archive_entry(dest, &name, &entry.body, directory, 420) >>>
         }
         >> errors.new("too many ZIP entries")
     }
@@ -292,13 +292,13 @@ fn extract_archive(data &string, dest &string, is_windows bool) int {
         >> errors.new("gzip archive uncompressed size exceeds limit")
     }
     $compressed := gzip.new_reader(data + "")
-    plain := compressed.read_all() or >>
+    plain := compressed.read_all() >>>
     if plain.len > UPDATE_MAX_UNPACKED_BYTES {
         >> errors.new("archive uncompressed size exceeds limit")
     }
     $reader := tar.new_reader(&plain)
     for _ in 0:UPDATE_MAX_ENTRIES {
-        entry := reader.next() or (err) {
+        entry := reader.next() >>> (err) {
             if err.msg() == "EOF" { << 0 }
             >> err
         }
@@ -309,7 +309,7 @@ fn extract_archive(data &string, dest &string, is_windows bool) int {
         if total_unpacked > UPDATE_MAX_UNPACKED_BYTES {
             >> errors.new("archive unpacked size exceeds limit")
         }
-        write_archive_entry(dest, &entry.name, &entry.body, entry.typeflag == tar.TYPE_DIR, entry.mode) or >>
+        write_archive_entry(dest, &entry.name, &entry.body, entry.typeflag == tar.TYPE_DIR, entry.mode) >>>
     }
     >> errors.new("too many tar entries")
 }
@@ -319,7 +319,7 @@ fn find_extracted_binary(dest &string, bin_name &string) string {
     if update_exists(direct + "") && !os.is_dir(direct + "") {
         << direct
     }
-    entries := os.entries(dest + "") or (err) {
+    entries := os.entries(dest + "") >>> (err) {
         >> errors.new("cannot inspect extracted package: " + err.msg())
     }
     for i in 0:entries.len {
@@ -334,7 +334,7 @@ fn find_extracted_binary(dest &string, bin_name &string) string {
 
 fn verify_candidate_binary_version(bin_path &string, expected_version &string) int {
     $cmd := exec.command(bin_path + "", "--version")
-    out := cmd.output() or (err) {
+    out := cmd.output() >>> (err) {
         >> errors.new("downloaded binary failed '--version' check: " + err.msg())
     }
     trimmed := strings.trim_space(&out)
@@ -349,7 +349,7 @@ fn verify_candidate_binary_version(bin_path &string, expected_version &string) i
         end += 1
     }
     raw_ver := trimmed[prefix.len:end] + ""
-    got := validate_release_semver(&raw_ver) or >>
+    got := validate_release_semver(&raw_ver) >>>
     if got != expected_version + "" {
         >> errors.new("downloaded binary version '" + got + "' != expected '" + expected_version + "'")
     }
@@ -379,7 +379,7 @@ fn update_http_get_raw(raw_url string, timeout_ns int, show_progress bool) Downl
     }
     extra := "User-Agent: fatext-cli/" + CLI_VERSION + "\r\n"
     empty := ""
-    resp := cl.do_extra("GET", raw_url, extra, &empty) or (err) {
+    resp := cl.do_extra("GET", raw_url, extra, &empty) >>> (err) {
         if show_progress { update_progress_end() }
         >> err
     }
@@ -487,11 +487,11 @@ fn verify_and_download_archive(
     }
 
     // 2. Fetch SHA256SUMS + SHA256SUMS.sig and verify RSA-PSS signature
-    sums_res := update_http_get_raw(dl_base + "/SHA256SUMS", timeout_ns, false) or >>
+    sums_res := update_http_get_raw(dl_base + "/SHA256SUMS", timeout_ns, false) >>>
     if sums_res.status != 200 {
         >> errors.new("failed to fetch SHA256SUMS (HTTP " + strconv.itoa(sums_res.status) + ")")
     }
-    sig_res := update_http_get_raw(dl_base + "/SHA256SUMS.sig", timeout_ns, false) or >>
+    sig_res := update_http_get_raw(dl_base + "/SHA256SUMS.sig", timeout_ns, false) >>>
     if sig_res.status != 200 {
         >> errors.new("failed to fetch SHA256SUMS.sig (HTTP " + strconv.itoa(sig_res.status) + ")")
     }
@@ -506,13 +506,13 @@ fn verify_and_download_archive(
     } else {
         println("fatext update: downloading " + dl_base + "/" + asset + "...")
     }
-    $pkg_res := update_http_get_raw(dl_base + "/" + asset, timeout_ns, show_progress) or >>
+    $pkg_res := update_http_get_raw(dl_base + "/" + asset, timeout_ns, show_progress) >>>
     if pkg_res.status == 404 && !req_explicit_ver {
         asset = "fatext-" + platform + ext
         if show_progress {
             println("fatext update: downloading " + dl_base + "/" + asset + "...")
         }
-        pkg_res = update_http_get_raw(dl_base + "/" + asset, timeout_ns, show_progress) or >>
+        pkg_res = update_http_get_raw(dl_base + "/" + asset, timeout_ns, show_progress) >>>
     }
     if pkg_res.status != 200 {
         >> errors.new("failed to download " + asset + " (HTTP " + strconv.itoa(pkg_res.status) + ")")
@@ -532,11 +532,11 @@ fn verify_and_download_archive(
 }
 
 fn try_remove_file(path string) {
-    os.remove(path) or (err) { << }
+    os.remove(path) >>> (err) { << }
 }
 
 fn try_rename_file(src string, dst string) {
-    os.rename(src, dst) or (err) { << }
+    os.rename(src, dst) >>> (err) { << }
 }
 
 fn install_extracted_binary(extracted_bin &string, target_path &string) int {
@@ -547,10 +547,10 @@ fn install_extracted_binary(extracted_bin &string, target_path &string) int {
         }
         $had_old := false
         if update_exists(target_path + "") {
-            os.rename(target_path + "", backup + "") or >>
+            os.rename(target_path + "", backup + "") >>>
             had_old = true
         }
-        os.rename(extracted_bin + "", target_path + "") or (err) {
+        os.rename(extracted_bin + "", target_path + "") >>> (err) {
             if had_old {
                 try_rename_file(backup + "", target_path + "")
             }
@@ -558,12 +558,12 @@ fn install_extracted_binary(extracted_bin &string, target_path &string) int {
         }
         << 0
     }
-    os.rename(extracted_bin + "", target_path + "") or >>
+    os.rename(extracted_bin + "", target_path + "") >>>
     << 0
 }
 
 fn update_cleanup_dir(path &string) {
-    os.remove_all(path + "") or (err) { << }
+    os.remove_all(path + "") >>> (err) { << }
 }
 
 fn stage_and_replace_binary(
@@ -574,33 +574,33 @@ fn stage_and_replace_binary(
     bin_name &string
 ) int {
     target_dir := filepath.dir(target_path)
-    os.mkdir_all(target_dir + "") or >>
-    stage := os.mkdir_temp(target_dir + "", ".fatext-update-") or >>
+    os.mkdir_all(target_dir + "") >>>
+    stage := os.mkdir_temp(target_dir + "", ".fatext-update-") >>>
     pkg_dir := stage + "/pkg"
-    os.mkdir_all(pkg_dir + "") or (err) {
+    os.mkdir_all(pkg_dir + "") >>> (err) {
         update_cleanup_dir(&stage)
         >> err
     }
 
-    extract_archive(archive_data, &pkg_dir, is_windows) or (err) {
+    extract_archive(archive_data, &pkg_dir, is_windows) >>> (err) {
         update_cleanup_dir(&stage)
         >> err
     }
-    extracted_bin := find_extracted_binary(&pkg_dir, bin_name) or (err) {
+    extracted_bin := find_extracted_binary(&pkg_dir, bin_name) >>> (err) {
         update_cleanup_dir(&stage)
         >> err
     }
     if !is_windows {
-        os.chmod(extracted_bin + "", 493) or (err) {
+        os.chmod(extracted_bin + "", 493) >>> (err) {
             update_cleanup_dir(&stage)
             >> err
         }
     }
-    verify_candidate_binary_version(&extracted_bin, target_version) or (err) {
+    verify_candidate_binary_version(&extracted_bin, target_version) >>> (err) {
         update_cleanup_dir(&stage)
         >> err
     }
-    install_extracted_binary(&extracted_bin, target_path) or (err) {
+    install_extracted_binary(&extracted_bin, target_path) >>> (err) {
         update_cleanup_dir(&stage)
         >> err
     }
@@ -673,7 +673,7 @@ pub fn cmd_update(opts &CliOpts, args []string) int {
 
     $explicit_ver := req_version.len > 0
     if explicit_ver {
-        req_version = validate_release_semver(&req_version) or (err) {
+        req_version = validate_release_semver(&req_version) >>> (err) {
             << emit_err(opts, "ERR_USAGE", 0, err.msg(), 0, EXIT_USAGE)
         }
     }
@@ -692,7 +692,7 @@ pub fn cmd_update(opts &CliOpts, args []string) int {
 
     $target_path := ""
     if req_prefix.len > 0 {
-        prefix_abs := update_real_path(&req_prefix) or (err) {
+        prefix_abs := update_real_path(&req_prefix) >>> (err) {
             << emit_err(opts, "ERR_ERR", 0, err.msg(), 0, EXIT_ERR)
         }
         target_path = prefix_abs + "/" + bin_name
@@ -701,10 +701,10 @@ pub fn cmd_update(opts &CliOpts, args []string) int {
         if argv.len == 0 {
             << emit_err(opts, "ERR_ERR", 0, "cannot determine executable path", 0, EXIT_ERR)
         }
-        exe_looked := exec.look_path(argv[0] + "") or (err) {
+        exe_looked := exec.look_path(argv[0] + "") >>> (err) {
             << emit_err(opts, "ERR_ERR", 0, "cannot locate executable: " + err.msg(), 0, EXIT_ERR)
         }
-        target_path = update_real_path(&exe_looked) or (err) {
+        target_path = update_real_path(&exe_looked) >>> (err) {
             << emit_err(opts, "ERR_ERR", 0, err.msg(), 0, EXIT_ERR)
         }
     }
@@ -731,7 +731,7 @@ pub fn cmd_update(opts &CliOpts, args []string) int {
             << emit_err(opts, disc.err_code, disc.http_status, disc.err_msg, 0, ec)
         }
         min_v = disc.min_version + ""
-        target_version = validate_release_semver(&disc.latest_version) or (err) {
+        target_version = validate_release_semver(&disc.latest_version) >>> (err) {
             << emit_err(opts, "ERR_ERR", 0, err.msg(), 0, EXIT_ERR)
         }
     }
@@ -776,7 +776,7 @@ pub fn cmd_update(opts &CliOpts, args []string) int {
     $archive_data := ""
     $verified := false
     if archive_path.len > 0 {
-        info := os.stat(archive_path + "") or (err) {
+        info := os.stat(archive_path + "") >>> (err) {
             << emit_err(opts, "ERR_NOT_FOUND", 0, "cannot read archive '" + archive_path + "': " + err.msg(), 0, EXIT_NOT_FOUND)
         }
         if info.is_dir {
@@ -788,13 +788,13 @@ pub fn cmd_update(opts &CliOpts, args []string) int {
         if !opts.json_mode {
             println("fatext update: reading " + archive_path + "...")
         }
-        archive_data = os.read(archive_path + "") or (err) {
+        archive_data = os.read(archive_path + "") >>> (err) {
             << emit_err(opts, "ERR_NOT_FOUND", 0, "cannot read archive '" + archive_path + "': " + err.msg(), 0, EXIT_NOT_FOUND)
         }
     } else {
         archive_data = verify_and_download_archive(
             &eff_api, opts.timeout_sec, &target_version, &platform, &ext, explicit_ver, !opts.json_mode
-        ) or (err) {
+        ) >>> (err) {
             msg := err.msg()
             if strings.has_prefix(&msg, "CRYPTO_VERIFY_FAILED:") || strings.contains(&msg, "ftx_fatextoffice") {
                 << emit_err(opts, "ERR_CRYPTO", 0, msg, 0, EXIT_CRYPTO)
@@ -807,7 +807,7 @@ pub fn cmd_update(opts &CliOpts, args []string) int {
         verified = true
     }
 
-    stage_and_replace_binary(&archive_data, &target_path, &target_version, is_windows, &bin_name) or (err) {
+    stage_and_replace_binary(&archive_data, &target_path, &target_version, is_windows, &bin_name) >>> (err) {
         << emit_err(opts, "ERR_ERR", 0, err.msg(), 0, EXIT_ERR)
     }
 

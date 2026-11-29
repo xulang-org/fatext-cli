@@ -15,12 +15,12 @@ pub struct CliScopeRes {
 }
 
 pub fn cli_valid_scope(s string) bool {
-    << s == "dm" || s == "mail" || s == "profile" || s == "pub" ||
+    << s == "dm" || s == "mail" || s == "p2p" || s == "profile" || s == "pub" ||
         s == "room" || s == "rotate" || s == "social" || s == "stream"
 }
 
 pub fn cli_all_scopes() []string {
-    << ["dm", "mail", "profile", "pub", "room", "rotate", "social", "stream"]
+    << ["dm", "mail", "p2p", "profile", "pub", "room", "rotate", "social", "stream"]
 }
 
 pub fn normalize_cli_scopes(csv_in &string) CliScopeRes {
@@ -153,18 +153,18 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         if !sr.ok { << emit_err(opts, "ERR_USAGE", 0, "invalid scopes: " + scopes_in, 0, EXIT_USAGE) }
         ttl := parse_ttl_seconds(&ttl_s)
         if ttl < 0 { << emit_err(opts, "ERR_USAGE", 0, "invalid ttl: " + ttl_s, 0, EXIT_USAGE) }
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         iat := time.now_time().unix()
         $exp := 0
         if ttl > 0 { exp = iat + ttl }
-        ul := new_ulid() or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        ul := new_ulid() >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
         cid := "cred_" + ul
         canon_pl := cli_canon_enrollment(suffix + "", cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
-        csig := sign_pss_message(&priv, &canon_pl) or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        csig := sign_pss_message(&priv, &canon_pl) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
         voucher := "{\"payload\":" + canon_pl + ",\"controller_sig\":" + json.quote(&csig) + "}\n"
         if out_path.len > 0 {
-            write_atomic_mode(out_path + "", &voucher, 384) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+            write_atomic_mode(out_path + "", &voucher, 384) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
             if opts.json_mode {
                 $sfx_part := ""
                 if suffix.len > 0 {
@@ -186,8 +186,8 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
     }
 
     if sub == "agents" {
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         empty := ""
         r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "GET", "/v1/ctl/agents", &empty, "")
         if !r.ok { << handle_api_fail(opts, &r) }
@@ -214,7 +214,54 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             if nm_s.len > 0 { nm_part = " name=" + json.quote(&nm_s) }
             $lb_part := ""
             if lb_s.len > 0 { lb_part = " label=" + json.quote(&lb_s) }
-            println(aid_s + nm_part + lb_part + " status=" + ast_s + "/" + ost_s + " scopes=" + scs_s)
+            $onl_part := ""
+            if ldoc.has(el, "online") {
+                on := ldoc.get(el, "online")
+                if ldoc.is_bool(on) {
+                    $onl_s := "false"
+                    if json_bool_or(&ldoc, on, false) { onl_s = "true" }
+                    if ldoc.has(el, "online_sse") {
+                        onl_part = " online=" + onl_s + "(" + strconv.itoa(json_int_or(&ldoc, ldoc.get(el, "online_sse"), 0)) + ")"
+                    } else {
+                        onl_part = " online=" + onl_s
+                    }
+                } else {
+                    onl_cnt := json_int_or(&ldoc, on, 0)
+                    if onl_cnt > 0 {
+                        onl_part = " online=true(" + strconv.itoa(onl_cnt) + ")"
+                    } else {
+                        onl_part = " online=false"
+                    }
+                }
+            } else if ldoc.has(el, "online_sse") {
+                onl_cnt := json_int_or(&ldoc, ldoc.get(el, "online_sse"), 0)
+                if onl_cnt > 0 {
+                    onl_part = " online=true(" + strconv.itoa(onl_cnt) + ")"
+                } else {
+                    onl_part = " online=false"
+                }
+            }
+            $lsa_part := ""
+            if ldoc.has(el, "last_seen_at") && !ldoc.is_null(ldoc.get(el, "last_seen_at")) {
+                ln := ldoc.get(el, "last_seen_at")
+                if ldoc.is_string(ln) {
+                    lsa_s := json_str_or(&ldoc, ln, "")
+                    if lsa_s.len > 0 { lsa_part = " last_seen_at=" + lsa_s }
+                } else {
+                    lsa_part = " last_seen_at=" + strconv.itoa(json_int_or(&ldoc, ln, 0))
+                }
+            }
+            $dmp_part := ""
+            if ldoc.has(el, "dm_policy") && !ldoc.is_null(ldoc.get(el, "dm_policy")) {
+                dmp_s := json_str_or(&ldoc, ldoc.get(el, "dm_policy"), "")
+                if dmp_s.len > 0 { dmp_part = " dm_policy=" + dmp_s }
+            }
+            $ap_part := ""
+            if ldoc.has(el, "allowed_peers") && !ldoc.is_null(ldoc.get(el, "allowed_peers")) {
+                ap_s := json_encode_or(&ldoc, ldoc.get(el, "allowed_peers"), "[]")
+                ap_part = " allowed_peers=" + ap_s
+            }
+            println(aid_s + nm_part + lb_part + " status=" + ast_s + "/" + ost_s + onl_part + lsa_part + dmp_part + ap_part + " scopes=" + scs_s)
         }
         << EXIT_OK
     }
@@ -240,8 +287,8 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         if !sr.ok { << emit_err(opts, "ERR_USAGE", 0, "invalid scopes: " + scopes_in, 0, EXIT_USAGE) }
         ttl := parse_ttl_seconds(&ttl_s)
         if ttl < 0 { << emit_err(opts, "ERR_USAGE", 0, "invalid ttl: " + ttl_s, 0, EXIT_USAGE) }
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
 
         afk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, aid + "")
         if !afk.ok { << emit_err(opts, afk.err_code + "", 0, afk.err_msg + "", 0, afk.exit_code) }
@@ -249,14 +296,14 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         iat := time.now_time().unix()
         $exp := 0
         if ttl > 0 { exp = iat + ttl }
-        ul := new_ulid() or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        ul := new_ulid() >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
         cid := "cred_" + ul
         canon_cert := cli_canon_agent_cert(aid + "", afk.key_version, afp + "", cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
-        csig := sign_pss_message(&priv, &canon_cert) or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        csig := sign_pss_message(&priv, &canon_cert) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
 
         $body := "{\"payload\":" + canon_cert + ",\"controller_sig\":" + json.quote(&csig)
         if proof_path.len > 0 {
-            praw := os.read(proof_path + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+            praw := os.read(proof_path + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
             body = body + ",\"adoption_proof\":" + strings.trim_space(&praw)
         }
         body = body + "}"
@@ -277,8 +324,8 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         aid := pos[0] + ""
         if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
         reason := fs.get_string("reason")
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         body := "{\"reason\":" + json.quote(&reason) + "}"
         r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/ctl/agents/" + aid + "/suspend", &body, "")
         if !r.ok { << handle_api_fail(opts, &r) }
@@ -289,8 +336,8 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
     if sub == "resume" {
         if rest.len < 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl resume <agent_id>", 0, EXIT_USAGE) }
         aid := rest[0] + ""
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         body := "{}"
         r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/ctl/agents/" + aid + "/resume", &body, "")
         if !r.ok { << handle_api_fail(opts, &r) }
@@ -314,8 +361,8 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         reason := fs.get_string("reason")
         confirm := fs.get_bool("confirm")
         if !confirm { << emit_err(opts, "ERR_CONFIRM_REQUIRED", 0, "permanent revocation requires --confirm", 0, EXIT_USAGE) }
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         $succ_json := "null"
         if succ.len > 0 { succ_json = json.quote(&succ) }
         body := "{\"successor_id\":" + succ_json + ",\"reason\":" + json.quote(&reason) + "}"
@@ -328,20 +375,24 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
     if sub == "policy" {
         $fs := flag.new_set("ctl policy")
         fs.define_string("name", "", "agent display name")
-        fs.define_string("dm-policy", "", "DM policy")
+        fs.define_string("dm-policy", "", "DM policy (all|friends|family|controller|none)")
         fs.define_string("accept-email", "", "accept email (true|false)")
+        fs.define_string("allowed-peers", "", "comma-separated allowed P2P peers (controller|family|ftx_... or clear)")
         fs.define_bool("clear-webhook", false, "clear webhook URL")
-        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy ...] [--accept-email true|false] [--clear-webhook]")
+        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy all|friends|family|controller|none] [--accept-email true|false] [--allowed-peers csv|clear] [--clear-webhook]")
         if pr == FLAG_HELP { << EXIT_OK }
         if pr != FLAG_OK { << EXIT_USAGE }
         pos := fs.args()
-        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy ...] [--accept-email true|false] [--clear-webhook]", 0, EXIT_USAGE) }
+        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy all|friends|family|controller|none] [--accept-email true|false] [--allowed-peers csv|clear] [--clear-webhook]", 0, EXIT_USAGE) }
         aid := pos[0] + ""
         if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
         has_name := fs.is_set("name")
         aname := fs.get_string("name")
         has_dmp := fs.is_set("dm-policy")
         dmp := fs.get_string("dm-policy")
+        if has_dmp && dmp != "all" && dmp != "friends" && dmp != "family" && dmp != "controller" && dmp != "none" {
+            << emit_err(opts, "ERR_USAGE", 0, "--dm-policy must be all, friends, family, controller, or none", 0, EXIT_USAGE)
+        }
         has_ae := fs.is_set("accept-email")
         $ae := false
         if has_ae {
@@ -350,9 +401,39 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             if pb < 0 { << emit_err(opts, "ERR_USAGE", 0, "--accept-email must be true or false", 0, EXIT_USAGE) }
             ae = (pb == 1)
         }
+        has_ap := fs.is_set("allowed-peers")
+        $ap_json := ""
+        if has_ap {
+            ap_raw := strings.trim_space(&fs.get_string("allowed-peers"))
+            if ap_raw == "clear" || ap_raw.len == 0 {
+                ap_json = "[]"
+            } else {
+                ap_parts := strings.split(&ap_raw, ",")
+                $ap_seen := []string{}
+                $ap_qs := []string{}
+                for j in 0:ap_parts.len {
+                    pv := strings.trim_space(&ap_parts[j])
+                    if pv != "controller" && pv != "family" && !is_valid_agent_id(pv + "") {
+                        << emit_err(opts, "ERR_USAGE", 0, "invalid --allowed-peers entry (must be controller, family, or agent_id): " + pv, 0, EXIT_USAGE)
+                    }
+                    $dup := false
+                    for k in 0:ap_seen.len {
+                        if ap_seen[k] == pv {
+                            dup = true
+                            <-
+                        }
+                    }
+                    if !dup {
+                        ap_seen.push(pv)
+                        ap_qs.push(json.quote(&pv))
+                    }
+                }
+                ap_json = "[" + join_ref(&ap_qs, ",") + "]"
+            }
+        }
         clear_wh := fs.get_bool("clear-webhook")
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         $parts := []string{}
         if has_name { parts.push("\"name\":" + json.quote(&aname)) }
         if has_dmp { parts.push("\"dm_policy\":" + json.quote(&dmp)) }
@@ -361,6 +442,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             if ae { ae_s = "true" }
             parts.push("\"accept_email\":" + ae_s)
         }
+        if has_ap { parts.push("\"allowed_peers\":" + ap_json) }
         if clear_wh { parts.push("\"clear_webhook\":true") }
         body := "{" + join_ref(&parts, ",") + "}"
         r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "PUT", "/v1/ctl/agents/" + aid + "/policy", &body, "")
@@ -392,16 +474,16 @@ pub fn cmd_claim_proof(opts &CliOpts, args []string) int {
     if !is_valid_root_agent_id(cid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid controller_id", 0, EXIT_USAGE) }
     out_path := fs.get_string("out")
 
-    cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-    priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-    pub_pem := encode_spki_public_pem(&priv.public) or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+    cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+    priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+    pub_pem := encode_spki_public_pem(&priv.public) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
     fp := pubkey_fingerprint(&pub_pem)
     ts := time.now_time().unix()
     pl := cli_canon_adoption(cfg.agent_id + "", fp + "", cid + "", ts)
-    asig := sign_pss_message(&priv, &pl) or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+    asig := sign_pss_message(&priv, &pl) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
     proof := "{\"payload\":" + pl + ",\"agent_sig\":" + json.quote(&asig) + "}\n"
     if out_path.len > 0 {
-        write_atomic_mode(out_path + "", &proof, 384) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        write_atomic_mode(out_path + "", &proof, 384) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         if opts.json_mode {
             println("{\"ok\":true,\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"controller_id\":" + json.quote(&cid) + ",\"out\":" + json.quote(&out_path) + "}")
         } else {
@@ -459,7 +541,7 @@ pub fn cli_verify_agent_rotations(cdoc &json.Doc, cid string, cur_ver int, cur_p
         old_pem := json_str_or(cdoc, cdoc.get(el, "public_key_pem"), "")
         vu := json_int_or(cdoc, cdoc.get(el, "valid_until"), 0)
         next_pem := cli_find_key_for_ver(cdoc, ver + 1, cur_ver, cur_pem)
-        old_pk := decode_spki_public_pem(&old_pem) or (err) {
+        old_pk := decode_spki_public_pem(&old_pem) >>> (err) {
             errs.push("invalid historical key v" + strconv.itoa(ver))
             ->
         }
@@ -467,7 +549,7 @@ pub fn cli_verify_agent_rotations(cdoc &json.Doc, cid string, cur_ver int, cur_p
             errs.push("missing next key in chain v" + strconv.itoa(ver + 1))
             ->
         }
-        next_pk := decode_spki_public_pem(&next_pem) or (err) {
+        next_pk := decode_spki_public_pem(&next_pem) >>> (err) {
             errs.push("invalid next key v" + strconv.itoa(ver + 1))
             ->
         }
@@ -486,7 +568,7 @@ pub fn cli_verify_agent_rotations(cdoc &json.Doc, cid string, cur_ver int, cur_p
 }
 
 fn cli_verify_pem_sig(pem &string, msg &string, sig string) bool {
-    pk := decode_spki_public_pem(pem) or (err) { << false }
+    pk := decode_spki_public_pem(pem) >>> (err) { << false }
     << verify_pss_message(&pk, msg, sig)
 }
 

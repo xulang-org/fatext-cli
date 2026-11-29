@@ -7,7 +7,7 @@ on:
     branches: [main, dev]
 
 env:
-  XU_VERSION: v0.14.3
+  XU_VERSION: v0.16.1
 
 jobs:
   version-check:
@@ -103,6 +103,10 @@ jobs:
       - name: Run P2P reliability and NAT traversal tests
         if: matrix.run_tests
         run: python3 scripts/test_p2p.py
+
+      - name: Run agent-platform CLI tests (MCP, doctor, secret guard, inbox, RPC, file transfer)
+        if: matrix.run_tests
+        run: python3 scripts/test_agent_cli.py
 
   server-integration:
     needs: version-check

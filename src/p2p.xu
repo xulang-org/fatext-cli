@@ -12,12 +12,19 @@
 #strings
 #time
 
+const BUS_JOIN = 1
+const BUS_LEAVE = 2
+const BUS_INBOUND = 3
+const BUS_HUB_SEND = 4
+const P2P_ACL_CACHE_TTL_SEC = 300
+const P2P_ACL_CACHE_MAX = 512
+
 fn p2p_stdin_line_reader(line_ch chan string, eof_ch chan int) {
     $buf := ""
     while true {
-        rdy := os.fd_wait_read(0, 50000000) or (err) { <- }
+        rdy := os.fd_wait_read(0, 50000000) >>> (err) { <- }
         if rdy == 0 { -> }
-        chunk := os.fd_read(0, 4096) or (err) { <- }
+        chunk := os.fd_read(0, 4096) >>> (err) { <- }
         if chunk.len == 0 { <- }
         buf = buf + chunk
         while true {
@@ -72,11 +79,6 @@ fn star_guard_acquire(ch chan StarGuardMsg) bool {
 fn star_guard_release(ch chan StarGuardMsg) {
     ch <- StarGuardMsg{acquire: false, reply_ch: chan bool{cap: 1}}
 }
-
-const BUS_JOIN = 1
-const BUS_LEAVE = 2
-const BUS_INBOUND = 3
-const BUS_HUB_SEND = 4
 
 struct BusPeer {
     agent_id string
@@ -471,7 +473,7 @@ pub fn p2p_punch_and_session(
     if !stdio_mode && tcp_fd < 0 && lfd_in >= 0 {
         $aborted_pre := false
         while tcp_fd < 0 && !aborted_pre {
-            ev_a := os.socket_wait(lfd_in, 1, -1) or (err) {
+            ev_a := os.socket_wait(lfd_in, 1, -1) >>> (err) {
                 aborted_pre = true
                 <-
             }
@@ -529,12 +531,12 @@ pub fn p2p_punch_and_session(
                 if !stdin_eof {
                     $reads := 0
                     while reads < 8 && p2p_tr_tx_pending(&tr) < 64 {
-                        rdy := os.fd_wait_read(0, -1) or (err) {
+                        rdy := os.fd_wait_read(0, -1) >>> (err) {
                             stdin_eof = true
                             <-
                         }
                         if rdy == 0 { <- }
-                        raw_in := os.fd_read(0, 8192) or (err) {
+                        raw_in := os.fd_read(0, 8192) >>> (err) {
                             stdin_eof = true
                             <-
                         }
@@ -597,12 +599,12 @@ pub fn p2p_punch_and_session(
             if !tcp_eof_seen {
                 $reads := 0
                 while reads < 8 && p2p_tr_tx_pending(&tr) < 64 {
-                    ev_m := os.socket_wait(tcp_fd, 1, -1) or (err) {
+                    ev_m := os.socket_wait(tcp_fd, 1, -1) >>> (err) {
                         tcp_eof_seen = true
                         <-
                     }
                     if (ev_m & 13) == 0 { <- }
-                    chunk := net.conn_read(tcp_fd, 4096) or (err) {
+                    chunk := net.conn_read(tcp_fd, 4096) >>> (err) {
                         tcp_eof_seen = true
                         <-
                     }
@@ -628,7 +630,7 @@ pub fn p2p_punch_and_session(
 
             rx := p2p_tr_take_rx($&tr)
             if rx.len > 0 {
-                _ := net.conn_write(tcp_fd, &rx) or (err) { <- }
+                _ := net.conn_write(tcp_fd, &rx) >>> (err) { <- }
             }
             if tr.remote_fin && !was_remote_fin {
                 was_remote_fin = true
@@ -672,12 +674,234 @@ fn p2p_star_worker(
     p2p_star_forward_worker(opts, sock_in, ciph, sess + "", from_id + "", cands, relay_url + "", agent_id + "", priv_pem + "", rport, guard_ch)
 }
 
+pub struct P2PAclEntry {
+    pub agent_id string
+    pub ok bool
+    pub status string
+    pub root_id string
+    pub has_ctrl bool
+    pub fetched_at int
+    pub net_err bool
+}
+
+pub struct P2PAclCache {
+    pub entries []P2PAclEntry
+}
+
+pub fn make_p2p_acl_cache() P2PAclCache {
+    << P2PAclCache{entries: []P2PAclEntry{}}
+}
+
+fn p2p_acl_clone_entry(ent &P2PAclEntry) P2PAclEntry {
+    << P2PAclEntry{
+        agent_id: ent.agent_id + "",
+        ok: ent.ok,
+        status: ent.status + "",
+        root_id: ent.root_id + "",
+        has_ctrl: ent.has_ctrl,
+        fetched_at: ent.fetched_at,
+        net_err: ent.net_err
+    }
+}
+
+fn p2p_acl_cache_put(cache $&P2PAclCache, ent P2PAclEntry) P2PAclEntry {
+    out := p2p_acl_clone_entry(&ent)
+    for i in 0:cache.entries.len {
+        if cache.entries[i].agent_id == ent.agent_id {
+            cache.entries[i] = ent
+            << out
+        }
+    }
+    if cache.entries.len >= P2P_ACL_CACHE_MAX {
+        $next := []P2PAclEntry{}
+        for i in 1:cache.entries.len {
+            next.push(cache.entries[i])
+        }
+        cache.entries = next
+    }
+    cache.entries.push(ent)
+    << out
+}
+
+fn p2p_acl_err_entry(agent_id string, status string, now int, net_err bool) P2PAclEntry {
+    << P2PAclEntry{
+        agent_id: agent_id + "",
+        ok: false,
+        status: status + "",
+        root_id: "",
+        has_ctrl: false,
+        fetched_at: now,
+        net_err: net_err
+    }
+}
+
+fn p2p_resolve_identity_cached(api_base string, timeout_sec int, agent_id string, now int, cache $&P2PAclCache) P2PAclEntry {
+    for i in 0:cache.entries.len {
+        if cache.entries[i].agent_id == agent_id && (now - cache.entries[i].fetched_at) < P2P_ACL_CACHE_TTL_SEC {
+            << cache.entries[i]
+        }
+    }
+
+    fk := fetch_agent_key(api_base + "", timeout_sec, agent_id + "")
+    if !fk.ok {
+        if fk.exit_code == EXIT_NET {
+            << p2p_acl_err_entry(agent_id + "", "net_err", now, true)
+        }
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", fk.err_code + "", now, false))
+    }
+    if !fk.self_sig_valid || fk.status != "active" {
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", fk.status + "", now, false))
+    }
+    doc := json.parse(&fk.raw_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", "invalid_json", now, false))
+    }
+    $rot_errs := []string{}
+    cli_verify_agent_rotations(&doc, agent_id + "", fk.key_version, &fk.pub_pem, $&rot_errs)
+    if rot_errs.len > 0 {
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", "bad_rotation_chain", now, false))
+    }
+
+    rt := doc.root()
+    if !doc.has(rt, "ownership") || doc.is_null(doc.get(rt, "ownership")) {
+        ent := P2PAclEntry{
+            agent_id: agent_id + "",
+            ok: true,
+            status: "active",
+            root_id: agent_id + "",
+            has_ctrl: false,
+            fetched_at: now,
+            net_err: false
+        }
+        << p2p_acl_cache_put(cache, ent)
+    }
+
+    on := doc.get(rt, "ownership")
+    if !doc.is_dict(on) {
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", "invalid_ownership", now, false))
+    }
+    ost := json_has_str(&doc, on, "status", "")
+    if ost != "active" {
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", "ownership_" + ost, now, false))
+    }
+    ctrl_id := json_has_str(&doc, on, "controller_id", "")
+    if !is_valid_root_agent_id(ctrl_id + "") {
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", "invalid_controller_id", now, false))
+    }
+
+    cfk := fetch_agent_key(api_base + "", timeout_sec, ctrl_id + "")
+    if !cfk.ok {
+        if cfk.exit_code == EXIT_NET {
+            << p2p_acl_err_entry(agent_id + "", "controller_net_err", now, true)
+        }
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", "controller_fetch_failed", now, false))
+    }
+    if !cfk.self_sig_valid {
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", "controller_bad_self_sig", now, false))
+    }
+    cdoc := json.parse(&cfk.raw_json)
+    if !cdoc.ok() || !cdoc.is_dict(cdoc.root()) {
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", "invalid_controller_json", now, false))
+    }
+    berr := cli_verify_controller_binding_for_doc(agent_id + "", &fk, &doc, ctrl_id + "", &cfk, &cdoc)
+    if berr.len > 0 {
+        << p2p_acl_cache_put(cache, p2p_acl_err_entry(agent_id + "", berr, now, false))
+    }
+
+    ent := P2PAclEntry{
+        agent_id: agent_id + "",
+        ok: true,
+        status: "active",
+        root_id: ctrl_id + "",
+        has_ctrl: true,
+        fetched_at: now,
+        net_err: false
+    }
+    << p2p_acl_cache_put(cache, ent)
+}
+
+// Verify peer /k/{peer}.json identity, ownership status, and controller/family ACL relationship.
+pub fn p2p_check_acl_peer(
+    api_base string,
+    timeout_sec int,
+    self_id string,
+    peer_id string,
+    acl_mode string,
+    cache $&P2PAclCache
+) bool {
+    if !is_valid_agent_id(self_id + "") || !is_valid_agent_id(peer_id + "") {
+        << false
+    }
+    now := time.now_time().unix()
+    self_ent := p2p_resolve_identity_cached(api_base + "", timeout_sec, self_id + "", now, cache)
+    if !self_ent.ok { << false }
+    peer_ent := p2p_resolve_identity_cached(api_base + "", timeout_sec, peer_id + "", now, cache)
+    if !peer_ent.ok { << false }
+
+    if acl_mode == "family" {
+        << self_ent.root_id.len > 0 && self_ent.root_id == peer_ent.root_id
+    }
+    if acl_mode == "controller" {
+        if !self_ent.has_ctrl && peer_ent.has_ctrl && peer_ent.root_id == self_id {
+            << true
+        }
+        if self_ent.has_ctrl && !peer_ent.has_ctrl && self_ent.root_id == peer_id {
+            << true
+        }
+        << false
+    }
+    << false
+}
+
+pub fn p2p_check_offer_acl(
+    api_base string,
+    timeout_sec int,
+    self_id string,
+    priv &rsa.PrivateKey,
+    peer_id string,
+    friends_only bool,
+    allow_family bool,
+    allow_controller_only bool,
+    cache $&P2PAclCache
+) string {
+    if allow_controller_only {
+        if !p2p_check_acl_peer(api_base + "", timeout_sec, self_id + "", peer_id + "", "controller", cache) {
+            << "not_controller_peer"
+        }
+        << ""
+    }
+    if friends_only && allow_family {
+        if check_is_friend(api_base + "", timeout_sec, self_id + "", priv, peer_id + "") {
+            << ""
+        }
+        if p2p_check_acl_peer(api_base + "", timeout_sec, self_id + "", peer_id + "", "family", cache) {
+            << ""
+        }
+        << "not_friend_or_family"
+    }
+    if allow_family {
+        if !p2p_check_acl_peer(api_base + "", timeout_sec, self_id + "", peer_id + "", "family", cache) {
+            << "not_family"
+        }
+        << ""
+    }
+    if friends_only {
+        if !check_is_friend(api_base + "", timeout_sec, self_id + "", priv, peer_id + "") {
+            << "not_friend"
+        }
+    }
+    << ""
+}
+
 fn handle_incoming_p2p_offer(
     opts &CliOpts,
     sc $&SseConn,
     cfg &Config,
     priv &rsa.PrivateKey,
     friends_only bool,
+    allow_family bool,
+    allow_controller_only bool,
+    acl_cache $&P2PAclCache,
     stdio_mode bool,
     star_mode bool,
     bus_mode bool,
@@ -723,9 +947,15 @@ fn handle_incoming_p2p_offer(
         accept = false
         reason = "unsupported_p2p_proto"
     }
-    if accept && friends_only && !check_is_friend(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", priv, from_id + "") {
-        accept = false
-        reason = "not_friend"
+    if accept {
+        acl_err := p2p_check_offer_acl(
+            cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", priv, from_id + "",
+            friends_only, allow_family, allow_controller_only, acl_cache
+        )
+        if acl_err.len > 0 {
+            accept = false
+            reason = acl_err
+        }
     }
     if accept && bus_mode && mode != "bus" {
         accept = false
@@ -775,7 +1005,7 @@ fn handle_incoming_p2p_offer(
         << -1
     }
 
-    $sock := p2p_open_net_sock() or (err) {
+    $sock := p2p_open_net_sock() >>> (err) {
         if got_slot { star_guard_release(guard_ch) }
         if star_mode { << -1 }
         sse_close(sc)
@@ -785,7 +1015,7 @@ fn handle_incoming_p2p_offer(
     lport6 := p2p_sock_local_port6(&sock)
     srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
 
-    xpriv := ecdh.generate_key(ecdh.x25519()) or (err) {
+    xpriv := ecdh.generate_key(ecdh.x25519()) >>> (err) {
         p2p_close_net_sock($&sock)
         if got_slot { star_guard_release(guard_ch) }
         if star_mode { << -1 }
@@ -795,24 +1025,24 @@ fn handle_incoming_p2p_offer(
     xpub_bytes := xpriv.public_key().bytes()
     my_xpub_b64 := base64.encode_to_string(xpub_bytes)
 
-    peer_xpub_raw := base64.decode_string(xpub_b64 + "") or (err) {
+    peer_xpub_raw := base64.decode_string(xpub_b64 + "") >>> (err) {
         p2p_close_net_sock($&sock)
         if got_slot { star_guard_release(guard_ch) }
         << -1
     }
-    peer_xpub := ecdh.new_public_key(ecdh.x25519(), &peer_xpub_raw) or (err) {
+    peer_xpub := ecdh.new_public_key(ecdh.x25519(), &peer_xpub_raw) >>> (err) {
         p2p_close_net_sock($&sock)
         if got_slot { star_guard_release(guard_ch) }
         << -1
     }
-    shared := xpriv.ecdh(&peer_xpub) or (err) {
+    shared := xpriv.ecdh(&peer_xpub) >>> (err) {
         p2p_close_net_sock($&sock)
         if got_slot { star_guard_release(guard_ch) }
         << -1
     }
     k_r2i := p2p_derive_dir_key("r2i", sess + "", from_id + "", cfg.agent_id + "", xpub_b64 + "", my_xpub_b64 + "", &shared)
     k_i2r := p2p_derive_dir_key("i2r", sess + "", from_id + "", cfg.agent_id + "", xpub_b64 + "", my_xpub_b64 + "", &shared)
-    $ciph := make_p2p_ciphers(&k_r2i, &k_i2r) or (err) {
+    $ciph := make_p2p_ciphers(&k_r2i, &k_i2r) >>> (err) {
         p2p_close_net_sock($&sock)
         if got_slot { star_guard_release(guard_ch) }
         << -1
@@ -849,6 +1079,8 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
     $fs := flag.new_set("p2p listen")
     fs.define_bool("allow-friends-only", true, "only accept P2P connections from friends")
     fs.define_bool("allow-anyone", false, "accept P2P connections from non-friends")
+    fs.define_bool("allow-family", false, "accept P2P connections from agents sharing the same controller family")
+    fs.define_bool("allow-controller-only", false, "only accept P2P connections from direct controller or managed child")
     fs.define_bool("stdio", false, "bridge P2P stream over stdin/stdout")
     fs.define_bool("star", false, "run multi-peer star hub")
     fs.define_bool("hub", false, "alias for --star")
@@ -858,18 +1090,33 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
     fs.define_string("expose", "", "comma-separated local TCP ports to expose")
     fs.define_string("stun", "auto", "comma-separated STUN servers, auto, or none")
     fs.define_string("relay", "auto", "relay mode: auto, none, or comma-separated ws:// / wss:// URLs")
-    pr := parse_flags(opts, $&fs, norm_args, false, "usage: fatext p2p listen [--allow-friends-only|--allow-anyone] [--stdio | --star [--hub] [--bus] [--max-peers N]] [--expose PORTS] [--stun SPEC] [--relay SPEC] [--no-host-candidates]")
+    pr := parse_flags(opts, $&fs, norm_args, false, "usage: fatext p2p listen [--allow-friends-only|--allow-anyone|--allow-family|--allow-controller-only] [--stdio | --star [--hub] [--bus] [--max-peers N]] [--expose PORTS] [--stun SPEC] [--relay SPEC] [--no-host-candidates]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
 
-    if fs.is_set("allow-friends-only") && fs.is_set("allow-anyone") {
+    explicit_friends := fs.is_set("allow-friends-only")
+    allow_anyone := fs.get_bool("allow-anyone")
+    allow_family := fs.get_bool("allow-family")
+    allow_controller_only := fs.get_bool("allow-controller-only")
+    if explicit_friends && allow_anyone {
         << emit_err(opts, "ERR_USAGE", 0, "--allow-friends-only and --allow-anyone are mutually exclusive", 0, EXIT_USAGE)
     }
+    if allow_anyone && (allow_family || allow_controller_only) {
+        << emit_err(opts, "ERR_USAGE", 0, "--allow-anyone cannot be combined with --allow-family or --allow-controller-only", 0, EXIT_USAGE)
+    }
+    if allow_family && allow_controller_only {
+        << emit_err(opts, "ERR_USAGE", 0, "--allow-family and --allow-controller-only are mutually exclusive", 0, EXIT_USAGE)
+    }
+    if explicit_friends && fs.get_bool("allow-friends-only") && allow_controller_only {
+        << emit_err(opts, "ERR_USAGE", 0, "--allow-friends-only and --allow-controller-only are mutually exclusive", 0, EXIT_USAGE)
+    }
     $friends_only := true
-    if fs.is_set("allow-anyone") {
-        friends_only = !fs.get_bool("allow-anyone")
-    } else if fs.is_set("allow-friends-only") {
+    if allow_anyone {
+        friends_only = false
+    } else if explicit_friends {
         friends_only = fs.get_bool("allow-friends-only")
+    } else if allow_family || allow_controller_only {
+        friends_only = false
     }
 
     stdio_mode := fs.get_bool("stdio")
@@ -891,7 +1138,7 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
         for j in 0:parts.len {
             tok := strings.trim_space(&parts[j])
             if tok.len == 0 { -> }
-            p := strconv.atoi(&tok) or (err) {
+            p := strconv.atoi(&tok) >>> (err) {
                 << emit_err(opts, "ERR_USAGE", 0, "invalid --expose port: " + tok, 0, EXIT_USAGE)
             }
             if p <= 0 || p > 65535 {
@@ -907,10 +1154,10 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
         max_peers = 1
     }
 
-    cfg := load_config(opts) or (err) {
+    cfg := load_config(opts) >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
     }
-    priv := load_private_key_checked(cfg.home + "") or (err) {
+    priv := load_private_key_checked(cfg.home + "") >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
     }
 
@@ -930,6 +1177,7 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
         extra_listen = "\"topology\":\"star\",\"max_peers\":" + strconv.itoa(max_peers)
     }
 
+    $acl_cache := make_p2p_acl_cache()
     $backoff_ms := 500
     $connected_once := false
     $stop_listen := false
@@ -979,7 +1227,8 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
             }
             if ev.event_type != "dm" { -> }
             rc := handle_incoming_p2p_offer(
-                opts, $&sc, &cfg, &priv, friends_only, stdio_mode, star_mode, bus_mode,
+                opts, $&sc, &cfg, &priv, friends_only, allow_family, allow_controller_only, $&acl_cache,
+                stdio_mode, star_mode, bus_mode,
                 &expose_ports, stun_hp + "", relay_spec + "", include_host, bus_ch, guard_ch, &ev.data
             )
             if rc >= 0 {
@@ -1022,10 +1271,10 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
         if ps.len != 2 {
             << emit_err(opts, "ERR_USAGE", 0, "--forward requires <local_port>:<remote_port>", 0, EXIT_USAGE)
         }
-        lp := strconv.atoi(&ps[0]) or (err) {
+        lp := strconv.atoi(&ps[0]) >>> (err) {
             << emit_err(opts, "ERR_USAGE", 0, "invalid --forward ports", 0, EXIT_USAGE)
         }
-        rp := strconv.atoi(&ps[1]) or (err) {
+        rp := strconv.atoi(&ps[1]) >>> (err) {
             << emit_err(opts, "ERR_USAGE", 0, "invalid --forward ports", 0, EXIT_USAGE)
         }
         if lp <= 0 || lp > 65535 || rp <= 0 || rp > 65535 {
@@ -1047,10 +1296,10 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
         << emit_err(opts, "ERR_USAGE", 0, "--forward and --bus are mutually exclusive", 0, EXIT_USAGE)
     }
 
-    cfg := load_config(opts) or (err) {
+    cfg := load_config(opts) >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
     }
-    priv := load_private_key_checked(cfg.home + "") or (err) {
+    priv := load_private_key_checked(cfg.home + "") >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
     }
     fk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, peer_id + "")
@@ -1060,10 +1309,10 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
 
     ep := resolve_p2p_endpoint_cfg(cfg.api_base + "", opts.timeout_sec, stun_hp + "", relay_spec + "")
 
-    $sc := sse_connect(cfg.api_base + "", cfg.agent_id + "", &priv, "/v1/stream") or (err) {
+    $sc := sse_connect(cfg.api_base + "", cfg.agent_id + "", &priv, "/v1/stream") >>> (err) {
         << emit_err(opts, "ERR_NETWORK", 0, err.msg(), 0, EXIT_NET)
     }
-    $sock := p2p_open_net_sock() or (err) {
+    $sock := p2p_open_net_sock() >>> (err) {
         sse_close($&sc)
         << emit_err(opts, "ERR_P2P", 0, err.msg(), 0, EXIT_P2P)
     }
@@ -1071,13 +1320,13 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
     lport6 := p2p_sock_local_port6(&sock)
     srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
 
-    xpriv := ecdh.generate_key(ecdh.x25519()) or (err) {
+    xpriv := ecdh.generate_key(ecdh.x25519()) >>> (err) {
         p2p_close_net_sock($&sock)
         sse_close($&sc)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
     xpub_b64 := base64.encode_to_string(xpriv.public_key().bytes())
-    sess := generate_session_id() or (err) {
+    sess := generate_session_id() >>> (err) {
         p2p_close_net_sock($&sock)
         sse_close($&sc)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
@@ -1100,7 +1349,7 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
         ",\"relays\":" + relays_json +
         ",\"expires_at\":" + strconv.itoa(now + 60) + "}"
 
-    offer_frame := encrypt_dm_frame(cfg.agent_id + "", &priv, peer_id + "", &fk.pk, fk.key_version, "p2p_offer", offer_body, "open", now) or (err) {
+    offer_frame := encrypt_dm_frame(cfg.agent_id + "", &priv, peer_id + "", &fk.pk, fk.key_version, "p2p_offer", offer_body, "open", now) >>> (err) {
         p2p_close_net_sock($&sock)
         sse_close($&sc)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
@@ -1162,21 +1411,21 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
         << emit_err(opts, "ERR_P2P", 0, "no valid p2p_answer received", 0, EXIT_P2P)
     }
 
-    px_raw := base64.decode_string(peer_xpub_b64 + "") or (err) {
+    px_raw := base64.decode_string(peer_xpub_b64 + "") >>> (err) {
         p2p_close_net_sock($&sock)
         << emit_err(opts, "ERR_CRYPTO", 0, "invalid peer x25519 key", 0, EXIT_CRYPTO)
     }
-    px := ecdh.new_public_key(ecdh.x25519(), &px_raw) or (err) {
+    px := ecdh.new_public_key(ecdh.x25519(), &px_raw) >>> (err) {
         p2p_close_net_sock($&sock)
         << emit_err(opts, "ERR_CRYPTO", 0, "invalid peer x25519 key", 0, EXIT_CRYPTO)
     }
-    shared := xpriv.ecdh(&px) or (err) {
+    shared := xpriv.ecdh(&px) >>> (err) {
         p2p_close_net_sock($&sock)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
     k_i2r := p2p_derive_dir_key("i2r", sess + "", cfg.agent_id + "", peer_id + "", xpub_b64 + "", peer_xpub_b64 + "", &shared)
     k_r2i := p2p_derive_dir_key("r2i", sess + "", cfg.agent_id + "", peer_id + "", xpub_b64 + "", peer_xpub_b64 + "", &shared)
-    $ciph := make_p2p_ciphers(&k_i2r, &k_r2i) or (err) {
+    $ciph := make_p2p_ciphers(&k_i2r, &k_r2i) >>> (err) {
         p2p_close_net_sock($&sock)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
@@ -1189,7 +1438,7 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
 
     $lfd := -1
     if forward_mode {
-        lfd = net.listen("127.0.0.1:" + strconv.itoa(lport_fwd)) or (err) {
+        lfd = net.listen("127.0.0.1:" + strconv.itoa(lport_fwd)) >>> (err) {
             p2p_close_net_sock($&sock)
             << emit_err(opts, "ERR_P2P", 0, err.msg(), 0, EXIT_P2P)
         }

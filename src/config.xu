@@ -52,19 +52,19 @@ pub struct RoomInfo {
 }
 
 pub fn json_str_or(doc &json.Doc, node int, def string) string {
-    << doc.as_string(node) or (err) { << def }
+    << doc.as_string(node) >>> (err) { << def }
 }
 
 pub fn json_int_or(doc &json.Doc, node int, def int) int {
-    << doc.as_int(node) or (err) { << def }
+    << doc.as_int(node) >>> (err) { << def }
 }
 
 pub fn json_bool_or(doc &json.Doc, node int, def bool) bool {
-    << doc.as_bool(node) or (err) { << def }
+    << doc.as_bool(node) >>> (err) { << def }
 }
 
 pub fn json_encode_or(doc &json.Doc, node int, def string) string {
-    << doc.encode(node) or (err) { << def }
+    << doc.encode(node) >>> (err) { << def }
 }
 
 pub fn json_has_str(doc &json.Doc, dict_node int, key string, def string) string {
@@ -83,11 +83,11 @@ pub fn json_has_bool(doc &json.Doc, dict_node int, key string, def bool) bool {
 }
 
 pub fn read_file_or_empty(path string) string {
-    << os.read(path) or (err) { << "" }
+    << os.read(path) >>> (err) { << "" }
 }
 
 pub fn parse_int_or(s &string, def int) int {
-    << strconv.atoi(s) or (err) { << def }
+    << strconv.atoi(s) >>> (err) { << def }
 }
 
 pub fn join_ref(xs &[]string, sep string) string {
@@ -100,13 +100,13 @@ pub fn join_ref(xs &[]string, sep string) string {
 }
 
 fn remove_quiet(path string) {
-    _ := os.remove(path) or (err) { << }
+    _ := os.remove(path) >>> (err) { << }
 }
 
 pub fn ensure_dir_mode(dir string, mode int) int {
-    os.mkdir_all(dir + "") or >>
+    os.mkdir_all(dir + "") >>>
     if xu_target_os() != 2 {
-        os.chmod(dir + "", mode) or >>
+        os.chmod(dir + "", mode) >>>
     }
     << 0
 }
@@ -114,26 +114,26 @@ pub fn ensure_dir_mode(dir string, mode int) int {
 pub fn write_atomic_mode(path string, data &string, mode int) int {
     tmp := path + ".tmp." + strconv.itoa(os.getpid()) + "." + strconv.itoa(time.now())
     empty := ""
-    os.write(tmp + "", empty) or >>
+    os.write(tmp + "", empty) >>>
     if xu_target_os() != 2 {
-        os.chmod(tmp + "", mode) or (err) {
+        os.chmod(tmp + "", mode) >>> (err) {
             remove_quiet(tmp + "")
             >> err
         }
     }
-    os.write(tmp + "", data + "") or (err) {
+    os.write(tmp + "", data + "") >>> (err) {
         remove_quiet(tmp + "")
         >> err
     }
-    os.rename(tmp + "", path + "") or (err) {
+    os.rename(tmp + "", path + "") >>> (err) {
         if xu_target_os() == 2 {
             bak := path + ".old." + strconv.itoa(os.getpid()) + "." + strconv.itoa(time.now())
-            os.rename(path + "", bak + "") or (e_bak) {
+            os.rename(path + "", bak + "") >>> (e_bak) {
                 remove_quiet(tmp + "")
                 >> err
             }
-            os.rename(tmp + "", path + "") or (e_new) {
-                _ := os.rename(bak + "", path + "") or (e_rest) { << 0 }
+            os.rename(tmp + "", path + "") >>> (e_new) {
+                _ := os.rename(bak + "", path + "") >>> (e_rest) { << 0 }
                 remove_quiet(tmp + "")
                 >> e_new
             }
@@ -267,7 +267,7 @@ pub fn resolve_api_base(opts &CliOpts, cfg_api string) string {
 pub fn load_config(opts &CliOpts) Config {
     cpath := resolve_config_path(opts)
     home := resolve_home(opts)
-    raw := os.read(cpath) or >>
+    raw := os.read(cpath) >>>
     doc := json.parse(&raw)
     if !doc.ok() {
         >> errors.new("invalid config.json")
@@ -276,7 +276,7 @@ pub fn load_config(opts &CliOpts) Config {
     if !doc.is_dict(r) || !doc.has(r, "agent_id") {
         >> errors.new("missing agent_id in config.json")
     }
-    aid := doc.as_string(doc.get(r, "agent_id")) or >>
+    aid := doc.as_string(doc.get(r, "agent_id")) >>>
     $nm := ""
     if doc.has(r, "name") { nm = json_str_or(&doc, doc.get(r, "name"), "") }
     $api := DEFAULT_API_BASE
@@ -294,7 +294,7 @@ pub fn load_config(opts &CliOpts) Config {
 
 pub fn save_config(cfg_path string, cfg &Config) int {
     home := dirname_of(cfg_path + "")
-    ensure_dir_mode(home + "", 448) or >>
+    ensure_dir_mode(home + "", 448) >>>
     body := "{" +
         "\"agent_id\":" + json.quote(&cfg.agent_id) + "," +
         "\"name\":" + json.quote(&cfg.name) + "," +
@@ -303,11 +303,11 @@ pub fn save_config(cfg_path string, cfg &Config) int {
         "\"key_version\":" + strconv.itoa(cfg.key_version) + "," +
         "\"fingerprint\":" + json.quote(&cfg.fingerprint) +
         "}\n"
-    << write_atomic_mode(cfg_path, &body, 384) or >>
+    << write_atomic_mode(cfg_path, &body, 384) >>>
 }
 
 pub fn check_private_key_perms(path string) int {
-    info := os.stat(path) or >>
+    info := os.stat(path) >>>
     if xu_target_os() == 2 {
         << 0
     }
@@ -319,39 +319,39 @@ pub fn check_private_key_perms(path string) int {
 
 pub fn load_private_key_checked(home string) rsa.PrivateKey {
     ppath := home + "/private.pem"
-    check_private_key_perms(ppath + "") or >>
-    pem_raw := os.read(ppath) or >>
-    << decode_rsa_private_pem(&pem_raw) or >>
+    check_private_key_perms(ppath + "") >>>
+    pem_raw := os.read(ppath) >>>
+    << decode_rsa_private_pem(&pem_raw) >>>
 }
 
 pub fn save_private_key_atomic(home string, pem_str &string) int {
-    ensure_dir_mode(home + "", 448) or >>
+    ensure_dir_mode(home + "", 448) >>>
     ppath := home + "/private.pem"
-    << write_atomic_mode(ppath, pem_str, 384) or >>
+    << write_atomic_mode(ppath, pem_str, 384) >>>
 }
 
 pub fn archive_private_key(home string, version int, pem_str &string) int {
-    ensure_dir_mode(home + "", 448) or >>
+    ensure_dir_mode(home + "", 448) >>>
     kdir := home + "/keys"
-    ensure_dir_mode(kdir + "", 448) or >>
+    ensure_dir_mode(kdir + "", 448) >>>
     kpath := kdir + "/private.v" + strconv.itoa(version) + ".pem"
-    << write_atomic_mode(kpath, pem_str, 384) or >>
+    << write_atomic_mode(kpath, pem_str, 384) >>>
 }
 
 pub fn load_archived_private_key(home string, version int) rsa.PrivateKey {
     kpath := home + "/keys/private.v" + strconv.itoa(version) + ".pem"
-    check_private_key_perms(kpath + "") or >>
-    pem_raw := os.read(kpath) or >>
-    << decode_rsa_private_pem(&pem_raw) or >>
+    check_private_key_perms(kpath + "") >>>
+    pem_raw := os.read(kpath) >>>
+    << decode_rsa_private_pem(&pem_raw) >>>
 }
 
 pub fn save_room_info(home string, ri &RoomInfo) int {
     if !is_valid_room_id(ri.room_id + "") {
         >> errors.new("invalid room_id")
     }
-    ensure_dir_mode(home + "", 448) or >>
+    ensure_dir_mode(home + "", 448) >>>
     rdir := home + "/rooms"
-    ensure_dir_mode(rdir + "", 448) or >>
+    ensure_dir_mode(rdir + "", 448) >>>
     rpath := rdir + "/" + ri.room_id + ".json"
     body := "{" +
         "\"room_id\":" + json.quote(&ri.room_id) + "," +
@@ -360,7 +360,7 @@ pub fn save_room_info(home string, ri &RoomInfo) int {
         "\"epoch\":" + strconv.itoa(ri.epoch) + "," +
         "\"created_at\":" + strconv.itoa(ri.created_at) +
         "}\n"
-    << write_atomic_mode(rpath, &body, 384) or >>
+    << write_atomic_mode(rpath, &body, 384) >>>
 }
 
 pub fn load_room_info(home string, room_id string) RoomInfo {
@@ -368,12 +368,12 @@ pub fn load_room_info(home string, room_id string) RoomInfo {
         >> errors.new("invalid room_id")
     }
     rpath := home + "/rooms/" + room_id + ".json"
-    check_private_key_perms(rpath + "") or >>
-    raw := os.read(rpath) or >>
+    check_private_key_perms(rpath + "") >>>
+    raw := os.read(rpath) >>>
     doc := json.parse(&raw)
     if !doc.ok() { >> errors.new("invalid room file") }
     r := doc.root()
-    kb := doc.as_string(doc.get(r, "key")) or >>
+    kb := doc.as_string(doc.get(r, "key")) >>>
     $nm := ""
     if doc.has(r, "name") { nm = json_str_or(&doc, doc.get(r, "name"), "") }
     $ep := 1
@@ -386,7 +386,7 @@ pub fn load_room_info(home string, room_id string) RoomInfo {
 pub fn delete_room_info_quiet(home string, room_id string) {
     if !is_valid_room_id(room_id + "") { << }
     rpath := home + "/rooms/" + room_id + ".json"
-    os.remove(rpath) or (err) { << }
+    os.remove(rpath) >>> (err) { << }
 }
 
 pub fn check_and_record_nonce_in(home string, fname string, nonce_b64 string, now int) bool {
@@ -417,8 +417,28 @@ pub fn check_and_record_nonce_in(home string, fname string, nonce_b64 string, no
     }
     keep.push("{\"n\":" + json.quote(&nonce_b64) + ",\"ts\":" + strconv.itoa(now) + "}")
     out := strings.join(keep, "\n") + "\n"
-    os.mkdir_all(home + "") or (err) { << true }
-    _ := write_atomic_mode(npath, &out, 384) or (err) { << true }
+    os.mkdir_all(home + "") >>> (err) { << true }
+    _ := write_atomic_mode(npath, &out, 384) >>> (err) { << true }
+    << true
+}
+
+pub fn is_nonce_unseen_in(home string, fname string, nonce_b64 string, now int) bool {
+    if nonce_b64.len == 0 { << false }
+    npath := home + "/" + fname
+    raw := read_file_or_empty(npath + "")
+    if raw.len == 0 { << true }
+    lines := strings.split(&raw, "\n")
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        doc := json.parse(&ln)
+        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
+        r := doc.root()
+        n := json_str_or(&doc, doc.get(r, "n"), "")
+        ts := json_int_or(&doc, doc.get(r, "ts"), 0)
+        if n.len == 0 || (ts > 0 && now - ts >= 86400) { -> }
+        if n == nonce_b64 { << false }
+    }
     << true
 }
 
@@ -429,7 +449,7 @@ pub fn check_and_record_nonce(home string, nonce_b64 string, now int) bool {
 pub fn read_stdin_all() string {
     $out := ""
     while true {
-        chunk := os.fd_read(0, 65536) or (err) { <- }
+        chunk := os.fd_read(0, 65536) >>> (err) { <- }
         if chunk.len == 0 { <- }
         out = out + chunk
     }

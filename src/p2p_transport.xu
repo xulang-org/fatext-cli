@@ -73,7 +73,7 @@ pub struct P2PTransport {
 }
 
 fn tr_rand8() string {
-    << rand.read(8) or (err) { << "" }
+    << rand.read(8) >>> (err) { << "" }
 }
 
 pub fn p2p_dummy_priv() rsa.PrivateKey {
@@ -81,11 +81,11 @@ pub fn p2p_dummy_priv() rsa.PrivateKey {
 }
 
 pub fn p2p_encode_priv_q(priv &rsa.PrivateKey) string {
-    << encode_rsa_private_pem(priv) or (err) { << "" }
+    << encode_rsa_private_pem(priv) >>> (err) { << "" }
 }
 
 pub fn p2p_decode_priv_q(pem_str &string) rsa.PrivateKey {
-    << decode_rsa_private_pem(pem_str) or (err) { << p2p_dummy_priv() }
+    << decode_rsa_private_pem(pem_str) >>> (err) { << p2p_dummy_priv() }
 }
 
 pub fn make_p2p_transport(session string, peer_id string, init_addr &net.UDPAddr) P2PTransport {
@@ -299,7 +299,7 @@ fn p2p_tr_failover_to_relay(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiph
         if tr.relay_pending {
             << false
         }
-        priv := decode_rsa_private_pem(&tr.relay_priv_pem) or (err) {
+        priv := decode_rsa_private_pem(&tr.relay_priv_pem) >>> (err) {
             tr.relay_retry_after_ns = now + 2000000000
             << false
         }
@@ -753,7 +753,7 @@ fn p2p_tr_handle_udp_rx_path(
             tr.ps.last_rx_ns = now_rx
             if !tr.ps.mig_pending || !udp_addr_eq(&tr.ps.mig_cand, src_addr) || (now_rx - tr.ps.mig_sent_ns >= 150000000) {
                 if !tr.ps.mig_pending || !udp_addr_eq(&tr.ps.mig_cand, src_addr) {
-                    tok := rand.read(8) or (err) { << false }
+                    tok := rand.read(8) >>> (err) { << false }
                     tr.ps.mig_cand = net.UDPAddr{ip: src_addr.ip + "", port: src_addr.port, zone: src_addr.zone + ""}
                     tr.ps.mig_token = tok
                     tr.ps.mig_pending = true

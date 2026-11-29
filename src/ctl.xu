@@ -482,12 +482,15 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         tfk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, to_ctrl + "")
         if !tfk.ok { << emit_err(opts, tfk.err_code + "", 0, tfk.err_msg + "", 0, tfk.exit_code) }
         now := time.now_time().unix()
+        tp_ul := new_ulid() >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        tp_tid := "xfer_" + tp_ul
         canon_tp := "{\"agent_id\":" + json.quote(&aid) +
             ",\"from_controller_id\":" + json.quote(&cfg.agent_id) +
             ",\"from_controller_key_version\":" + strconv.itoa(cfg.key_version) +
             ",\"timestamp\":" + strconv.itoa(now) +
             ",\"to_controller_id\":" + json.quote(&to_ctrl) +
-            ",\"to_controller_key_version\":" + strconv.itoa(tfk.key_version) + "}"
+            ",\"to_controller_key_version\":" + strconv.itoa(tfk.key_version) +
+            ",\"transfer_id\":" + json.quote(&tp_tid) + "}"
         fsig := sign_pss_message(&priv, &canon_tp) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
         proof := "{\"payload\":" + canon_tp + ",\"from_controller_sig\":" + json.quote(&fsig) + "}\n"
         if out_path.len > 0 {
@@ -684,6 +687,7 @@ fn cli_verify_agent_binding(
             from_ctrl := json_has_str(adoc, tf, "from_controller_id", "")
             from_ckv := json_has_int(adoc, tf, "from_controller_key_version", 0)
             tf_ts := json_has_int(adoc, tf, "timestamp", 0)
+            tf_tid := json_has_str(adoc, tf, "transfer_id", "")
             from_sig := json_has_str(adoc, tf, "from_controller_sig", "")
             if !is_valid_root_agent_id(from_ctrl + "") || from_ckv < 1 || tf_ts <= 0 || from_sig.len == 0 {
                 << "invalid transferred_from proof metadata"
@@ -695,12 +699,17 @@ fn cli_verify_agent_binding(
                 if !fdoc.ok() { << "invalid previous controller json" }
                 fpem := cli_find_key_for_ver(&fdoc, from_ckv, ffk.key_version, &ffk.pub_pem)
                 if fpem.len == 0 { << "previous controller key version missing" }
+                $tid_field := ""
+                if tf_tid.len > 0 {
+                    tid_field = ",\"transfer_id\":" + json.quote(&tf_tid)
+                }
                 canon_tp := "{\"agent_id\":" + json.quote(&aid) +
                     ",\"from_controller_id\":" + json.quote(&from_ctrl) +
                     ",\"from_controller_key_version\":" + strconv.itoa(from_ckv) +
                     ",\"timestamp\":" + strconv.itoa(tf_ts) +
                     ",\"to_controller_id\":" + json.quote(&ctrl_id) +
-                    ",\"to_controller_key_version\":" + strconv.itoa(ckv) + "}"
+                    ",\"to_controller_key_version\":" + strconv.itoa(ckv) +
+                    tid_field + "}"
                 if !cli_verify_pem_sig(&fpem, &canon_tp, from_sig + "") {
                     << "transferred_from from_controller_sig verification failed"
                 }

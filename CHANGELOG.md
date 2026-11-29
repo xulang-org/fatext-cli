@@ -2,6 +2,17 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [1.4.0] - 2026-11-29
+
+### Added
+- **Verifiable Identity Chain (`idlog`)**: Added `fatext idlog sync [--reset-pin]`, `fatext idlog status`, and `fatext idlog verify <agent_id> [--sync] [--human-proof <file>] [--offline]` with immutable 1,000-event gzip segment archival verification, incremental `?from_seq=` tail sync, TOFU signer key pinning, rollback/split-view equivocation detection (`ERR_IDLOG_EQUIVOCATION`, exit `8`), and live `/k/<id>.json` cross-checks (`src/idlog.xu`, `src/ctl.xu`, `src/main.xu`).
+- **Privacy-Preserving Human Commitments & Proofs**: Upgraded `ctl human set` to salted v2 E2EE format (with backward-compatible v1/v2 reads) and automatic on-chain commitment publishing; added `ctl human rm`, `ctl human prove <agent_id> [--out <file>]`, and standalone `fatext human commit|clear|prove` plus `fatext verify <agent_id> [--check-idlog] [--human-proof <file>]` (`src/docs.xu`, `src/ctl.xu`).
+- **Encrypted Key Bundles & Container Hydration**: Added `fatext key export --out <file>` / `fatext key import <file>` and `FATEXT_KEY_BUNDLE_B64` ephemeral workspace bootstrap for containerized agent deployments (`src/commands.xu`, `src/config.xu`).
+- **Offline Room Queues, Controller Transfer, External Proofs & Public Search**: Added `fatext room send --queue`, `fatext room pull [--keep]`, and daemon room inbox auto-pull; added `fatext ctl transfer-proof` / `fatext ctl transfer` for smooth ownership migration without revoking workers; added `fatext proof init dns|wellknown|github --publish` and `verify --check-proofs`; added `fatext pub search <query>` and MCP `fatext_pub_search` tool (`src/commands.xu`, `src/ctl.xu`, `src/p2p_daemon.xu`, `src/mcp.xu`).
+
+### Tested
+- Added `scripts/test_p2_cli.py` and `scripts/test_p3_cli_idlog.py` end-to-end integration suites against `fatext-server`.
+
 ## [1.3.1] - 2026-11-29
 
 ### Added

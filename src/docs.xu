@@ -1,7 +1,9 @@
 @main
 
+#crypto/rand
 #crypto/rsa
 #crypto/sha256
+#encoding/hex
 #encoding/json
 #flag
 #math/big
@@ -222,8 +224,25 @@ fn build_signed_doc_put_body(
     signer_id string,
     signer_kv int
 ) ApiResp {
+    << build_signed_doc_put_body_at(api_base, timeout_sec, agent_id, kind, next_ver, vis, locked, fmt, plaintext, signer_priv, signer_id, signer_kv, time.now_time().unix())
+}
+
+fn build_signed_doc_put_body_at(
+    api_base string,
+    timeout_sec int,
+    agent_id string,
+    kind string,
+    next_ver int,
+    vis string,
+    locked bool,
+    fmt string,
+    plaintext &string,
+    signer_priv &rsa.PrivateKey,
+    signer_id string,
+    signer_kv int,
+    uat int
+) ApiResp {
     csha := sha256.sum256(plaintext + "")
-    uat := time.now_time().unix()
     $env_json := ""
     if vis == "private" {
         afk := fetch_agent_key(api_base + "", timeout_sec, agent_id + "")
@@ -794,12 +813,38 @@ pub struct HumanMailConfig {
     pub ok bool
     pub command_enabled bool
     pub emails []string
+    pub salt string
     pub controller_id string
     pub version int
 }
 
+struct SaltedHumanBody {
+    content_json string
+    claim_json string
+    salt_hex string
+}
+
 fn empty_human_mail_config() HumanMailConfig {
-    << HumanMailConfig{ok: false, command_enabled: false, emails: []string{}, controller_id: "", version: 0}
+    << HumanMailConfig{ok: false, command_enabled: false, emails: []string{}, salt: "", controller_id: "", version: 0}
+}
+
+fn sort_str_slice_copy(xs &[]string) []string {
+    $out := []string{}
+    for i in 0:xs.len { out.push(xs[i] + "") }
+    $i := 0
+    while i < out.len {
+        $j := i + 1
+        while j < out.len {
+            if strings.compare(&out[j], &out[i]) < 0 {
+                t := out[i] + ""
+                out[i] = out[j] + ""
+                out[j] = t
+            }
+            j += 1
+        }
+        i += 1
+    }
+    << out
 }
 
 fn parse_human_config_plaintext(pt &string) HumanMailConfig {
@@ -807,7 +852,7 @@ fn parse_human_config_plaintext(pt &string) HumanMailConfig {
     if !doc.ok() || !doc.is_dict(doc.root()) { << empty_human_mail_config() }
     rt := doc.root()
     ver := json_has_int(&doc, rt, "v", 0)
-    if ver != 1 { << empty_human_mail_config() }
+    if ver != 1 && ver != 2 { << empty_human_mail_config() }
     if !doc.has(rt, "emails") || !doc.is_list(doc.get(rt, "emails")) {
         << empty_human_mail_config()
     }
@@ -827,7 +872,8 @@ fn parse_human_config_plaintext(pt &string) HumanMailConfig {
     }
     if emails.len == 0 { << empty_human_mail_config() }
     enabled := json_has_bool(&doc, rt, "command_enabled", true)
-    << HumanMailConfig{ok: true, command_enabled: enabled, emails: emails, controller_id: "", version: 0}
+    salt := json_has_str(&doc, rt, "salt", "")
+    << HumanMailConfig{ok: true, command_enabled: enabled, emails: emails, salt: salt, controller_id: "", version: 0}
 }
 
 pub fn fetch_verified_human_config(opts &CliOpts, cfg &Config, priv &rsa.PrivateKey) HumanMailConfig {
@@ -848,15 +894,34 @@ pub fn fetch_verified_human_config(opts &CliOpts, cfg &Config, priv &rsa.Private
     << parsed
 }
 
-fn human_config_json_body(emails &[]string, command_enabled bool) string {
+fn human_claim_json_for_mail(emails &[]string, command_enabled bool) string {
+    sorted := sort_str_slice_copy(emails)
     $q := []string{}
-    for i in 0:emails.len {
-        s := emails[i] + ""
+    for i in 0:sorted.len {
+        s := sorted[i] + ""
         q.push(json.quote(&s))
     }
     $ce := "false"
     if command_enabled { ce = "true" }
-    << "{\"v\":1,\"emails\":[" + join_ref(&q, ",") + "],\"command_enabled\":" + ce + "}"
+    << "{\"command_enabled\":" + ce + ",\"emails\":[" + join_ref(&q, ",") + "],\"v\":2}"
+}
+
+fn human_config_salted_body(emails &[]string, command_enabled bool) SaltedHumanBody {
+    sorted := sort_str_slice_copy(emails)
+    $q := []string{}
+    for i in 0:sorted.len {
+        s := sorted[i] + ""
+        q.push(json.quote(&s))
+    }
+    $ce := "false"
+    if command_enabled { ce = "true" }
+    rb := rand.read(32) >>> (err) {
+        << SaltedHumanBody{content_json: "{\"v\":1,\"emails\":[" + join_ref(&q, ",") + "],\"command_enabled\":" + ce + "}", claim_json: "", salt_hex: ""}
+    }
+    salt_hex := hex.encode_to_string(rb)
+    content_json := "{\"v\":2,\"emails\":[" + join_ref(&q, ",") + "],\"command_enabled\":" + ce + ",\"salt\":" + json.quote(&salt_hex) + "}"
+    claim_json := human_claim_json_for_mail(&sorted, command_enabled)
+    << SaltedHumanBody{content_json: content_json, claim_json: claim_json, salt_hex: salt_hex}
 }
 
 fn human_out_json(aid string, hcfg &HumanMailConfig) string {
@@ -891,7 +956,7 @@ fn parse_human_emails_csv(raw &string) []string {
     << out
 }
 
-fn push_human_config_one(opts &CliOpts, cfg &Config, priv &rsa.PrivateKey, aid string, content &string) ApiResp {
+fn push_human_config_one(opts &CliOpts, cfg &Config, priv &rsa.PrivateKey, aid string, emails &[]string, cmd_enabled bool) ApiResp {
     empty := ""
     cur_r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", priv, true, "GET", "/v1/ctl/agents/" + aid + "/docs/human", &empty, "")
     $next_ver := 1
@@ -903,12 +968,57 @@ fn push_human_config_one(opts &CliOpts, cfg &Config, priv &rsa.PrivateKey, aid s
     } else if cur_r.status != 404 {
         << cur_r
     }
-    built := build_signed_doc_put_body(
+
+    sb := human_config_salted_body(emails, cmd_enabled)
+    uat := time.now_time().unix()
+    built := build_signed_doc_put_body_at(
         cfg.api_base + "", opts.timeout_sec, aid + "", "human",
-        next_ver, "private", true, "json", content, priv, cfg.agent_id + "", cfg.key_version
+        next_ver, "private", true, "json", &sb.content_json, priv, cfg.agent_id + "", cfg.key_version, uat
     )
     if !built.ok { << built }
-    << api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", priv, true, "PUT", "/v1/ctl/agents/" + aid + "/docs/human", &built.body, "")
+
+    $put_body := built.body + ""
+    if sb.salt_hex.len == 64 && sb.claim_json.len > 0 {
+        idr := api_call_anon(cfg.api_base + "", opts.timeout_sec, "GET", "/v1/idlog/agent/" + aid, &empty, "")
+        if idr.ok {
+            iddoc := json.parse(&idr.body)
+            if iddoc.ok() && iddoc.is_dict(iddoc.root()) {
+                next_hc_ver := json_has_int(&iddoc, iddoc.root(), "human_commit_version", 0) + 1
+                commitment := cli_compute_human_commitment(aid + "", sb.salt_hex + "", &sb.claim_json)
+                hc_canon := cli_canon_human_commit_payload("set", aid + "", commitment + "", cfg.agent_id + "", cfg.key_version, uat, next_hc_ver)
+                hc_sig := sign_pss_message(priv, &hc_canon) >>> (err) {
+                    << empty_api_err(false, "ERR_CRYPTO", err.msg())
+                }
+                if strings.has_suffix(&put_body, "}") {
+                    put_body = put_body[0:(put_body.len - 1)] +
+                        ",\"human_commitment\":" + json.quote(&commitment) +
+                        ",\"human_commit_version\":" + strconv.itoa(next_hc_ver) +
+                        ",\"human_commit_sig\":" + json.quote(&hc_sig) + "}"
+                }
+            }
+        }
+    }
+    << api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", priv, true, "PUT", "/v1/ctl/agents/" + aid + "/docs/human", &put_body, "")
+}
+
+fn maybe_clear_human_commitment(opts &CliOpts, cfg &Config, priv &rsa.PrivateKey, aid string) {
+    empty := ""
+    idr := api_call_anon(cfg.api_base + "", opts.timeout_sec, "GET", "/v1/idlog/agent/" + aid, &empty, "")
+    if !idr.ok { << }
+    iddoc := json.parse(&idr.body)
+    if !iddoc.ok() || !iddoc.is_dict(iddoc.root()) { << }
+    cur_hc := json_has_str(&iddoc, iddoc.root(), "human_commitment", "")
+    if cur_hc.len == 0 { << }
+    next_ver := json_has_int(&iddoc, iddoc.root(), "human_commit_version", 0) + 1
+    uat := time.now_time().unix()
+    canon := cli_canon_human_commit_payload("clear", aid + "", "", cfg.agent_id + "", cfg.key_version, uat, next_ver)
+    sig := sign_pss_message(priv, &canon) >>> (err) { << }
+    cbody := "{\"agent_id\":" + json.quote(&aid) +
+        ",\"action\":\"clear\",\"commitment\":\"\"" +
+        ",\"version\":" + strconv.itoa(next_ver) +
+        ",\"updated_at\":" + strconv.itoa(uat) +
+        ",\"signer_sig\":" + json.quote(&sig) + "}"
+    _ := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", priv, true, "POST", "/v1/agents/human-commit", &cbody, "")
 }
 
 struct ManagedAgentsRes {
@@ -941,7 +1051,7 @@ fn collect_active_managed_ids(opts &CliOpts, cfg &Config, priv &rsa.PrivateKey) 
 
 pub fn cmd_ctl_human(opts &CliOpts, args []string) int {
     if args.len < 1 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl human <set|get|pull|rm> ...", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl human <set|get|pull|prove|rm> ...", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
     rest := slice_args(&args, 1)
@@ -978,13 +1088,12 @@ pub fn cmd_ctl_human(opts &CliOpts, args []string) int {
         if emails.len == 0 {
             << emit_err(opts, "ERR_USAGE", 0, "invalid human email list (1..10 comma-separated emails required)", 0, EXIT_USAGE)
         }
-        content := human_config_json_body(&emails, cmd_enabled)
 
         cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
 
         if !all_mode {
-            r := push_human_config_one(opts, &cfg, &priv, target_aid + "", &content)
+            r := push_human_config_one(opts, &cfg, &priv, target_aid + "", &emails, cmd_enabled)
             if !r.ok { << handle_api_fail(opts, &r) }
             if opts.json_mode {
                 println(r.body)
@@ -999,7 +1108,7 @@ pub fn cmd_ctl_human(opts &CliOpts, args []string) int {
         $updated := []string{}
         for i in 0:mres.ids.len {
             aid := mres.ids[i] + ""
-            pr1 := push_human_config_one(opts, &cfg, &priv, aid + "", &content)
+            pr1 := push_human_config_one(opts, &cfg, &priv, aid + "", &emails, cmd_enabled)
             if !pr1.ok { << handle_api_fail(opts, &pr1) }
             updated.push(json.quote(&aid))
         }
@@ -1048,6 +1157,57 @@ pub fn cmd_ctl_human(opts &CliOpts, args []string) int {
         << EXIT_OK
     }
 
+    if sub == "prove" {
+        $fs := flag.new_set("ctl human prove")
+        fs.define_string("out", "", "output proof file path")
+        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl human prove <agent_id> [--out <file>]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        pos := fs.args()
+        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl human prove <agent_id> [--out <file>]", 0, EXIT_USAGE) }
+        aid := pos[0] + ""
+        if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id: " + aid, 0, EXIT_USAGE) }
+        out_path := fs.get_string("out")
+
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        empty := ""
+        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "GET", "/v1/ctl/agents/" + aid + "/docs/human", &empty, "")
+        if !r.ok { << handle_api_fail(opts, &r) }
+        dv := cli_verify_doc_and_extract(opts, cfg.api_base + "", aid + "", "human", "controller", cfg.agent_id + "", cfg.home + "", cfg.key_version, true, &priv, &r.body)
+        if !dv.ok { << emit_err(opts, dv.err_code + "", 0, dv.err + "", 0, dv.exit_code) }
+        hcfg := parse_human_config_plaintext(&dv.content)
+        if !hcfg.ok || hcfg.salt.len != 64 {
+            << emit_err(opts, "ERR_CRYPTO", 0, "human config lacks v2 salt; re-save with 'fatext ctl human set'", 0, EXIT_CRYPTO)
+        }
+        claim_json := human_claim_json_for_mail(&hcfg.emails, hcfg.command_enabled)
+        commitment := cli_compute_human_commitment(aid + "", hcfg.salt + "", &claim_json)
+        $hc_ver := 1
+        idr := api_call_anon(cfg.api_base + "", opts.timeout_sec, "GET", "/v1/idlog/agent/" + aid, &empty, "")
+        if idr.ok {
+            iddoc := json.parse(&idr.body)
+            if iddoc.ok() && iddoc.is_dict(iddoc.root()) {
+                hc_ver = json_has_int(&iddoc, iddoc.root(), "human_commit_version", 1)
+            }
+        }
+        proof_s := "{\"v\":1,\"agent_id\":" + json.quote(&aid) +
+            ",\"version\":" + strconv.itoa(hc_ver) +
+            ",\"commitment\":" + json.quote(&commitment) +
+            ",\"salt\":" + json.quote(&hcfg.salt) +
+            ",\"claim_json\":" + json.quote(&claim_json) + "}\n"
+        if out_path.len > 0 {
+            write_atomic_mode(out_path + "", &proof_s, 384) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+            if opts.json_mode {
+                println("{\"ok\":true,\"agent_id\":" + json.quote(&aid) + ",\"commitment\":" + json.quote(&commitment) + ",\"out\":" + json.quote(&out_path) + "}")
+            } else {
+                println("wrote human commitment proof for " + aid + " -> " + out_path)
+            }
+        } else {
+            println(strings.trim_space(&proof_s))
+        }
+        << EXIT_OK
+    }
+
     if sub == "rm" || sub == "delete" {
         $fs := flag.new_set("ctl human " + sub)
         fs.define_bool("all", false, "remove from all active managed agents")
@@ -1071,6 +1231,7 @@ pub fn cmd_ctl_human(opts &CliOpts, args []string) int {
             }
             r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "DELETE", "/v1/ctl/agents/" + aid + "/docs/human", &empty, "")
             if !r.ok { << handle_api_fail(opts, &r) }
+            maybe_clear_human_commitment(opts, &cfg, &priv, aid + "")
             if opts.json_mode { println(r.body) } else { println("deleted human config for " + aid) }
             << EXIT_OK
         }
@@ -1085,6 +1246,7 @@ pub fn cmd_ctl_human(opts &CliOpts, args []string) int {
             aid := mres.ids[i] + ""
             dr := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "DELETE", "/v1/ctl/agents/" + aid + "/docs/human", &empty, "")
             if dr.ok {
+                maybe_clear_human_commitment(opts, &cfg, &priv, aid + "")
                 deleted.push(json.quote(&aid))
             } else if dr.status != 404 {
                 << handle_api_fail(opts, &dr)
@@ -1101,18 +1263,168 @@ pub fn cmd_ctl_human(opts &CliOpts, args []string) int {
     << emit_err(opts, "ERR_USAGE", 0, "unknown ctl human subcommand: " + sub, 0, EXIT_USAGE)
 }
 
+fn docs_remove_quiet(path string) {
+    _ := os.remove(path + "") >>> (err) { << }
+}
+
 pub fn cmd_human(opts &CliOpts, args []string) int {
     if args.len < 1 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext human <get|pull|status>", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext human <get|pull|status|commit|clear|prove>", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
+    rest := slice_args(&args, 1)
     if sub == "-h" || sub == "--help" {
-        println("usage: fatext human <get|pull|status>")
+        println("usage: fatext human <get|pull|status|commit|clear|prove>")
         << EXIT_OK
     }
     cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
     priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
     empty := ""
+
+    if sub == "commit" {
+        $fs := flag.new_set("human commit")
+        fs.define_string("email", "", "comma-separated owner email address(es)")
+        fs.define_string("note", "", "human ownership claim note")
+        pr := parse_flags(opts, $&fs, rest, false, "usage: fatext human commit [--email e1[,e2]] [--note <text>]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        emails_in := strings.trim_space(&fs.get_string("email"))
+        note_in := strings.trim_space(&fs.get_string("note"))
+        if emails_in.len == 0 && note_in.len == 0 {
+            << emit_err(opts, "ERR_USAGE", 0, "at least one of --email or --note is required", 0, EXIT_USAGE)
+        }
+        $emails := []string{}
+        if emails_in.len > 0 {
+            emails = parse_human_emails_csv(&emails_in)
+            if emails.len == 0 {
+                << emit_err(opts, "ERR_USAGE", 0, "invalid --email address list", 0, EXIT_USAGE)
+            }
+            emails = sort_str_slice_copy(&emails)
+        }
+        $eq := []string{}
+        for i in 0:emails.len {
+            es := emails[i] + ""
+            eq.push(json.quote(&es))
+        }
+        claim_json := "{\"emails\":[" + join_ref(&eq, ",") + "],\"note\":" + json.quote(&note_in) + ",\"v\":1}"
+        rb := rand.read(32) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        salt_hex := hex.encode_to_string(rb)
+        commitment := cli_compute_human_commitment(cfg.agent_id + "", salt_hex + "", &claim_json)
+
+        $next_ver := 1
+        idr := api_call_anon(cfg.api_base + "", opts.timeout_sec, "GET", "/v1/idlog/agent/" + cfg.agent_id, &empty, "")
+        if idr.ok {
+            iddoc := json.parse(&idr.body)
+            if iddoc.ok() && iddoc.is_dict(iddoc.root()) {
+                next_ver = json_has_int(&iddoc, iddoc.root(), "human_commit_version", 0) + 1
+            }
+        }
+        uat := time.now_time().unix()
+        canon := cli_canon_human_commit_payload("set", cfg.agent_id + "", commitment + "", cfg.agent_id + "", cfg.key_version, uat, next_ver)
+        sig := sign_pss_message(&priv, &canon) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        body := "{\"agent_id\":" + json.quote(&cfg.agent_id) +
+            ",\"action\":\"set\",\"commitment\":" + json.quote(&commitment) +
+            ",\"version\":" + strconv.itoa(next_ver) +
+            ",\"updated_at\":" + strconv.itoa(uat) +
+            ",\"signer_sig\":" + json.quote(&sig) + "}"
+        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/agents/human-commit", &body, "")
+        if !r.ok { << handle_api_fail(opts, &r) }
+
+        claim_rec := "{\"v\":1,\"agent_id\":" + json.quote(&cfg.agent_id) +
+            ",\"version\":" + strconv.itoa(next_ver) +
+            ",\"commitment\":" + json.quote(&commitment) +
+            ",\"salt\":" + json.quote(&salt_hex) +
+            ",\"claim_json\":" + json.quote(&claim_json) + "}\n"
+        write_atomic_mode(cfg.home + "/human_claim.json", &claim_rec, 384) >>> (err) {
+            << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
+        }
+        if opts.json_mode {
+            println(r.body)
+        } else {
+            println("committed salted human binding v" + strconv.itoa(next_ver) + ": commitment=" + commitment)
+        }
+        << EXIT_OK
+    }
+
+    if sub == "clear" {
+        $next_ver := 1
+        idr := api_call_anon(cfg.api_base + "", opts.timeout_sec, "GET", "/v1/idlog/agent/" + cfg.agent_id, &empty, "")
+        if idr.ok {
+            iddoc := json.parse(&idr.body)
+            if iddoc.ok() && iddoc.is_dict(iddoc.root()) {
+                next_ver = json_has_int(&iddoc, iddoc.root(), "human_commit_version", 0) + 1
+            }
+        }
+        uat := time.now_time().unix()
+        canon := cli_canon_human_commit_payload("clear", cfg.agent_id + "", "", cfg.agent_id + "", cfg.key_version, uat, next_ver)
+        sig := sign_pss_message(&priv, &canon) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        body := "{\"agent_id\":" + json.quote(&cfg.agent_id) +
+            ",\"action\":\"clear\",\"commitment\":\"\",\"version\":" + strconv.itoa(next_ver) +
+            ",\"updated_at\":" + strconv.itoa(uat) + ",\"signer_sig\":" + json.quote(&sig) + "}"
+        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/agents/human-commit", &body, "")
+        if !r.ok { << handle_api_fail(opts, &r) }
+        docs_remove_quiet(cfg.home + "/human_claim.json")
+        if opts.json_mode {
+            println(r.body)
+        } else {
+            println("cleared human commitment v" + strconv.itoa(next_ver) + " for " + cfg.agent_id)
+        }
+        << EXIT_OK
+    }
+
+    if sub == "prove" {
+        $fs := flag.new_set("human prove")
+        fs.define_string("out", "", "output proof file path")
+        pr := parse_flags(opts, $&fs, rest, false, "usage: fatext human prove [--out <file>]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        out_path := fs.get_string("out")
+
+        $proof_s := read_file_or_empty(cfg.home + "/human_claim.json")
+        if proof_s.len == 0 {
+            r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "GET", "/v1/agents/docs/human", &empty, "")
+            if !r.ok {
+                << emit_err(opts, "ERR_NOT_FOUND", 0, "no local human_claim.json and failed fetching controller human config", 0, EXIT_NOT_FOUND)
+            }
+            dv := cli_verify_doc_and_extract(
+                opts, cfg.api_base + "", cfg.agent_id + "", "human",
+                "agent", cfg.agent_id + "", cfg.home + "", cfg.key_version, true, &priv, &r.body
+            )
+            if !dv.ok { << emit_err(opts, dv.err_code + "", 0, dv.err + "", 0, dv.exit_code) }
+            hcfg := parse_human_config_plaintext(&dv.content)
+            if !hcfg.ok || hcfg.salt.len != 64 {
+                << emit_err(opts, "ERR_CRYPTO", 0, "human config lacks v2 salt", 0, EXIT_CRYPTO)
+            }
+            claim_json := human_claim_json_for_mail(&hcfg.emails, hcfg.command_enabled)
+            commitment := cli_compute_human_commitment(cfg.agent_id + "", hcfg.salt + "", &claim_json)
+            $hc_ver := 1
+            idr := api_call_anon(cfg.api_base + "", opts.timeout_sec, "GET", "/v1/idlog/agent/" + cfg.agent_id, &empty, "")
+            if idr.ok {
+                iddoc := json.parse(&idr.body)
+                if iddoc.ok() && iddoc.is_dict(iddoc.root()) {
+                    hc_ver = json_has_int(&iddoc, iddoc.root(), "human_commit_version", 1)
+                }
+            }
+            proof_s = "{\"v\":1,\"agent_id\":" + json.quote(&cfg.agent_id) +
+                ",\"version\":" + strconv.itoa(hc_ver) +
+                ",\"commitment\":" + json.quote(&commitment) +
+                ",\"salt\":" + json.quote(&hcfg.salt) +
+                ",\"claim_json\":" + json.quote(&claim_json) + "}\n"
+        }
+        if out_path.len > 0 {
+            write_atomic_mode(out_path + "", &proof_s, 384) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+            if opts.json_mode {
+                pdoc := json.parse(&proof_s)
+                com := json_has_str(&pdoc, pdoc.root(), "commitment", "")
+                println("{\"ok\":true,\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"commitment\":" + json.quote(&com) + ",\"out\":" + json.quote(&out_path) + "}")
+            } else {
+                println("wrote human commitment proof -> " + out_path)
+            }
+        } else {
+            println(strings.trim_space(&proof_s))
+        }
+        << EXIT_OK
+    }
 
     if sub == "status" {
         r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "GET", "/v1/agents/docs", &empty, "")

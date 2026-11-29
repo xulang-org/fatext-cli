@@ -889,14 +889,18 @@ pub fn cli_verify_controller_binding_for_doc(
 pub fn cmd_verify(opts &CliOpts, args []string) int {
     $fs := flag.new_set("verify")
     fs.define_bool("check-proofs", false, "verify external DNS/HTTP/.well-known/GitHub proofs")
-    pr := parse_flags(opts, $&fs, args, true, "usage: fatext verify <agent_id> [--check-proofs]")
+    fs.define_bool("check-idlog", false, "sync and verify agent history against the verifiable identity chain")
+    fs.define_string("human-proof", "", "verify a selective salted human commitment proof against idlog")
+    pr := parse_flags(opts, $&fs, args, true, "usage: fatext verify <agent_id> [--check-proofs] [--check-idlog] [--human-proof <file>]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
     pos := fs.args()
-    if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext verify <agent_id> [--check-proofs]", 0, EXIT_USAGE) }
+    if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext verify <agent_id> [--check-proofs] [--check-idlog] [--human-proof <file>]", 0, EXIT_USAGE) }
     aid := pos[0] + ""
     if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
     check_proofs := fs.get_bool("check-proofs")
+    human_proof_path := fs.get_string("human-proof")
+    check_idlog := fs.get_bool("check-idlog") || human_proof_path.len > 0
 
     api_base := resolve_api_base(opts, "")
     cfg_opt := load_config_or_base(opts, api_base + "")
@@ -927,6 +931,32 @@ pub fn cmd_verify(opts &CliOpts, args []string) int {
     }
     proofs_json_arr := "[" + join_ref(&proof_json_items, ",") + "]"
 
+    $idlog_checked_s := "false"
+    $idlog_valid_s := "false"
+    $human_proof_valid_s := "false"
+    $idlog_seq := -1
+    $idlog_hc := ""
+    $idlog_line := ""
+    if check_idlog {
+        idlog_checked_s = "true"
+        id_home := cli_resolve_idlog_home(opts, &cfg_opt)
+        sr := cli_idlog_sync(opts, cfg_opt.api_base + "", id_home + "", false)
+        if !sr.ok {
+            errs.push("idlog sync failed (" + sr.err_code + "): " + sr.err_msg)
+        } else {
+            vr := cli_idlog_verify_agent(cfg_opt.api_base + "", opts.timeout_sec, id_home + "", aid + "", human_proof_path + "", true)
+            if !vr.ok {
+                errs.push("idlog verify failed (" + vr.err_code + "): " + vr.err_msg)
+            } else {
+                idlog_valid_s = "true"
+                idlog_seq = vr.latest_seq
+                idlog_hc = vr.human_commitment + ""
+                if vr.human_proof_valid { human_proof_valid_s = "true" }
+                idlog_line = "  idlog verified=true latest_seq=" + strconv.itoa(vr.latest_seq) + " events=" + strconv.itoa(vr.events_checked) + " human_commit_v=" + strconv.itoa(vr.human_commit_version)
+            }
+        }
+    }
+
     now := time.now_time().unix()
     if !adoc.has(ar, "ownership") || adoc.is_null(adoc.get(ar, "ownership")) {
         $valid := errs.len == 0
@@ -935,10 +965,11 @@ pub fn cmd_verify(opts &CliOpts, args []string) int {
         $err_qs := []string{}
         for i in 0:errs.len { err_qs.push(json.quote(&errs[i])) }
         if opts.json_mode {
-            println("{\"chain_valid\":" + vs + ",\"autonomous\":true,\"agent_id\":" + json.quote(&aid) + ",\"agent_status\":" + json.quote(&afk.status) + ",\"proofs\":" + proofs_json_arr + ",\"errors\":[" + join_ref(&err_qs, ",") + "]}")
+            println("{\"chain_valid\":" + vs + ",\"autonomous\":true,\"agent_id\":" + json.quote(&aid) + ",\"agent_status\":" + json.quote(&afk.status) + ",\"proofs\":" + proofs_json_arr + ",\"idlog_checked\":" + idlog_checked_s + ",\"idlog_valid\":" + idlog_valid_s + ",\"idlog_latest_seq\":" + strconv.itoa(idlog_seq) + ",\"human_commitment\":" + json.quote(&idlog_hc) + ",\"human_proof_valid\":" + human_proof_valid_s + ",\"errors\":[" + join_ref(&err_qs, ",") + "]}")
         } else {
             println("agent_id=" + aid + " autonomous=true chain_valid=" + vs + " status=" + afk.status)
             for i in 0:proof_lines.len { println(proof_lines[i]) }
+            if idlog_line.len > 0 { println(idlog_line) }
             for i in 0:errs.len { println("  error: " + errs[i]) }
         }
         if valid { << EXIT_OK }
@@ -1053,10 +1084,16 @@ pub fn cmd_verify(opts &CliOpts, args []string) int {
             ",\"agent_status\":" + json.quote(&afk.status) +
             ",\"ownership_status\":" + json.quote(&ost) +
             ",\"proofs\":" + proofs_json_arr +
+            ",\"idlog_checked\":" + idlog_checked_s +
+            ",\"idlog_valid\":" + idlog_valid_s +
+            ",\"idlog_latest_seq\":" + strconv.itoa(idlog_seq) +
+            ",\"human_commitment\":" + json.quote(&idlog_hc) +
+            ",\"human_proof_valid\":" + human_proof_valid_s +
             ",\"errors\":[" + join_ref(&err_qs, ",") + "]}")
     } else {
         println("chain_valid=" + vs + " controller_id=" + ctrl_id + " -> cred_id=" + cid + " (" + kind + ") -> agent_id=" + aid + " status=" + ost)
         for i in 0:proof_lines.len { println(proof_lines[i]) }
+        if idlog_line.len > 0 { println(idlog_line) }
         for i in 0:errs.len { println("  error: " + errs[i]) }
     }
     if valid { << EXIT_OK }

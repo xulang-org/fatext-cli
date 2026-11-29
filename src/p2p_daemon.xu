@@ -420,6 +420,7 @@ struct DaemonCoreCtx {
     pub stun_hp string
     pub relay_spec string
     pub include_host bool
+    pub relay_only bool
     pub started_at int
     pub ctl_addr string
     pub core_ch chan CoreReq
@@ -1110,6 +1111,7 @@ fn clone_core_ctx(c &DaemonCoreCtx) DaemonCoreCtx {
         stun_hp: c.stun_hp + "",
         relay_spec: c.relay_spec + "",
         include_host: c.include_host,
+        relay_only: c.relay_only,
         started_at: c.started_at,
         ctl_addr: c.ctl_addr + "",
         core_ch: c.core_ch,
@@ -1987,7 +1989,17 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         <<
     }
 
-    ep := resolve_p2p_endpoint_cfg(creds.api_base + "", ctx.timeout_sec, ctx.stun_hp + "", ctx.relay_spec + "")
+    $eff_stun := ctx.stun_hp + ""
+    if ctx.relay_only { eff_stun = "none" }
+    ep := resolve_p2p_endpoint_cfg(creds.api_base + "", ctx.timeout_sec, eff_stun + "", ctx.relay_spec + "")
+    if ctx.relay_only && ep.relay_urls.len == 0 {
+        $creq := make_core_req(CORE_PEER_CLOSED)
+        creq.str1 = peer_id + ""
+        creq.str2 = "relay_required"
+        creq.num1 = gen
+        core_cast(ctx.core_ch, creq)
+        <<
+    }
 
     $attempt := 0
     while attempt < 2 {
@@ -2002,7 +2014,10 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         }
         lport4 := p2p_sock_local_port4(&sock)
         lport6 := p2p_sock_local_port6(&sock)
-        srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
+        $srflx := ""
+        if !ctx.relay_only {
+            srflx = stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
+        }
         xpriv := ecdh.generate_key(ecdh.x25519()) >>> (err) {
             p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
@@ -2030,7 +2045,10 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         core_call(ctx.core_ch, preg)
 
         now := time.now_time().unix()
-        cands_json := build_candidates_json_dual(lport4, lport6, srflx, ctx.include_host)
+        $cands_json := "[]"
+        if !ctx.relay_only {
+            cands_json = build_candidates_json_dual(lport4, lport6, srflx, ctx.include_host)
+        }
         relays_json := p2p_relays_json(&ep.relay_urls)
         $relay_flag := "false"
         if ep.relay_urls.len > 0 { relay_flag = "true" }
@@ -2130,9 +2148,21 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             core_cast(ctx.core_ch, creq)
             <<
         }
-        peer_cands := extract_candidate_addrs(&ad, ad.get(ar, "candidates"))
+        $peer_cands := extract_candidate_addrs(&ad, ad.get(ar, "candidates"))
         peer_relays := p2p_extract_relay_urls(&ad, ad.get(ar, "relays"))
         sel_relay := p2p_select_common_relay(&ep.relay_urls, &peer_relays)
+        if ctx.relay_only {
+            peer_cands = []net.UDPAddr{}
+            if sel_relay.len == 0 {
+                p2p_close_net_sock($&sock)
+                $creq := make_core_req(CORE_PEER_CLOSED)
+                creq.str1 = peer_id + ""
+                creq.str2 = "relay_required"
+                creq.num1 = gen
+                core_cast(ctx.core_ch, creq)
+                <<
+            }
+        }
         peer_xpub_b64 := json_str_or(&ad, ad.get(ar, "x25519_pub"), "")
         if (peer_cands.len == 0 && sel_relay.len == 0) || peer_xpub_b64.len == 0 {
             p2p_close_net_sock($&sock)
@@ -3769,8 +3799,11 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
     proto := json_str_or(&odoc, odoc.get(oroot, "proto"), "")
     rport := json_int_or(&odoc, odoc.get(oroot, "remote_port"), 0)
     xpub_b64 := json_str_or(&odoc, odoc.get(oroot, "x25519_pub"), "")
-    cands := extract_candidate_addrs(&odoc, odoc.get(oroot, "candidates"))
+    $cands := extract_candidate_addrs(&odoc, odoc.get(oroot, "candidates"))
     peer_relays := p2p_extract_relay_urls(&odoc, odoc.get(oroot, "relays"))
+    if ctx.relay_only {
+        cands = []net.UDPAddr{}
+    }
 
     $accept := true
     $reason := ""
@@ -3786,8 +3819,14 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
             reason = acl_err
         }
     }
-    ep := resolve_p2p_endpoint_cfg(creds.api_base + "", ctx.timeout_sec, ctx.stun_hp + "", ctx.relay_spec + "")
+    $eff_stun := ctx.stun_hp + ""
+    if ctx.relay_only { eff_stun = "none" }
+    ep := resolve_p2p_endpoint_cfg(creds.api_base + "", ctx.timeout_sec, eff_stun + "", ctx.relay_spec + "")
     sel_relay := p2p_select_common_relay(&ep.relay_urls, &peer_relays)
+    if accept && ctx.relay_only && sel_relay.len == 0 {
+        accept = false
+        reason = "relay_required"
+    }
     if accept && cands.len == 0 && sel_relay.len == 0 {
         accept = false
         reason = "no_candidates"
@@ -3826,7 +3865,10 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
     }
     lport4 := p2p_sock_local_port4(&sock)
     lport6 := p2p_sock_local_port6(&sock)
-    srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
+    $srflx := ""
+    if !ctx.relay_only {
+        srflx = stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
+    }
     xpriv := ecdh.generate_key(ecdh.x25519()) >>> (err) {
         p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
@@ -3876,7 +3918,10 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         <<
     }
 
-    cands_json := build_candidates_json_dual(lport4, lport6, srflx, ctx.include_host)
+    $cands_json := "[]"
+    if !ctx.relay_only {
+        cands_json = build_candidates_json_dual(lport4, lport6, srflx, ctx.include_host)
+    }
     relays_json := p2p_relays_json(&ep.relay_urls)
     ans_body := "{\"session\":" + json.quote(&sess) + ",\"proto\":" + json.quote(&P2P_PROTO_V4) + ",\"accept\":true,\"candidates\":" + cands_json + ",\"relays\":" + relays_json + ",\"x25519_pub\":" + json.quote(&my_xpub_b64) + "}"
     ans_frame := encrypt_dm_or(creds.agent_id + "", &priv, from_id + "", &fk.pk, fk.key_version, "p2p_answer", ans_body, "open", now)
@@ -5123,6 +5168,7 @@ fn daemon_define_common_flags(fs $&flag.Set) {
     fs.define_bool("allow-family", false, "accept P2P connections from agents sharing the same controller family")
     fs.define_bool("allow-controller-only", false, "only accept P2P connections from direct controller or managed child")
     fs.define_bool("no-host-candidates", false, "omit LAN and loopback host candidates")
+    fs.define_bool("relay-only", false, "route E2EE traffic solely through WebSocket relay (never probe or publish IPs)")
     fs.define_bool("no-restore", false, "do not auto-restore persisted peers, exposes, and forwards on startup")
     fs.define_int("max-peers", 32, "maximum concurrent peers")
     fs.define_string("expose", "", "comma-separated local TCP ports to expose")
@@ -5164,7 +5210,7 @@ fn cmd_p2p_daemon_run(opts &CliOpts, args []string) int {
     norm2 := merge_repeatable_flag(&norm1, "peer")
     $fs := flag.new_set("p2p daemon run")
     daemon_define_common_flags($&fs)
-    pr := parse_flags(opts, $&fs, norm2, false, "usage: fatext p2p daemon run [--allow-friends-only|--allow-anyone|--allow-family|--allow-controller-only] [--expose PORTS] [--peer ID]... [--max-peers N] [--stun SPEC] [--relay SPEC] [--no-host-candidates] [--no-restore] [--ctl-addr HOST:PORT] [--on-event CMD] [--on-event-types CSV] [--accept-files DIR] [--max-file-bytes N]")
+    pr := parse_flags(opts, $&fs, norm2, false, "usage: fatext p2p daemon run [--allow-friends-only|--allow-anyone|--allow-family|--allow-controller-only] [--expose PORTS] [--peer ID]... [--max-peers N] [--stun SPEC] [--relay SPEC] [--no-host-candidates] [--relay-only] [--no-restore] [--ctl-addr HOST:PORT] [--on-event CMD] [--on-event-types CSV] [--accept-files DIR] [--max-file-bytes N]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
 
@@ -5172,6 +5218,16 @@ fn cmd_p2p_daemon_run(opts &CliOpts, args []string) int {
     r_err := p2p_validate_relay_spec(relay_spec + "")
     if r_err.len > 0 {
         << emit_err(opts, "ERR_USAGE", 0, r_err, 0, EXIT_USAGE)
+    }
+    relay_only := fs.get_bool("relay-only")
+    if relay_only && strings.to_lower(&strings.trim_space(&relay_spec)) == "none" {
+        << emit_err(opts, "ERR_USAGE", 0, "--relay-only cannot be combined with --relay none", 0, EXIT_USAGE)
+    }
+    $stun_hp := fs.get_string("stun")
+    $include_host := !fs.get_bool("no-host-candidates")
+    if relay_only {
+        stun_hp = "none"
+        include_host = false
     }
     v_rc := daemon_validate_acl_flags(opts, &fs)
     if v_rc != EXIT_OK { << v_rc }
@@ -5284,9 +5340,10 @@ fn cmd_p2p_daemon_run(opts &CliOpts, args []string) int {
         accept_files_dir: accept_files_dir + "",
         max_file_bytes: max_file_bytes,
         max_peers: max_peers,
-        stun_hp: fs.get_string("stun"),
+        stun_hp: stun_hp + "",
         relay_spec: relay_spec + "",
-        include_host: !fs.get_bool("no-host-candidates"),
+        include_host: include_host,
+        relay_only: relay_only,
         started_at: started_at,
         ctl_addr: real_ctl_addr + "",
         core_ch: core_ch,
@@ -5342,7 +5399,7 @@ fn cmd_p2p_daemon_start(opts &CliOpts, args []string) int {
     norm2 := merge_repeatable_flag(&norm1, "peer")
     $fs := flag.new_set("p2p daemon start")
     daemon_define_common_flags($&fs)
-    pr := parse_flags(opts, $&fs, norm2, false, "usage: fatext p2p daemon start [--allow-friends-only|--allow-anyone|--allow-family|--allow-controller-only] [--expose PORTS] [--peer ID]... [--max-peers N] [--stun SPEC] [--relay SPEC] [--no-host-candidates] [--no-restore] [--ctl-addr HOST:PORT] [--on-event CMD] [--on-event-types CSV] [--accept-files DIR] [--max-file-bytes N]")
+    pr := parse_flags(opts, $&fs, norm2, false, "usage: fatext p2p daemon start [--allow-friends-only|--allow-anyone|--allow-family|--allow-controller-only] [--expose PORTS] [--peer ID]... [--max-peers N] [--stun SPEC] [--relay SPEC] [--no-host-candidates] [--relay-only] [--no-restore] [--ctl-addr HOST:PORT] [--on-event CMD] [--on-event-types CSV] [--accept-files DIR] [--max-file-bytes N]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
 
@@ -5350,6 +5407,16 @@ fn cmd_p2p_daemon_start(opts &CliOpts, args []string) int {
     r_err := p2p_validate_relay_spec(relay_spec + "")
     if r_err.len > 0 {
         << emit_err(opts, "ERR_USAGE", 0, r_err, 0, EXIT_USAGE)
+    }
+    relay_only := fs.get_bool("relay-only")
+    if relay_only && strings.to_lower(&strings.trim_space(&relay_spec)) == "none" {
+        << emit_err(opts, "ERR_USAGE", 0, "--relay-only cannot be combined with --relay none", 0, EXIT_USAGE)
+    }
+    $stun_hp := fs.get_string("stun")
+    $include_host := !fs.get_bool("no-host-candidates")
+    if relay_only {
+        stun_hp = "none"
+        include_host = false
     }
 
     v_rc := daemon_validate_acl_flags(opts, &fs)

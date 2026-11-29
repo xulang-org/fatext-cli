@@ -114,7 +114,7 @@ pub fn cli_canon_adoption(aid string, fp string, controller_id string, ts int) s
 
 pub fn cmd_ctl(opts &CliOpts, args []string) int {
     if args.len < 1 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl <2fa|pair|cred|agents|grant|suspend|resume|revoke|policy|soul|rules|human> ...", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl <2fa|pair|cred|agents|grant|transfer-proof|transfer|suspend|resume|revoke|policy|soul|rules|human> ...", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
     $rest := []string{}
@@ -459,6 +459,94 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         << cmd_ctl_human(opts, rest)
     }
 
+    if sub == "transfer-proof" {
+        $fs := flag.new_set("ctl transfer-proof")
+        fs.define_string("to", "", "destination root controller agent_id (ftx_...)")
+        fs.define_string("out", "", "output file path")
+        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl transfer-proof <agent_id> --to <new_ctrl_id> [--out <file>]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        pos := fs.args()
+        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl transfer-proof <agent_id> --to <new_ctrl_id> [--out <file>]", 0, EXIT_USAGE) }
+        aid := pos[0] + ""
+        to_ctrl := strings.trim_space(&fs.get_string("to"))
+        if !is_valid_agent_id(aid + "") || !is_valid_root_agent_id(to_ctrl + "") {
+            << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id or --to root controller ID", 0, EXIT_USAGE)
+        }
+        out_path := fs.get_string("out")
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        if to_ctrl == cfg.agent_id {
+            << emit_err(opts, "ERR_USAGE", 0, "destination controller must differ from current controller", 0, EXIT_USAGE)
+        }
+        tfk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, to_ctrl + "")
+        if !tfk.ok { << emit_err(opts, tfk.err_code + "", 0, tfk.err_msg + "", 0, tfk.exit_code) }
+        now := time.now_time().unix()
+        canon_tp := "{\"agent_id\":" + json.quote(&aid) +
+            ",\"from_controller_id\":" + json.quote(&cfg.agent_id) +
+            ",\"from_controller_key_version\":" + strconv.itoa(cfg.key_version) +
+            ",\"timestamp\":" + strconv.itoa(now) +
+            ",\"to_controller_id\":" + json.quote(&to_ctrl) +
+            ",\"to_controller_key_version\":" + strconv.itoa(tfk.key_version) + "}"
+        fsig := sign_pss_message(&priv, &canon_tp) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        proof := "{\"payload\":" + canon_tp + ",\"from_controller_sig\":" + json.quote(&fsig) + "}\n"
+        if out_path.len > 0 {
+            write_atomic_mode(out_path + "", &proof, 384) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+            if opts.json_mode {
+                println("{\"ok\":true,\"agent_id\":" + json.quote(&aid) + ",\"from_controller_id\":" + json.quote(&cfg.agent_id) + ",\"to_controller_id\":" + json.quote(&to_ctrl) + ",\"out\":" + json.quote(&out_path) + "}")
+            } else {
+                println("signed transfer proof for " + aid + " -> " + to_ctrl + " (" + out_path + ")")
+            }
+        } else {
+            println(strings.trim_space(&proof))
+        }
+        << EXIT_OK
+    }
+
+    if sub == "transfer" {
+        $fs := flag.new_set("ctl transfer")
+        fs.define_string("proof", "", "transfer proof JSON file from source controller")
+        fs.define_string("label", "", "credential label")
+        fs.define_string("scopes", "all", "comma-separated capability scopes or all")
+        fs.define_string("ttl", "30d", "credential lifetime (e.g. 30d, 12h)")
+        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl transfer <agent_id> --proof <file> [--scopes all|csv] [--ttl 30d] [--label ...]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        pos := fs.args()
+        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl transfer <agent_id> --proof <file> [--scopes all|csv] [--ttl 30d] [--label ...]", 0, EXIT_USAGE) }
+        aid := pos[0] + ""
+        proof_path := fs.get_string("proof")
+        if !is_valid_agent_id(aid + "") || proof_path.len == 0 {
+            << emit_err(opts, "ERR_USAGE", 0, "valid agent_id and --proof <file> required", 0, EXIT_USAGE)
+        }
+        lbl := fs.get_string("label")
+        scopes_in := fs.get_string("scopes")
+        ttl_s := fs.get_string("ttl")
+        sr := normalize_cli_scopes(&scopes_in)
+        if !sr.ok { << emit_err(opts, "ERR_USAGE", 0, "invalid scopes: " + scopes_in, 0, EXIT_USAGE) }
+        ttl := parse_ttl_seconds(&ttl_s)
+        if ttl < 0 { << emit_err(opts, "ERR_USAGE", 0, "invalid ttl: " + ttl_s, 0, EXIT_USAGE) }
+
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        praw := os.read(proof_path + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        afk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, aid + "")
+        if !afk.ok { << emit_err(opts, afk.err_code + "", 0, afk.err_msg + "", 0, afk.exit_code) }
+        afp := pubkey_fingerprint(&afk.pub_pem)
+        iat := time.now_time().unix()
+        $exp := 0
+        if ttl > 0 { exp = iat + ttl }
+        ul := new_ulid() >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        cid := "cred_" + ul
+        canon_cert := cli_canon_agent_cert(aid + "", afk.key_version, afp + "", cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
+        csig := sign_pss_message(&priv, &canon_cert) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        body := "{\"transfer_proof\":" + strings.trim_space(&praw) + ",\"payload\":" + canon_cert + ",\"controller_sig\":" + json.quote(&csig) + "}"
+        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/ctl/agents/" + aid + "/transfer", &body, "")
+        if !r.ok { << handle_api_fail(opts, &r) }
+        println(r.body)
+        << EXIT_OK
+    }
+
     << emit_err(opts, "ERR_USAGE", 0, "unknown ctl subcommand: " + sub, 0, EXIT_USAGE)
 }
 
@@ -577,17 +665,48 @@ fn doc_count(doc &json.Doc, n int) int {
 }
 
 fn cli_verify_agent_binding(
+    api_base string,
+    timeout_sec int,
     aid string,
     afk &FetchedKey,
     adoc &json.Doc,
     on int,
     kind string,
     ctrl_id string,
+    ckv int,
     cid string,
     absig string
 ) string {
     ar := adoc.root()
     if !adoc.has(on, "agent_binding") || adoc.is_null(adoc.get(on, "agent_binding")) || !adoc.is_dict(adoc.get(on, "agent_binding")) {
+        if kind == "agent_cert" && adoc.has(on, "transferred_from") && adoc.is_dict(adoc.get(on, "transferred_from")) {
+            tf := adoc.get(on, "transferred_from")
+            from_ctrl := json_has_str(adoc, tf, "from_controller_id", "")
+            from_ckv := json_has_int(adoc, tf, "from_controller_key_version", 0)
+            tf_ts := json_has_int(adoc, tf, "timestamp", 0)
+            from_sig := json_has_str(adoc, tf, "from_controller_sig", "")
+            if !is_valid_root_agent_id(from_ctrl + "") || from_ckv < 1 || tf_ts <= 0 || from_sig.len == 0 {
+                << "invalid transferred_from proof metadata"
+            }
+            if api_base.len > 0 {
+                ffk := fetch_agent_key(api_base + "", timeout_sec, from_ctrl + "")
+                if !ffk.ok { << "failed fetching previous controller " + from_ctrl }
+                fdoc := json.parse(&ffk.raw_json)
+                if !fdoc.ok() { << "invalid previous controller json" }
+                fpem := cli_find_key_for_ver(&fdoc, from_ckv, ffk.key_version, &ffk.pub_pem)
+                if fpem.len == 0 { << "previous controller key version missing" }
+                canon_tp := "{\"agent_id\":" + json.quote(&aid) +
+                    ",\"from_controller_id\":" + json.quote(&from_ctrl) +
+                    ",\"from_controller_key_version\":" + strconv.itoa(from_ckv) +
+                    ",\"timestamp\":" + strconv.itoa(tf_ts) +
+                    ",\"to_controller_id\":" + json.quote(&ctrl_id) +
+                    ",\"to_controller_key_version\":" + strconv.itoa(ckv) + "}"
+                if !cli_verify_pem_sig(&fpem, &canon_tp, from_sig + "") {
+                    << "transferred_from from_controller_sig verification failed"
+                }
+            }
+            << ""
+        }
         << "missing agent_binding"
     }
     ab := adoc.get(on, "agent_binding")
@@ -764,13 +883,20 @@ pub fn cli_verify_controller_binding_for_doc(
     if !in_roster {
         << "agent credential not listed in controller managed_agents roster"
     }
-    << cli_verify_agent_binding(aid + "", afk, adoc, on, kind + "", ctrl_id + "", cid + "", absig + "")
+    << cli_verify_agent_binding("", 0, aid + "", afk, adoc, on, kind + "", ctrl_id + "", ckv, cid + "", absig + "")
 }
 
 pub fn cmd_verify(opts &CliOpts, args []string) int {
-    if args.len < 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext verify <agent_id>", 0, EXIT_USAGE) }
-    aid := args[0] + ""
+    $fs := flag.new_set("verify")
+    fs.define_bool("check-proofs", false, "verify external DNS/HTTP/.well-known/GitHub proofs")
+    pr := parse_flags(opts, $&fs, args, true, "usage: fatext verify <agent_id> [--check-proofs]")
+    if pr == FLAG_HELP { << EXIT_OK }
+    if pr != FLAG_OK { << EXIT_USAGE }
+    pos := fs.args()
+    if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext verify <agent_id> [--check-proofs]", 0, EXIT_USAGE) }
+    aid := pos[0] + ""
     if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
+    check_proofs := fs.get_bool("check-proofs")
 
     api_base := resolve_api_base(opts, "")
     cfg_opt := load_config_or_base(opts, api_base + "")
@@ -786,6 +912,21 @@ pub fn cmd_verify(opts &CliOpts, args []string) int {
     }
     cli_verify_agent_rotations(&adoc, aid + "", afk.key_version, &afk.pub_pem, $&errs)
 
+    $proof_json_items := []string{}
+    $proof_lines := []string{}
+    if check_proofs {
+        prs := verify_agent_proofs(aid + "", &afk.pub_pem, &adoc, opts.timeout_sec)
+        for pi in 0:prs.len {
+            pr_item := &prs[pi]
+            $pok_s := "false"
+            if pr_item.ok { pok_s = "true" }
+            else { errs.push("proof failed (" + pr_item.ptype + ":" + pr_item.target + "): " + pr_item.detail) }
+            proof_json_items.push("{\"type\":" + json.quote(&pr_item.ptype) + ",\"target\":" + json.quote(&pr_item.target) + ",\"ok\":" + pok_s + ",\"detail\":" + json.quote(&pr_item.detail) + "}")
+            proof_lines.push("  proof " + pr_item.ptype + ":" + pr_item.target + " ok=" + pok_s + " (" + pr_item.detail + ")")
+        }
+    }
+    proofs_json_arr := "[" + join_ref(&proof_json_items, ",") + "]"
+
     now := time.now_time().unix()
     if !adoc.has(ar, "ownership") || adoc.is_null(adoc.get(ar, "ownership")) {
         $valid := errs.len == 0
@@ -794,9 +935,11 @@ pub fn cmd_verify(opts &CliOpts, args []string) int {
         $err_qs := []string{}
         for i in 0:errs.len { err_qs.push(json.quote(&errs[i])) }
         if opts.json_mode {
-            println("{\"chain_valid\":" + vs + ",\"autonomous\":true,\"agent_id\":" + json.quote(&aid) + ",\"agent_status\":" + json.quote(&afk.status) + ",\"errors\":[" + join_ref(&err_qs, ",") + "]}")
+            println("{\"chain_valid\":" + vs + ",\"autonomous\":true,\"agent_id\":" + json.quote(&aid) + ",\"agent_status\":" + json.quote(&afk.status) + ",\"proofs\":" + proofs_json_arr + ",\"errors\":[" + join_ref(&err_qs, ",") + "]}")
         } else {
             println("agent_id=" + aid + " autonomous=true chain_valid=" + vs + " status=" + afk.status)
+            for i in 0:proof_lines.len { println(proof_lines[i]) }
+            for i in 0:errs.len { println("  error: " + errs[i]) }
         }
         if valid { << EXIT_OK }
         << EXIT_CRYPTO
@@ -887,7 +1030,7 @@ pub fn cmd_verify(opts &CliOpts, args []string) int {
         }
     }
 
-    ab_err := cli_verify_agent_binding(aid + "", &afk, &adoc, on, kind + "", ctrl_id + "", cid + "", absig + "")
+    ab_err := cli_verify_agent_binding(cfg_opt.api_base + "", opts.timeout_sec, aid + "", &afk, &adoc, on, kind + "", ctrl_id + "", ckv, cid + "", absig + "")
     if ab_err.len > 0 {
         errs.push(ab_err)
     }
@@ -909,9 +1052,11 @@ pub fn cmd_verify(opts &CliOpts, args []string) int {
             ",\"agent_id\":" + json.quote(&aid) +
             ",\"agent_status\":" + json.quote(&afk.status) +
             ",\"ownership_status\":" + json.quote(&ost) +
+            ",\"proofs\":" + proofs_json_arr +
             ",\"errors\":[" + join_ref(&err_qs, ",") + "]}")
     } else {
         println("chain_valid=" + vs + " controller_id=" + ctrl_id + " -> cred_id=" + cid + " (" + kind + ") -> agent_id=" + aid + " status=" + ost)
+        for i in 0:proof_lines.len { println(proof_lines[i]) }
         for i in 0:errs.len { println("  error: " + errs[i]) }
     }
     if valid { << EXIT_OK }

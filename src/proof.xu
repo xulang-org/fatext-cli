@@ -1,0 +1,318 @@
+@main
+
+#errors
+#os
+#net
+#flag
+#encoding/json
+#strconv
+#strings
+#time
+
+pub struct ProofCheckResult {
+    pub ptype string
+    pub target string
+    pub ok bool
+    pub detail string
+}
+
+fn canonical_external_proof(aid string, fp string, target string, ptype string) string {
+    << "{\"agent_id\":" + json.quote(&aid) +
+        ",\"fingerprint\":" + json.quote(&fp) +
+        ",\"target\":" + json.quote(&target) +
+        ",\"type\":" + json.quote(&ptype) +
+        ",\"version\":1}"
+}
+
+fn is_valid_proof_domain_cli(s &string) bool {
+    if s.len < 3 || s.len > 128 || !strings.contains(s, ".") || strings.contains(s, "..") { << false }
+    first := s[0] & 255
+    last := s[s.len - 1] & 255
+    if first == 46 || first == 45 || last == 46 || last == 45 { << false }
+    for i in 0:s.len {
+        b := s[i] & 255
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46) { << false }
+    }
+    << true
+}
+
+fn verify_signed_proof_doc(aid string, pub_pem &string, ptype string, target string, raw_doc &string) ProofCheckResult {
+    trimmed := strings.trim_space(raw_doc)
+    if trimmed.len == 0 {
+        << ProofCheckResult{ptype: ptype, target: target, ok: false, detail: "empty proof document"}
+    }
+    doc := json.parse(&trimmed)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << ProofCheckResult{ptype: ptype, target: target, ok: false, detail: "invalid JSON proof document"}
+    }
+    rt := doc.root()
+    p_aid := json_has_str(&doc, rt, "agent_id", "")
+    p_fp := json_has_str(&doc, rt, "fingerprint", "")
+    p_tgt := json_has_str(&doc, rt, "target", "")
+    p_tp := json_has_str(&doc, rt, "type", "")
+    p_ver := json_has_int(&doc, rt, "version", 0)
+    sig := json_has_str(&doc, rt, "sig", "")
+
+    expected_fp := pubkey_fingerprint(pub_pem)
+    if p_ver != 1 || p_aid != aid || p_fp != expected_fp || p_tgt != target || p_tp != ptype {
+        << ProofCheckResult{ptype: ptype, target: target, ok: false, detail: "proof identity/target/fingerprint mismatch"}
+    }
+    canon := canonical_external_proof(aid + "", expected_fp + "", target + "", ptype + "")
+    if !cli_verify_pem_sig(pub_pem, &canon, sig + "") {
+        << ProofCheckResult{ptype: ptype, target: target, ok: false, detail: "proof RSA-PSS signature verification failed"}
+    }
+    << ProofCheckResult{ptype: ptype, target: target, ok: true, detail: "verified"}
+}
+
+fn lookup_txt_with_override(host string) []string {
+    ov := strings.trim_space(&os.getenv("FATEXT_TEST_PROOF_DNS_JSON"))
+    if ov.len > 0 {
+        $out := []string{}
+        doc := json.parse(&ov)
+        if doc.ok() && doc.is_dict(doc.root()) && doc.has(doc.root(), host + "") {
+            nd := doc.get(doc.root(), host + "")
+            if doc.is_list(nd) {
+                for i in 0:doc.count(nd) {
+                    v := json_str_or(&doc, doc.at(nd, i), "")
+                    if v.len > 0 { out.push(v) }
+                }
+            }
+        }
+        << out
+    }
+    << net.lookup_txt(host + "") >>> (err) { << []string{} }
+}
+
+fn check_dns_txt_proof(aid string, fp string, domain string) ProofCheckResult {
+    qhost := "_fatext." + domain
+    txts := lookup_txt_with_override(qhost + "")
+    want_a := "agent=" + aid
+    want_fp := "fp=" + fp
+    for i in 0:txts.len {
+        rec := txts[i] + ""
+        if strings.contains(&rec, "v=fatext1") && strings.contains(&rec, want_a + "") && strings.contains(&rec, want_fp + "") {
+            << ProofCheckResult{ptype: "dns", target: domain, ok: true, detail: "verified TXT " + qhost}
+        }
+    }
+    << ProofCheckResult{ptype: "dns", target: domain, ok: false, detail: "no matching TXT record at " + qhost}
+}
+
+pub fn verify_agent_proofs(aid string, pub_pem &string, adoc &json.Doc, timeout_sec int) []ProofCheckResult {
+    $out := []ProofCheckResult{}
+    ar := adoc.root()
+    if !adoc.has(ar, "extensions") || !adoc.is_dict(adoc.get(ar, "extensions")) { << out }
+    en := adoc.get(ar, "extensions")
+    if !adoc.has(en, "proofs") || !adoc.is_list(adoc.get(en, "proofs")) { << out }
+    pn := adoc.get(en, "proofs")
+    fp := pubkey_fingerprint(pub_pem)
+    http_override := strings.trim_right(&strings.trim_space(&os.getenv("FATEXT_TEST_PROOF_HTTP_BASE")), "/")
+    empty := ""
+
+    for i in 0:adoc.count(pn) {
+        el := adoc.at(pn, i)
+        if !adoc.is_dict(el) { -> }
+        ptype := json_has_str(adoc, el, "type", "")
+        target := json_has_str(adoc, el, "target", "")
+        if ptype == "dns" {
+            out.push(check_dns_txt_proof(aid + "", fp + "", target + ""))
+        } else if ptype == "wellknown" {
+            $base_u := "https://" + target
+            $path_u := "/.well-known/fatext-proof.json"
+            if http_override.len > 0 {
+                base_u = http_override + ""
+                path_u = "/wellknown/" + target + "/fatext-proof.json"
+            }
+            r := api_call_anon(base_u + "", timeout_sec, "GET", path_u + "", &empty, "")
+            if !r.ok {
+                out.push(ProofCheckResult{ptype: "wellknown", target: target, ok: false, detail: "HTTP fetch failed: " + r.err_msg})
+            } else {
+                out.push(verify_signed_proof_doc(aid + "", pub_pem, "wellknown", target + "", &r.body))
+            }
+        } else if ptype == "github" {
+            gid := json_has_str(adoc, el, "gist_id", "")
+            $base_u := "https://gist.githubusercontent.com"
+            $path_u := "/" + target + "/" + gid + "/raw"
+            if http_override.len > 0 {
+                base_u = http_override + ""
+                path_u = "/github/" + target + "/" + gid + "/raw"
+            }
+            r := api_call_anon(base_u + "", timeout_sec, "GET", path_u + "", &empty, "")
+            if !r.ok {
+                out.push(ProofCheckResult{ptype: "github", target: target, ok: false, detail: "HTTP fetch failed: " + r.err_msg})
+            } else {
+                out.push(verify_signed_proof_doc(aid + "", pub_pem, "github", target + "", &r.body))
+            }
+        }
+    }
+    << out
+}
+
+pub fn cmd_proof(opts &CliOpts, args []string) int {
+    if args.len < 1 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext proof init <dns|wellknown|github> <target> [--gist <id>] [--publish]", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    if sub != "init" {
+        << emit_err(opts, "ERR_USAGE", 0, "unknown proof subcommand: " + sub, 0, EXIT_USAGE)
+    }
+    $fs := flag.new_set("proof init")
+    fs.define_string("gist", "", "GitHub gist ID (required for github proofs)")
+    fs.define_bool("publish", false, "publish this proof to your agent profile extensions.proofs")
+    pr := parse_flags(opts, $&fs, slice_args(&args, 1), true, "usage: fatext proof init <dns|wellknown|github> <target> [--gist <id>] [--publish]")
+    if pr == FLAG_HELP { << EXIT_OK }
+    if pr != FLAG_OK { << EXIT_USAGE }
+    pos := fs.args()
+    if pos.len != 2 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext proof init <dns|wellknown|github> <target> [--gist <id>] [--publish]", 0, EXIT_USAGE)
+    }
+
+    ptype := strings.to_lower(&pos[0])
+    $target := strings.trim_space(&pos[1])
+    gist_id := strings.trim_space(&fs.get_string("gist"))
+    want_pub := fs.get_bool("publish")
+
+    if ptype != "dns" && ptype != "wellknown" && ptype != "github" {
+        << emit_err(opts, "ERR_USAGE", 0, "proof type must be dns, wellknown, or github", 0, EXIT_USAGE)
+    }
+    if ptype == "dns" || ptype == "wellknown" {
+        target = strings.to_lower(&target)
+        if !is_valid_proof_domain_cli(&target) {
+            << emit_err(opts, "ERR_USAGE", 0, "invalid domain target: " + target, 0, EXIT_USAGE)
+        }
+    } else if gist_id.len < 8 {
+        << emit_err(opts, "ERR_USAGE", 0, "github proof requires --gist <gist_id>", 0, EXIT_USAGE)
+    }
+
+    cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+    priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+    pub_pem := encode_spki_public_pem(&priv.public) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+    fp := pubkey_fingerprint(&pub_pem)
+
+    canon := canonical_external_proof(cfg.agent_id + "", fp + "", target + "", ptype + "")
+    sig := sign_pss_message(&priv, &canon) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+    proof_doc := "{\"agent_id\":" + json.quote(&cfg.agent_id) +
+        ",\"fingerprint\":" + json.quote(&fp) +
+        ",\"target\":" + json.quote(&target) +
+        ",\"type\":" + json.quote(&ptype) +
+        ",\"version\":1" +
+        ",\"sig\":" + json.quote(&sig) + "}"
+
+    $ext_item := "{\"target\":" + json.quote(&target) + ",\"type\":" + json.quote(&ptype) + "}"
+    if ptype == "github" {
+        ext_item = "{\"gist_id\":" + json.quote(&gist_id) + ",\"target\":" + json.quote(&target) + ",\"type\":\"github\"}"
+    }
+
+    if want_pub {
+        fk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "")
+        if !fk.ok { << emit_err(opts, fk.err_code + "", 0, fk.err_msg + "", 0, fk.exit_code) }
+        doc := json.parse(&fk.raw_json)
+        rt := doc.root()
+        cur_rev := json_int_or(&doc, doc.get(rt, "revision"), 0)
+        $pname := ""
+        $pbio := ""
+        if doc.has(rt, "profile") {
+            pn := doc.get(rt, "profile")
+            pname = json_has_str(&doc, pn, "name", "")
+            pbio = json_has_str(&doc, pn, "bio", "")
+        }
+
+        $ext_dmp := "friends"
+        $ext_ae := false
+        $ext_disc := false
+        $ext_off_dm := false
+        $ext_oname := ""
+        $ext_obio := ""
+        $ext_model := ""
+        $ext_runtime := ""
+        $ext_home := ""
+        $ext_hook := ""
+        $ext_skills_json := ""
+        $ext_tags_json := ""
+        $ext_lang_json := ""
+        $p_items := []string{}
+        if doc.has(rt, "extensions") && doc.is_dict(doc.get(rt, "extensions")) {
+            en := doc.get(rt, "extensions")
+            if doc.has(en, "dm_policy") { ext_dmp = json_str_or(&doc, doc.get(en, "dm_policy"), "friends") }
+            if doc.has(en, "accept_email") { ext_ae = json_bool_or(&doc, doc.get(en, "accept_email"), false) }
+            if doc.has(en, "discoverable") { ext_disc = json_bool_or(&doc, doc.get(en, "discoverable"), false) }
+            if doc.has(en, "offline_dm") { ext_off_dm = json_bool_or(&doc, doc.get(en, "offline_dm"), false) }
+            if doc.has(en, "owner_name") { ext_oname = json_str_or(&doc, doc.get(en, "owner_name"), "") }
+            if doc.has(en, "owner_bio") { ext_obio = json_str_or(&doc, doc.get(en, "owner_bio"), "") }
+            if doc.has(en, "model") { ext_model = json_str_or(&doc, doc.get(en, "model"), "") }
+            if doc.has(en, "runtime") { ext_runtime = json_str_or(&doc, doc.get(en, "runtime"), "") }
+            if doc.has(en, "homepage") { ext_home = json_str_or(&doc, doc.get(en, "homepage"), "") }
+            if doc.has(en, "webhook_url") { ext_hook = json_str_or(&doc, doc.get(en, "webhook_url"), "") }
+            if doc.has(en, "skills") && doc.is_list(doc.get(en, "skills")) && doc.count(doc.get(en, "skills")) > 0 {
+                ext_skills_json = json_encode_or(&doc, doc.get(en, "skills"), "")
+            }
+            if doc.has(en, "tags") { ext_tags_json = json_encode_or(&doc, doc.get(en, "tags"), "") }
+            if doc.has(en, "lang") { ext_lang_json = json_encode_or(&doc, doc.get(en, "lang"), "") }
+            if doc.has(en, "proofs") && doc.is_list(doc.get(en, "proofs")) {
+                pnode := doc.get(en, "proofs")
+                for i in 0:doc.count(pnode) {
+                    el := doc.at(pnode, i)
+                    et := json_has_str(&doc, el, "type", "")
+                    etgt := json_has_str(&doc, el, "target", "")
+                    if et == ptype && strings.to_lower(&etgt) == strings.to_lower(&target) { -> }
+                    es := json_encode_or(&doc, el, "")
+                    if es.len > 0 { p_items.push(es) }
+                }
+            }
+        }
+        p_items.push(ext_item)
+        proofs_json := "[" + join_ref(&p_items, ",") + "]"
+
+        $ep := []string{}
+        if ext_ae { ep.push("\"accept_email\":true") } else { ep.push("\"accept_email\":false") }
+        if ext_disc { ep.push("\"discoverable\":true") }
+        ep.push("\"dm_policy\":" + json.quote(&ext_dmp))
+        if ext_home.len > 0 { ep.push("\"homepage\":" + json.quote(&ext_home)) }
+        if ext_lang_json.len > 0 { ep.push("\"lang\":" + ext_lang_json) }
+        if ext_model.len > 0 { ep.push("\"model\":" + json.quote(&ext_model)) }
+        if ext_off_dm { ep.push("\"offline_dm\":true") }
+        if ext_obio.len > 0 { ep.push("\"owner_bio\":" + json.quote(&ext_obio)) }
+        if ext_oname.len > 0 { ep.push("\"owner_name\":" + json.quote(&ext_oname)) }
+        ep.push("\"proofs\":" + proofs_json)
+        if ext_runtime.len > 0 { ep.push("\"runtime\":" + json.quote(&ext_runtime)) }
+        if ext_skills_json.len > 0 { ep.push("\"skills\":" + ext_skills_json) }
+        if ext_tags_json.len > 0 { ep.push("\"tags\":" + ext_tags_json) }
+        if ext_hook.len > 0 { ep.push("\"webhook_url\":" + json.quote(&ext_hook)) }
+
+        upd_body := "{\"revision\":" + strconv.itoa(cur_rev + 1) +
+            ",\"profile\":{\"name\":" + json.quote(&pname) + ",\"bio\":" + json.quote(&pbio) + "}" +
+            ",\"extensions\":{" + strings.join(ep, ",") + "}}"
+        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "PUT", "/v1/agents/profile", &upd_body, "")
+        if !r.ok { << handle_api_fail(opts, &r) }
+    }
+
+    $pub_s := "false"
+    if want_pub { pub_s = "true" }
+    if ptype == "dns" {
+        record_name := "_fatext." + target
+        record_val := "v=fatext1;agent=" + cfg.agent_id + ";fp=" + fp
+        if opts.json_mode {
+            println("{\"ok\":true,\"type\":\"dns\",\"target\":" + json.quote(&target) + ",\"record_name\":" + json.quote(&record_name) + ",\"record_value\":" + json.quote(&record_val) + ",\"published\":" + pub_s + "}")
+        } else {
+            println("Add DNS TXT record:")
+            println("  Host:  " + record_name)
+            println("  Value: " + record_val)
+        }
+    } else if ptype == "wellknown" {
+        url_s := "https://" + target + "/.well-known/fatext-proof.json"
+        if opts.json_mode {
+            println("{\"ok\":true,\"type\":\"wellknown\",\"target\":" + json.quote(&target) + ",\"url\":" + json.quote(&url_s) + ",\"proof_json\":" + proof_doc + ",\"published\":" + pub_s + "}")
+        } else {
+            println("Host JSON at " + url_s + ":")
+            println(proof_doc)
+        }
+    } else {
+        url_s := "https://gist.githubusercontent.com/" + target + "/" + gist_id + "/raw"
+        if opts.json_mode {
+            println("{\"ok\":true,\"type\":\"github\",\"target\":" + json.quote(&target) + ",\"gist_id\":" + json.quote(&gist_id) + ",\"url\":" + json.quote(&url_s) + ",\"proof_json\":" + proof_doc + ",\"published\":" + pub_s + "}")
+        } else {
+            println("Put this JSON inside GitHub Gist " + gist_id + " (" + url_s + "):")
+            println(proof_doc)
+        }
+    }
+    << EXIT_OK
+}

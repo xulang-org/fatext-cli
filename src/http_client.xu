@@ -12,6 +12,10 @@
 #strings
 #time
 
+const SSE_CONNECT_TIMEOUT_NS = 10000000000
+const SSE_READ_TIMEOUT_NS = 75000000000
+const SSE_MAX_LINE_BYTES = 1048576
+
 pub struct ApiResp {
     pub ok bool
     pub status int
@@ -60,7 +64,7 @@ pub fn api_call(api_base string, timeout_sec int, agent_id string, priv &rsa.Pri
     }
     if signed {
         ts := strconv.itoa(time.now_time().unix())
-        sig := sign_http_request(priv, method + "", path_and_query + "", ts + "", body) or (err) {
+        sig := sign_http_request(priv, method + "", path_and_query + "", ts + "", body) >>> (err) {
             << empty_api_err(false, "ERR_CRYPTO", err.msg())
         }
         if agent_id.len > 0 {
@@ -71,7 +75,7 @@ pub fn api_call(api_base string, timeout_sec int, agent_id string, priv &rsa.Pri
     }
 
     full_url := api_base + path_and_query
-    resp := cl.do_extra(method, full_url, extra, body) or (err) {
+    resp := cl.do_extra(method, full_url, extra, body) >>> (err) {
         << empty_api_err(true, "ERR_NETWORK", err.msg())
     }
     st := resp.status_code()
@@ -172,7 +176,7 @@ pub fn fetch_agent_key(api_base string, timeout_sec int, agent_id string) Fetche
         << FetchedKey{ok: false, exit_code: EXIT_CRYPTO, err_code: "ERR_CRYPTO", err_msg: "identity doc agent_id mismatch", agent_id: agent_id + "", status: "", key_version: 0, pub_pem: "", pk: dummy_pk, raw_json: r.body + "", self_sig_valid: false}
     }
     pem_s := json_has_str(&doc, rt, "current_public_key_pem", "")
-    pk := decode_spki_public_pem(&pem_s) or (err) {
+    pk := decode_spki_public_pem(&pem_s) >>> (err) {
         << FetchedKey{ok: false, exit_code: EXIT_CRYPTO, err_code: "ERR_CRYPTO", err_msg: err.msg(), agent_id: agent_id + "", status: "", key_version: 0, pub_pem: pem_s + "", pk: dummy_pk, raw_json: r.body + "", self_sig_valid: false}
     }
     status := json_has_str(&doc, rt, "status", "active")
@@ -235,28 +239,24 @@ fn strip_port(host string) string {
     << host + ""
 }
 
-const SSE_CONNECT_TIMEOUT_NS = 10000000000
-const SSE_READ_TIMEOUT_NS = 75000000000
-const SSE_MAX_LINE_BYTES = 1048576
-
-fn tc_write(tc $&tls.Conn, data &string) int { << tc.write(data) or >> }
-fn nc_write(c $&net.Conn, data &string) int { << c.write(data) or >> }
-fn tc_read(tc $&tls.Conn, n int) string { << tc.read(n) or >> }
-fn nc_read(c $&net.Conn, n int) string { << c.read(n) or >> }
-fn tc_close(tc $&tls.Conn) { tc.close() or (err) { << } }
-fn nc_close(c $&net.Conn) { c.close() or (err) { << } }
+fn tc_write(tc $&tls.Conn, data &string) int { << tc.write(data) >>> }
+fn nc_write(c $&net.Conn, data &string) int { << c.write(data) >>> }
+fn tc_read(tc $&tls.Conn, n int) string { << tc.read(n) >>> }
+fn nc_read(c $&net.Conn, n int) string { << c.read(n) >>> }
+fn tc_close(tc $&tls.Conn) { tc.close() >>> (err) { << } }
+fn nc_close(c $&net.Conn) { c.close() >>> (err) { << } }
 fn net_fd_close_q(fd int) {
     if fd >= 0 {
-        _ := net.conn_close(fd) or (err) { << }
+        _ := net.conn_close(fd) >>> (err) { << }
     }
 }
 
 fn tc_set_deadline_q(tc $&tls.Conn, dl int) {
-    _ := tc.set_deadline(dl) or (err) { << }
+    _ := tc.set_deadline(dl) >>> (err) { << }
 }
 
 fn nc_set_deadline_q(nc $&net.Conn, dl int) {
-    _ := nc.set_deadline(dl) or (err) { << }
+    _ := nc.set_deadline(dl) >>> (err) { << }
 }
 
 fn sse_set_deadline(sc $&SseConn, dur_ns int) {
@@ -272,17 +272,17 @@ fn sse_set_deadline(sc $&SseConn, dur_ns int) {
 fn sse_write_all(sc $&SseConn, data &string) int {
     sse_set_deadline(sc, SSE_CONNECT_TIMEOUT_NS)
     if sc.is_tls {
-        << tc_write($&sc.tc, data) or >>
+        << tc_write($&sc.tc, data) >>>
     }
-    << nc_write($&sc.conn, data) or >>
+    << nc_write($&sc.conn, data) >>>
 }
 
 fn sse_read_chunk(sc $&SseConn) string {
     sse_set_deadline(sc, SSE_READ_TIMEOUT_NS)
     if sc.is_tls {
-        << tc_read($&sc.tc, 8192) or >>
+        << tc_read($&sc.tc, 8192) >>>
     }
-    << nc_read($&sc.conn, 8192) or >>
+    << nc_read($&sc.conn, 8192) >>>
 }
 
 pub fn sse_close(sc $&SseConn) {
@@ -318,7 +318,7 @@ fn sse_read_raw_line(sc $&SseConn) string {
             sc.buf = ""
             << ""
         }
-        chunk := sse_read_chunk(sc) or (err) {
+        chunk := sse_read_chunk(sc) >>> (err) {
             sc.eof = true
             rem := sc.buf + ""
             sc.buf = ""
@@ -356,7 +356,7 @@ fn parse_chunk_size_hex(line &string) int {
 
 fn sse_read_raw_exact(sc $&SseConn, need int) string {
     while sc.buf.len < need {
-        chunk := sse_read_chunk(sc) or (err) {
+        chunk := sse_read_chunk(sc) >>> (err) {
             sc.eof = true
             << ""
         }
@@ -456,7 +456,7 @@ fn parse_http_status_line(line &string) int {
 pub fn sse_connect_into(api_base string, agent_id string, priv &rsa.PrivateKey, path_and_query string, sc $&SseConn) SseConnectOutcome {
     full := api_base + path_and_query
     $u := url.new_url()
-    u.parse(full) or (err) {
+    u.parse(full) >>> (err) {
         << SseConnectOutcome{ok: false, http_status: 0, err_msg: err.msg()}
     }
     scheme := u.scheme()
@@ -475,32 +475,32 @@ pub fn sse_connect_into(api_base string, agent_id string, priv &rsa.PrivateKey, 
     sc.eof = false
 
     if https {
-        $nc := net.dial_timeout("tcp", addr, SSE_CONNECT_TIMEOUT_NS) or (err) {
+        $nc := net.dial_timeout("tcp", addr, SSE_CONNECT_TIMEOUT_NS) >>> (err) {
             << SseConnectOutcome{ok: false, http_status: 0, err_msg: err.msg()}
         }
-        fd := nc.descriptor() or (err) {
+        fd := nc.descriptor() >>> (err) {
             nc_close($&nc)
             << SseConnectOutcome{ok: false, http_status: 0, err_msg: err.msg()}
         }
-        nc.set_deadline(time.now() + SSE_CONNECT_TIMEOUT_NS) or (err) {
+        nc.set_deadline(time.now() + SSE_CONNECT_TIMEOUT_NS) >>> (err) {
             net_fd_close_q(fd)
             << SseConnectOutcome{ok: false, http_status: 0, err_msg: err.msg()}
         }
         $cfg := tls.new_config(sni)
         cfg.set_next_protos(["http/1.1"])
-        sc.tc = tls.client(nc, &cfg) or (err) {
+        sc.tc = tls.client(nc, &cfg) >>> (err) {
             net_fd_close_q(fd)
             << SseConnectOutcome{ok: false, http_status: 0, err_msg: err.msg()}
         }
     } else {
-        sc.conn = net.dial_timeout("tcp", addr, SSE_CONNECT_TIMEOUT_NS) or (err) {
+        sc.conn = net.dial_timeout("tcp", addr, SSE_CONNECT_TIMEOUT_NS) >>> (err) {
             << SseConnectOutcome{ok: false, http_status: 0, err_msg: err.msg()}
         }
     }
 
     ts := strconv.itoa(time.now_time().unix())
     empty := ""
-    sig := sign_http_request(priv, "GET", path_and_query + "", ts + "", &empty) or (err) {
+    sig := sign_http_request(priv, "GET", path_and_query + "", ts + "", &empty) >>> (err) {
         sse_close(sc)
         << SseConnectOutcome{ok: false, http_status: 0, err_msg: err.msg()}
     }
@@ -513,7 +513,7 @@ pub fn sse_connect_into(api_base string, agent_id string, priv &rsa.PrivateKey, 
         "X-Agent-Id: " + agent_id + "\r\n" +
         "X-Timestamp: " + ts + "\r\n" +
         "X-Signature: " + sig + "\r\n\r\n"
-    _ := sse_write_all(sc, &req) or (err) {
+    _ := sse_write_all(sc, &req) >>> (err) {
         sse_close(sc)
         << SseConnectOutcome{ok: false, http_status: 0, err_msg: err.msg()}
     }

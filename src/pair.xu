@@ -43,7 +43,7 @@ fn pv_fail(ec int, code string, msg string) PairVoucherRes {
 
 fn generate_pair_id() string {
     b32 := "abcdefghijklmnopqrstuvwxyz234567"
-    rnd := rand.read(12) or >>
+    rnd := rand.read(12) >>>
     $out := "pair_"
     for i in 0:12 {
         idx := (rnd[i] & 255) % 32
@@ -66,15 +66,15 @@ pub fn pair_derive_keys(ecdh_raw &string, code_6d string, pair_id string, contro
     prk := hkdf.extract(&ikm, &salt)
 
     info_pk := "voucher-aead-key\n" + c_xpub + "\n" + w_xpub
-    pair_key := hkdf.expand(&prk, &info_pk, 32) or (err) {
+    pair_key := hkdf.expand(&prk, &info_pk, 32) >>> (err) {
         << PairDerived{ok: false, err: err.msg(), pair_key: "", worker_confirm: "", claim_secret_hex: "", claim_hash: ""}
     }
     info_ck := "worker-confirm\n" + c_xpub + "\n" + w_xpub
-    confirm_key := hkdf.expand(&prk, &info_ck, 32) or (err) {
+    confirm_key := hkdf.expand(&prk, &info_ck, 32) >>> (err) {
         << PairDerived{ok: false, err: err.msg(), pair_key: "", worker_confirm: "", claim_secret_hex: "", claim_hash: ""}
     }
     info_cs := "voucher-claim\n" + c_xpub + "\n" + w_xpub
-    claim_secret := hkdf.expand(&prk, &info_cs, 32) or (err) {
+    claim_secret := hkdf.expand(&prk, &info_cs, 32) >>> (err) {
         << PairDerived{ok: false, err: err.msg(), pair_key: "", worker_confirm: "", claim_secret_hex: "", claim_hash: ""}
     }
 
@@ -93,23 +93,23 @@ pub fn pair_derive_keys(ecdh_raw &string, code_6d string, pair_id string, contro
 }
 
 fn write_stderr_q(s string) {
-    _ := os.fd_write(2, s) or (err) { << }
+    _ := os.fd_write(2, s) >>> (err) { << }
 }
 
 fn safe_totp_code(sec_raw &string, step int) string {
-    << totp_code_for_step(sec_raw, step) or (err) { << "" }
+    << totp_code_for_step(sec_raw, step) >>> (err) { << "" }
 }
 
 fn safe_b64_decode(s string) string {
-    << base64.decode_string(s) or (err) { << "" }
+    << base64.decode_string(s) >>> (err) { << "" }
 }
 
 fn safe_ecdh_shared(priv &ecdh.PrivateKey, pubk &ecdh.PublicKey) string {
-    << priv.ecdh(pubk) or (err) { << "" }
+    << priv.ecdh(pubk) >>> (err) { << "" }
 }
 
 fn safe_reload_totp(home string, fallback &TotpConfig) TotpConfig {
-    << load_totp_config(home + "") or (err) {
+    << load_totp_config(home + "") >>> (err) {
         << TotpConfig{
             version: fallback.version,
             secret_b32: fallback.secret_b32 + "",
@@ -123,7 +123,7 @@ fn prompt_totp_code() string {
     write_stderr_q("Enter 6-digit Controller 2FA code: ")
     $buf := ""
     while buf.len < 64 {
-        ch := os.fd_read(0, 1) or (err) { <- }
+        ch := os.fd_read(0, 1) >>> (err) { <- }
         if ch.len == 0 { <- }
         b := ch[0] & 255
         if b == 10 { <- }
@@ -138,7 +138,7 @@ fn find_matched_totp_step(tcfg &TotpConfig, sec_raw &string, ecdh_raw &string, p
     for i in 0:3 {
         step := cur_step + offsets[i]
         if step <= tcfg.last_used_step || step < 0 { -> }
-        code := totp_code_for_step(sec_raw, step) or (err) { -> }
+        code := totp_code_for_step(sec_raw, step) >>> (err) { -> }
         pd := pair_derive_keys(ecdh_raw, code + "", pair_id + "", controller_id + "", c_xpub + "", w_xpub + "")
         if !pd.ok { -> }
         if subtle.constant_time_compare(&pd.worker_confirm, &w_confirm) == 1 {
@@ -179,26 +179,26 @@ pub fn cmd_ctl_pair(opts &CliOpts, args []string) int {
     ttl := parse_ttl_seconds(&ttl_s)
     if ttl < 0 { << emit_err(opts, "ERR_USAGE", 0, "invalid ttl: " + ttl_s, 0, EXIT_USAGE) }
 
-    cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-    priv := load_private_key_checked(cfg.home + "") or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-    $tcfg := load_totp_config(cfg.home + "") or (err) {
+    cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+    priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+    $tcfg := load_totp_config(cfg.home + "") >>> (err) {
         << emit_err(opts, "ERR_TOTP_NOT_CONFIGURED", 0, "controller 2FA not initialized; run `fatext ctl 2fa init` first", 0, EXIT_CONFIG)
     }
-    sec_raw := base32_decode_str(&tcfg.secret_b32) or (err) {
+    sec_raw := base32_decode_str(&tcfg.secret_b32) >>> (err) {
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
 
-    c_xpriv := ecdh.generate_key(ecdh.x25519()) or (err) {
+    c_xpriv := ecdh.generate_key(ecdh.x25519()) >>> (err) {
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
     c_xpub_b64 := base64.encode_to_string(c_xpriv.public_key().bytes())
-    pair_id := generate_pair_id() or (err) {
+    pair_id := generate_pair_id() >>> (err) {
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
     now0 := time.now_time().unix()
     expires_at := now0 + pair_timeout
     open_msg := pair_open_sign_msg(cfg.agent_id + "", pair_id + "", c_xpub_b64 + "", expires_at)
-    open_sig := sign_pss_message(&priv, &open_msg) or (err) {
+    open_sig := sign_pss_message(&priv, &open_msg) >>> (err) {
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
 
@@ -278,7 +278,7 @@ pub fn cmd_ctl_pair(opts &CliOpts, args []string) int {
 
                 w_raw := safe_b64_decode(w_xpub + "")
                 if w_raw.len == 32 {
-                    peer_xpub := ecdh.new_public_key(ecdh.x25519(), &w_raw) or (err) {
+                    peer_xpub := ecdh.new_public_key(ecdh.x25519(), &w_raw) >>> (err) {
                         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
                     }
                     ecdh_raw = safe_ecdh_shared(&c_xpriv, &peer_xpub)
@@ -320,7 +320,7 @@ pub fn cmd_ctl_pair(opts &CliOpts, args []string) int {
 
                 // Match succeeded: guard replay by updating last_used_step before delivering voucher
                 tcfg = TotpConfig{version: tcfg.version, secret_b32: tcfg.secret_b32 + "", created_at: tcfg.created_at, last_used_step: matched_step}
-                save_totp_config(cfg.home + "", &tcfg) or (err) {
+                save_totp_config(cfg.home + "", &tcfg) >>> (err) {
                     << emit_err(opts, "ERR_CONFIG", 0, "failed updating totp.json: " + err.msg(), 0, EXIT_CONFIG)
                 }
 
@@ -332,16 +332,16 @@ pub fn cmd_ctl_pair(opts &CliOpts, args []string) int {
                 iat := time.now_time().unix()
                 $exp := 0
                 if ttl > 0 { exp = iat + ttl }
-                ul := new_ulid() or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+                ul := new_ulid() >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
                 cid := "cred_" + ul
                 canon_pl := cli_canon_enrollment(suffix + "", cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
-                csig := sign_pss_message(&priv, &canon_pl) or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+                csig := sign_pss_message(&priv, &canon_pl) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
                 voucher := "{\"payload\":" + canon_pl + ",\"controller_sig\":" + json.quote(&csig) + "}\n"
 
-                iv := rand.read(12) or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-                ciph := aes.new_cipher(&pd.pair_key) or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+                iv := rand.read(12) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+                ciph := aes.new_cipher(&pd.pair_key) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
                 aad := pair_voucher_aad(pair_id + "", cfg.agent_id + "", c_xpub_b64 + "", w_xpub + "")
-                ct := cipher.seal_gcm(&ciph, &iv, &voucher, &aad) or (err) {
+                ct := cipher.seal_gcm(&ciph, &iv, &voucher, &aad) >>> (err) {
                     << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
                 }
                 iv_b64 := base64.encode_to_string(iv)
@@ -425,17 +425,17 @@ pub fn pair_fetch_enrollment_voucher(opts &CliOpts, api_base string, pair_id str
         << pv_fail(EXIT_CRYPTO, "ERR_BAD_SIGNATURE", "controller c_xpub_sig verification failed")
     }
 
-    c_raw := base64.decode_string(c_xpub_b64 + "") or (err) {
+    c_raw := base64.decode_string(c_xpub_b64 + "") >>> (err) {
         << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", "invalid c_xpub base64: " + err.msg())
     }
-    c_xpub_pk := ecdh.new_public_key(ecdh.x25519(), &c_raw) or (err) {
+    c_xpub_pk := ecdh.new_public_key(ecdh.x25519(), &c_raw) >>> (err) {
         << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", "invalid c_xpub key: " + err.msg())
     }
-    w_xpriv := ecdh.generate_key(ecdh.x25519()) or (err) {
+    w_xpriv := ecdh.generate_key(ecdh.x25519()) >>> (err) {
         << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", err.msg())
     }
     w_xpub_b64 := base64.encode_to_string(w_xpriv.public_key().bytes())
-    ecdh_raw := w_xpriv.ecdh(&c_xpub_pk) or (err) {
+    ecdh_raw := w_xpriv.ecdh(&c_xpub_pk) >>> (err) {
         << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", err.msg())
     }
     pd := pair_derive_keys(&ecdh_raw, code + "", pair_id + "", ctrl_id + "", c_xpub_b64 + "", w_xpub_b64 + "")
@@ -484,20 +484,20 @@ pub fn pair_fetch_enrollment_voucher(opts &CliOpts, api_base string, pair_id str
 
         iv_b64 := json_has_str(&vdoc, vrt, "iv", "")
         ct_b64 := json_has_str(&vdoc, vrt, "ct", "")
-        iv := base64.decode_string(iv_b64 + "") or (err) {
+        iv := base64.decode_string(iv_b64 + "") >>> (err) {
             << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", "invalid voucher iv")
         }
-        ct := base64.decode_string(ct_b64 + "") or (err) {
+        ct := base64.decode_string(ct_b64 + "") >>> (err) {
             << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", "invalid voucher ct")
         }
         if iv.len != 12 {
             << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", "invalid AES-GCM iv length")
         }
-        ciph := aes.new_cipher(&pd.pair_key) or (err) {
+        ciph := aes.new_cipher(&pd.pair_key) >>> (err) {
             << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", err.msg())
         }
         aad := pair_voucher_aad(pair_id + "", ctrl_id + "", c_xpub_b64 + "", w_xpub_b64 + "")
-        pt := cipher.open_gcm(&ciph, &iv, &ct, &aad) or (err) {
+        pt := cipher.open_gcm(&ciph, &iv, &ct, &aad) >>> (err) {
             << pv_fail(EXIT_CRYPTO, "ERR_CRYPTO", "failed decrypting pairing voucher: " + err.msg())
         }
 

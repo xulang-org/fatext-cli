@@ -84,7 +84,7 @@ fn sha1_bytes(data &string) string {
     $d := sha1.new()
     d.write(data)
     h := d.sum()
-    << hex.decode_string(h) or >>
+    << hex.decode_string(h) >>>
 }
 
 fn xor_pad_64(key &string, pad int) string {
@@ -100,18 +100,18 @@ fn xor_pad_64(key &string, pad int) string {
 pub fn hmac_sha1_bytes(key &string, data &string) string {
     $k := key + ""
     if k.len > 64 {
-        k = sha1_bytes(&k) or >>
+        k = sha1_bytes(&k) >>>
     }
     ip := xor_pad_64(&k, 54)
     op := xor_pad_64(&k, 92)
     $inner := sha1.new()
     inner.write(&ip)
     inner.write(data)
-    raw := hex.decode_string(inner.sum()) or >>
+    raw := hex.decode_string(inner.sum()) >>>
     $outer := sha1.new()
     outer.write(&op)
     outer.write(&raw)
-    << hex.decode_string(outer.sum()) or >>
+    << hex.decode_string(outer.sum()) >>>
 }
 
 pub fn totp_code_for_step(secret_raw &string, step int) string {
@@ -122,7 +122,7 @@ pub fn totp_code_for_step(secret_raw &string, step int) string {
         sh -= 8
     }
     counter := string_from_bytes(cb)
-    mac := hmac_sha1_bytes(secret_raw, &counter) or >>
+    mac := hmac_sha1_bytes(secret_raw, &counter) >>>
     if mac.len != 20 { >> errors.new("totp: invalid hmac-sha1 length") }
     off := mac[19] & 15
     bin := ((mac[off] & 127) << 24) |
@@ -164,14 +164,14 @@ pub fn totp_path(home string) string {
 }
 
 pub fn totp_exists(home string) bool {
-    _ := os.stat(totp_path(home + "")) or (err) { << false }
+    _ := os.stat(totp_path(home + "")) >>> (err) { << false }
     << true
 }
 
 pub fn load_totp_config(home string) TotpConfig {
     tp := totp_path(home + "")
-    check_private_key_perms(tp + "") or >>
-    raw := os.read(tp + "") or >>
+    check_private_key_perms(tp + "") >>>
+    raw := os.read(tp + "") >>>
     doc := json.parse(&raw)
     if !doc.ok() || !doc.is_dict(doc.root()) {
         >> errors.new("invalid totp.json")
@@ -184,7 +184,7 @@ pub fn load_totp_config(home string) TotpConfig {
     if ver != 1 || sb32.len == 0 {
         >> errors.new("malformed totp.json")
     }
-    raw_sec := base32_decode_str(&sb32) or >>
+    raw_sec := base32_decode_str(&sb32) >>>
     if raw_sec.len < 16 {
         >> errors.new("totp secret too short")
     }
@@ -192,7 +192,7 @@ pub fn load_totp_config(home string) TotpConfig {
 }
 
 pub fn save_totp_config(home string, cfg &TotpConfig) int {
-    ensure_dir_mode(home + "", 448) or >>
+    ensure_dir_mode(home + "", 448) >>>
     tp := totp_path(home + "")
     body := "{" +
         "\"version\":1," +
@@ -203,7 +203,7 @@ pub fn save_totp_config(home string, cfg &TotpConfig) int {
         "\"created_at\":" + strconv.itoa(cfg.created_at) + "," +
         "\"last_used_step\":" + strconv.itoa(cfg.last_used_step) +
         "}\n"
-    << write_atomic_mode(tp + "", &body, 384) or >>
+    << write_atomic_mode(tp + "", &body, 384) >>>
 }
 
 pub fn build_otpauth_uri(controller_id string, secret_b32 string) string {
@@ -226,19 +226,19 @@ pub fn cmd_ctl_2fa(opts &CliOpts, args []string) int {
         if pr != FLAG_OK { << EXIT_USAGE }
         force := fs.get_bool("force")
 
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         if totp_exists(cfg.home + "") && !force {
             << emit_err(opts, "ERR_EXISTS", 0, "controller TOTP already initialized (use --force to rotate)", 0, EXIT_CONFLICT)
         }
-        rnd := rand.read(20) or (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        rnd := rand.read(20) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
         sec_b32 := base32_encode_nopad(&rnd)
         now := time.now_time().unix()
         tcfg := TotpConfig{version: 1, secret_b32: sec_b32 + "", created_at: now, last_used_step: 0}
-        save_totp_config(cfg.home + "", &tcfg) or (err) {
+        save_totp_config(cfg.home + "", &tcfg) >>> (err) {
             << emit_err(opts, "ERR_CONFIG", 0, "failed saving totp.json: " + err.msg(), 0, EXIT_CONFIG)
         }
         step := totp_step_of(now)
-        code := totp_code_for_step(&rnd, step) or (err) {
+        code := totp_code_for_step(&rnd, step) >>> (err) {
             << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
         }
         rem := totp_remaining_sec(now)
@@ -266,16 +266,16 @@ pub fn cmd_ctl_2fa(opts &CliOpts, args []string) int {
         if pr == FLAG_HELP { << EXIT_OK }
         if pr != FLAG_OK { << EXIT_USAGE }
 
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        tcfg := load_totp_config(cfg.home + "") or (err) {
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        tcfg := load_totp_config(cfg.home + "") >>> (err) {
             << emit_err(opts, "ERR_TOTP_NOT_CONFIGURED", 0, "controller 2FA not initialized; run `fatext ctl 2fa init`", 0, EXIT_CONFIG)
         }
-        sec_raw := base32_decode_str(&tcfg.secret_b32) or (err) {
+        sec_raw := base32_decode_str(&tcfg.secret_b32) >>> (err) {
             << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
         }
         now := time.now_time().unix()
         step := totp_step_of(now)
-        code := totp_code_for_step(&sec_raw, step) or (err) {
+        code := totp_code_for_step(&sec_raw, step) >>> (err) {
             << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
         }
         rem := totp_remaining_sec(now)
@@ -296,7 +296,7 @@ pub fn cmd_ctl_2fa(opts &CliOpts, args []string) int {
         if pr == FLAG_HELP { << EXIT_OK }
         if pr != FLAG_OK { << EXIT_USAGE }
 
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         if !totp_exists(cfg.home + "") {
             if opts.json_mode {
                 println("{\"ok\":true,\"enabled\":false,\"controller_id\":" + json.quote(&cfg.agent_id) + "}")
@@ -305,7 +305,7 @@ pub fn cmd_ctl_2fa(opts &CliOpts, args []string) int {
             }
             << EXIT_OK
         }
-        tcfg := load_totp_config(cfg.home + "") or (err) {
+        tcfg := load_totp_config(cfg.home + "") >>> (err) {
             << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
         }
         if opts.json_mode {
@@ -328,9 +328,9 @@ pub fn cmd_ctl_2fa(opts &CliOpts, args []string) int {
         if !fs.get_bool("confirm") {
             << emit_err(opts, "ERR_CONFIRM_REQUIRED", 0, "removing TOTP secret requires --confirm", 0, EXIT_USAGE)
         }
-        cfg := load_config(opts) or (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
+        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
         tp := totp_path(cfg.home + "")
-        os.remove(tp + "") or (err) {
+        os.remove(tp + "") >>> (err) {
             << emit_err(opts, "ERR_NOT_FOUND", 0, "totp.json not found: " + err.msg(), 0, EXIT_NOT_FOUND)
         }
         if opts.json_mode {

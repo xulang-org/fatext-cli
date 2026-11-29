@@ -35,7 +35,7 @@ fn mcp_write_stdout_line(line &string) {
     payload := line + "\n"
     $off := 0
     while off < payload.len {
-        n := os.fd_write(1, payload[off:payload.len] + "") or (err) {
+        n := os.fd_write(1, payload[off:payload.len] + "") >>> (err) {
             eprintln("fatext mcp: stdout write error: " + err.msg())
             <<
         }
@@ -71,14 +71,14 @@ fn mcp_resolve_self_exe() string {
         if filepath.is_abs(&raw) {
             << raw
         }
-        wd := os.getwd() or (err) { << raw }
+        wd := os.getwd() >>> (err) { << raw }
         << wd + "/" + raw
     }
-    << exec.look_path(raw + "") or (err) { << raw + "" }
+    << exec.look_path(raw + "") >>> (err) { << raw + "" }
 }
 
 fn mcp_close_file_q(f $&os.File) {
-    _ := f.close() or (err) { << }
+    _ := f.close() >>> (err) { << }
 }
 
 fn mcp_pipe_reader(f_in os.File, ch chan string) {
@@ -86,7 +86,7 @@ fn mcp_pipe_reader(f_in os.File, ch chan string) {
     $out := ""
     $cap_bytes := 8388608
     while out.len < cap_bytes {
-        chunk := f.read(65536) or (err) { <- }
+        chunk := f.read(65536) >>> (err) { <- }
         if chunk.len == 0 { <- }
         out = out + chunk
     }
@@ -97,7 +97,7 @@ fn mcp_pipe_reader(f_in os.File, ch chan string) {
 fn mcp_write_all_pipe(f $&os.File, data &string) bool {
     $off := 0
     while off < data.len {
-        n := f.write(data[off:data.len] + "") or (err) { << false }
+        n := f.write(data[off:data.len] + "") >>> (err) { << false }
         if n <= 0 { << false }
         off += n
     }
@@ -108,11 +108,11 @@ fn mcp_parse_exit_code(msg &string) int {
     prefix := "exit status "
     if !strings.has_prefix(msg, prefix) { << -1 }
     tail := msg[prefix.len:msg.len] + ""
-    << strconv.atoi(&tail) or (err) { << -1 }
+    << strconv.atoi(&tail) >>> (err) { << -1 }
 }
 
 fn mcp_wait_cmd(cmd $&exec.Cmd) string {
-    cmd.wait() or (err) { << err.msg() }
+    cmd.wait() >>> (err) { << err.msg() }
     << ""
 }
 
@@ -141,7 +141,7 @@ fn mcp_run_self(opts &CliOpts, sub_args &[]string, has_stdin bool, stdin_text &s
     }
 
     if has_stdin {
-        $in_w := cmd.stdin_pipe() or (err) {
+        $in_w := cmd.stdin_pipe() >>> (err) {
             cmd.close_unstarted_pipes()
             << McpExecResult{ok: false, exit_code: 1, stdout: "", stderr: "", exec_err: "stdin_pipe failed: " + err.msg()}
         }
@@ -153,17 +153,17 @@ fn mcp_run_self(opts &CliOpts, sub_args &[]string, has_stdin bool, stdin_text &s
         }
     }
 
-    $out_r := cmd.stdout_pipe() or (err) {
+    $out_r := cmd.stdout_pipe() >>> (err) {
         cmd.close_unstarted_pipes()
         << McpExecResult{ok: false, exit_code: 1, stdout: "", stderr: "", exec_err: "stdout_pipe failed: " + err.msg()}
     }
-    $err_r := cmd.stderr_pipe() or (err) {
+    $err_r := cmd.stderr_pipe() >>> (err) {
         mcp_close_file_q($&out_r)
         cmd.close_unstarted_pipes()
         << McpExecResult{ok: false, exit_code: 1, stdout: "", stderr: "", exec_err: "stderr_pipe failed: " + err.msg()}
     }
 
-    cmd.start() or (err) {
+    cmd.start() >>> (err) {
         mcp_close_file_q($&out_r)
         mcp_close_file_q($&err_r)
         << McpExecResult{ok: false, exit_code: 1, stdout: "", stderr: "", exec_err: "exec start failed: " + err.msg()}
@@ -497,7 +497,7 @@ fn mcp_get_str_arg(doc &json.Doc, args_node int, key string, required bool, reje
     if !doc.is_string(nd) {
         << McpArgStr{ok: false, present: true, val: "", err: "parameter '" + key + "' must be a string"}
     }
-    v := doc.as_string(nd) or (err) {
+    v := doc.as_string(nd) >>> (err) {
         << McpArgStr{ok: false, present: true, val: "", err: "parameter '" + key + "' must be a string"}
     }
     if required && v.len == 0 {
@@ -520,7 +520,7 @@ fn mcp_get_int_arg(doc &json.Doc, args_node int, key string) McpArgInt {
     if !doc.is_number(nd) {
         << McpArgInt{ok: false, present: true, val: 0, err: "parameter '" + key + "' must be an integer"}
     }
-    v := doc.as_int(nd) or (err) {
+    v := doc.as_int(nd) >>> (err) {
         << McpArgInt{ok: false, present: true, val: 0, err: "parameter '" + key + "' must be an integer"}
     }
     << McpArgInt{ok: true, present: true, val: v, err: ""}
@@ -537,7 +537,7 @@ fn mcp_get_bool_arg(doc &json.Doc, args_node int, key string) McpArgBool {
     if !doc.is_bool(nd) {
         << McpArgBool{ok: false, present: true, val: false, err: "parameter '" + key + "' must be a boolean"}
     }
-    v := doc.as_bool(nd) or (err) {
+    v := doc.as_bool(nd) >>> (err) {
         << McpArgBool{ok: false, present: true, val: false, err: "parameter '" + key + "' must be a boolean"}
     }
     << McpArgBool{ok: true, present: true, val: v, err: ""}
@@ -1007,7 +1007,7 @@ pub fn cmd_mcp(opts &CliOpts, args []string) int {
 
     $buf := ""
     while true {
-        chunk := os.fd_read(0, 4096) or (err) { <- }
+        chunk := os.fd_read(0, 4096) >>> (err) { <- }
         if chunk.len == 0 { <- }
         buf = buf + chunk
         while true {

@@ -101,7 +101,7 @@ fn main() int {
             } else {
                 tv = a[10:a.len]
             }
-            tn := strconv.atoi(&tv) or (err) {
+            tn := strconv.atoi(&tv) >>> (err) {
                 << emit_err(&opts, "ERR_USAGE", 0, "invalid integer value for --timeout: " + tv, 0, EXIT_USAGE)
             }
             if tn <= 0 {
@@ -119,7 +119,7 @@ fn main() int {
             } else {
                 pv = a[11:a.len]
             }
-            pn := strconv.atoi(&pv) or (err) {
+            pn := strconv.atoi(&pv) >>> (err) {
                 << emit_err(&opts, "ERR_USAGE", 0, "invalid integer value for --pow-bits: " + pv, 0, EXIT_USAGE)
             }
             if pn < 0 {

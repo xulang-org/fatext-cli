@@ -19,7 +19,7 @@ pub fn slice_args(args &[]string, start int) []string {
 }
 
 pub fn parse_flags(opts &CliOpts, fs $&flag.Set, args []string, allow_pos bool, usage string) int {
-    fs.parse(args) or (err) {
+    fs.parse(args) >>> (err) {
         msg := err.msg()
         if msg == "flag: help requested" {
             if usage.len > 0 {

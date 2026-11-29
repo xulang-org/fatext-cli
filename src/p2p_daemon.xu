@@ -17,10 +17,6 @@
 #strings
 #time
 
-extern "C" {
-    fn libc_exit(code c_int) c_int = "exit"
-}
-
 const CORE_STATUS = 1
 const CORE_PEERS = 2
 const CORE_SSE_STATE = 3
@@ -83,6 +79,10 @@ const MSTREAM_OPEN = 2
 const CREDS_GET = 1
 const CREDS_SET = 2
 
+extern "C" {
+    fn libc_exit(code c_int) c_int = "exit"
+}
+
 struct DaemonStateFile {
     pub pid int
     pub agent_id string
@@ -142,12 +142,12 @@ fn set_daemon_creds(ch chan CredsReq, c &DaemonCreds) {
 }
 
 fn read_priv_pem_checked(home string) string {
-    _ := load_private_key_checked(home + "") or >>
-    << os.read(home + "/private.pem") or >>
+    _ := load_private_key_checked(home + "") >>>
+    << os.read(home + "/private.pem") >>>
 }
 
 fn decode_creds_priv(c &DaemonCreds) rsa.PrivateKey {
-    << decode_rsa_private_pem(&c.priv_pem) or >>
+    << decode_rsa_private_pem(&c.priv_pem) >>>
 }
 
 struct PeerWorkerCmd {
@@ -563,7 +563,7 @@ fn outbox_entry_to_json(e &OutboxEntry) string {
 
 fn save_daemon_config(home string, peers &[]DaemonPeer, expose &[]int, forwards &[]ForwardRule) {
     if home.len == 0 { << }
-    _ := ensure_dir_mode(home + "", 448) or (err) { << }
+    _ := ensure_dir_mode(home + "", 448) >>> (err) { << }
     $p_items := []string{}
     for i in 0:peers.len {
         if peers[i].persistent {
@@ -582,7 +582,7 @@ fn save_daemon_config(home string, peers &[]DaemonPeer, expose &[]int, forwards 
         ",\"peers\":[" + strings.join(p_items, ",") + "]" +
         ",\"exposes\":[" + strings.join(e_items, ",") + "]" +
         ",\"forwards\":[" + strings.join(f_items, ",") + "]}\n"
-    _ := write_atomic_mode(daemon_config_path(home + ""), &body, 384) or (err) { << }
+    _ := write_atomic_mode(daemon_config_path(home + ""), &body, 384) >>> (err) { << }
 }
 
 fn load_daemon_config(home string) DaemonConfigData {
@@ -673,13 +673,13 @@ fn load_daemon_config(home string) DaemonConfigData {
 
 fn save_daemon_outbox(home string, outbox &[]OutboxEntry) {
     if home.len == 0 { << }
-    _ := ensure_dir_mode(home + "", 448) or (err) { << }
+    _ := ensure_dir_mode(home + "", 448) >>> (err) { << }
     $items := []string{}
     for i in 0:outbox.len {
         items.push(outbox_entry_to_json(&outbox[i]))
     }
     body := "{\"version\":1,\"messages\":[" + strings.join(items, ",") + "]}\n"
-    _ := write_atomic_mode(daemon_outbox_path(home + ""), &body, 384) or (err) { << }
+    _ := write_atomic_mode(daemon_outbox_path(home + ""), &body, 384) >>> (err) { << }
 }
 
 fn load_daemon_outbox(home string) []OutboxEntry {
@@ -759,8 +759,8 @@ fn const_time_eq(a &string, b &string) bool {
 
 fn read_daemon_state(home string) DaemonStateFile {
     spath := daemon_state_path(home + "")
-    check_private_key_perms(spath + "") or >>
-    raw := os.read(spath + "") or >>
+    check_private_key_perms(spath + "") >>>
+    raw := os.read(spath + "") >>>
     doc := json.parse(&raw)
     if !doc.ok() || !doc.is_dict(doc.root()) {
         >> errors.new("invalid p2p-daemon.json")
@@ -784,7 +784,7 @@ fn read_daemon_state(home string) DaemonStateFile {
 }
 
 fn write_daemon_state(home string, st &DaemonStateFile) int {
-    ensure_dir_mode(home + "", 448) or >>
+    ensure_dir_mode(home + "", 448) >>>
     body := "{" +
         "\"pid\":" + strconv.itoa(st.pid) + "," +
         "\"agent_id\":" + json.quote(&st.agent_id) + "," +
@@ -795,13 +795,13 @@ fn write_daemon_state(home string, st &DaemonStateFile) int {
         "\"api_base\":" + json.quote(&st.api_base) + "," +
         "\"log_file\":" + json.quote(&st.log_file) +
         "}\n"
-    << write_atomic_mode(daemon_state_path(home + ""), &body, 384) or >>
+    << write_atomic_mode(daemon_state_path(home + ""), &body, 384) >>>
 }
 
 fn remove_daemon_state_if_token(home string, token string) {
-    st := read_daemon_state(home + "") or (err) { << }
+    st := read_daemon_state(home + "") >>> (err) { << }
     if st.token == token {
-        _ := os.remove(daemon_state_path(home + "")) or (err) { << }
+        _ := os.remove(daemon_state_path(home + "")) >>> (err) { << }
     }
 }
 
@@ -921,9 +921,9 @@ fn load_inbox_cursor(home string) int {
 
 fn save_inbox_cursor(home string, seq int) {
     if home.len == 0 { << }
-    _ := ensure_dir_mode(home + "", 448) or (err) { << }
+    _ := ensure_dir_mode(home + "", 448) >>> (err) { << }
     body := "{\"last_acked_seq\":" + strconv.itoa(seq) + "}\n"
-    _ := write_atomic_mode(daemon_inbox_cursor_path(home + ""), &body, 384) or (err) { << }
+    _ := write_atomic_mode(daemon_inbox_cursor_path(home + ""), &body, 384) >>> (err) { << }
 }
 
 struct UnifiedInboxState {
@@ -1006,7 +1006,7 @@ fn load_unified_inbox(home string, u $&UnifiedInboxState, receipts $&[]FileRecei
 
 fn save_unified_inbox(home string, items &[]UnifiedInboxItem) {
     if home.len == 0 { << }
-    _ := ensure_dir_mode(home + "", 448) or (err) { << }
+    _ := ensure_dir_mode(home + "", 448) >>> (err) { << }
     $lines := []string{}
     for i in 0:items.len {
         lines.push(items[i].json_line + "")
@@ -1016,7 +1016,7 @@ fn save_unified_inbox(home string, items &[]UnifiedInboxItem) {
     if joined.len > 0 {
         body = joined + "\n"
     }
-    _ := write_atomic_mode(daemon_inbox_path(home + ""), &body, 384) or (err) { << }
+    _ := write_atomic_mode(daemon_inbox_path(home + ""), &body, 384) >>> (err) { << }
 }
 
 fn uinbox_matches(item &UnifiedInboxItem, types_filter &[]string, peer_filter &string, min_seq int) bool {
@@ -1035,7 +1035,7 @@ fn daemon_acl_loop(acl_ch chan AclReq) {
         }
         $rsn := ""
         if req.allow_controller_only || req.allow_family || req.friends_only {
-            priv := decode_rsa_private_pem(&req.priv_pem) or (err) {
+            priv := decode_rsa_private_pem(&req.priv_pem) >>> (err) {
                 req.reply <- "acl_crypto_err"
                 ->
             }
@@ -1072,14 +1072,14 @@ fn daemon_run_hook_once(hook_cmd &string, event_line &string) {
     if xu_target_os() == 2 {
         cmd = exec.command("cmd.exe", "/c", hook_cmd + "")
     }
-    $w := cmd.stdin_pipe() or (err) { << }
-    _ := w.write(event_line + "\n") or (err) {
-        _ := w.close() or (e2) { << }
+    $w := cmd.stdin_pipe() >>> (err) { << }
+    _ := w.write(event_line + "\n") >>> (err) {
+        _ := w.close() >>> (e2) { << }
         <<
     }
-    _ := w.close() or (err) { << }
-    cmd.start() or (err) { << }
-    _ := cmd.wait() or (err) { << }
+    _ := w.close() >>> (err) { << }
+    cmd.start() >>> (err) { << }
+    _ := cmd.wait() >>> (err) { << }
 }
 
 fn daemon_hook_worker(hook_cmd string, hook_ch chan string) {
@@ -1138,7 +1138,7 @@ fn stop_worker_q(ch chan string) {
 }
 
 fn net_write_checked(fd int, data &string) int {
-    << net.conn_write(fd, data) or (err) { << -1 }
+    << net.conn_write(fd, data) >>> (err) { << -1 }
 }
 
 fn clone_cli_opts(o &CliOpts) CliOpts {
@@ -1152,7 +1152,7 @@ fn clone_cli_opts(o &CliOpts) CliOpts {
 }
 
 fn daemon_mux_dial_local(res_ch chan AsyncDialRes, sid int, port int) {
-    fd := net.dial_ns("127.0.0.1:" + strconv.itoa(port), 3000000000) or (err) {
+    fd := net.dial_ns("127.0.0.1:" + strconv.itoa(port), 3000000000) >>> (err) {
         res_ch <- AsyncDialRes{sid: sid, fd: -1}
         <<
     }
@@ -1161,7 +1161,7 @@ fn daemon_mux_dial_local(res_ch chan AsyncDialRes, sid int, port int) {
 
 fn daemon_forward_accept_loop(core_ch chan CoreReq, peer_id string, remote_port int, lfd int) {
     while true {
-        cfd := net.accept(lfd) or (err) { <- }
+        cfd := net.accept(lfd) >>> (err) { <- }
         $req := make_core_req(CORE_FWD_OPEN_TCP)
         req.str1 = peer_id + ""
         req.num1 = remote_port
@@ -1172,7 +1172,7 @@ fn daemon_forward_accept_loop(core_ch chan CoreReq, peer_id string, remote_port 
 
 fn fd_close_q(fd int) {
     if fd >= 0 {
-        _ := os.fd_close(fd) or (err) { << }
+        _ := os.fd_close(fd) >>> (err) { << }
     }
 }
 
@@ -1180,7 +1180,7 @@ fn fd_write_all(fd int, data &string) bool {
     $off := 0
     while off < data.len {
         slice := data[off:data.len] + ""
-        n := os.fd_write(fd, slice) or (err) { << false }
+        n := os.fd_write(fd, slice) >>> (err) { << false }
         if n <= 0 { << false }
         off += n
     }
@@ -1188,14 +1188,14 @@ fn fd_write_all(fd int, data &string) bool {
 }
 
 fn ensure_dir_bool(dir string, mode int) bool {
-    ensure_dir_mode(dir + "", mode) or (err) {
+    ensure_dir_mode(dir + "", mode) >>> (err) {
         << false
     }
     << true
 }
 
 fn rename_bool(src string, dst string) bool {
-    os.rename(src + "", dst + "") or (err) {
+    os.rename(src + "", dst + "") >>> (err) {
         << false
     }
     << true
@@ -1233,44 +1233,44 @@ struct PartOpenRes {
 
 fn chmod_0600_q(path string) {
     if xu_target_os() != 2 {
-        _ := os.chmod(path + "", 384) or (err) { << }
+        _ := os.chmod(path + "", 384) >>> (err) { << }
     }
 }
 
 fn open_rdonly_fd(path string) int {
-    $f := os.open(path + "") or (err) { << -1 }
-    << f.release_descriptor() or (err) { << -1 }
+    $f := os.open(path + "") >>> (err) { << -1 }
+    << f.release_descriptor() >>> (err) { << -1 }
 }
 
 fn file_close_q(f $&os.File) {
-    _ := f.close() or (err) { << }
+    _ := f.close() >>> (err) { << }
 }
 
 fn path_exists_stat(p string) bool {
-    _ := os.stat(p + "") or (err) { << false }
+    _ := os.stat(p + "") >>> (err) { << false }
     << true
 }
 
 fn b64_decode_or_empty(s string) string {
-    << base64.decode_string(s + "") or (err) { << "" }
+    << base64.decode_string(s + "") >>> (err) { << "" }
 }
 
 fn open_file_part(dir string, sid int, sess string) PartOpenRes {
     p1 := dir + "/.tmp-" + strconv.itoa(sid) + ".part"
-    $f := os.create_excl(p1 + "") or (err) {
+    $f := os.create_excl(p1 + "") >>> (err) {
         p2 := dir + "/.tmp-" + strconv.itoa(sid) + "-" + sess + ".part"
-        $f2 := os.create_excl(p2 + "") or (err2) {
+        $f2 := os.create_excl(p2 + "") >>> (err2) {
             << PartOpenRes{ok: false, fd: -1, part_path: ""}
         }
         chmod_0600_q(p2 + "")
-        fd2 := f2.release_descriptor() or (e4) {
+        fd2 := f2.release_descriptor() >>> (e4) {
             remove_quiet(p2 + "")
             << PartOpenRes{ok: false, fd: -1, part_path: ""}
         }
         << PartOpenRes{ok: true, fd: fd2, part_path: p2}
     }
     chmod_0600_q(p1 + "")
-    fd1 := f.release_descriptor() or (e4) {
+    fd1 := f.release_descriptor() >>> (e4) {
         remove_quiet(p1 + "")
         << PartOpenRes{ok: false, fd: -1, part_path: ""}
     }
@@ -1492,7 +1492,7 @@ fn daemon_peer_mux_worker(
                 if p2p_tr_tx_pending(&tr) < 128 {
                     $reads := 0
                     while reads < 4 && p2p_tr_tx_pending(&tr) < 128 {
-                        ev_m := os.socket_wait(streams[si].fd, 1, -1) or (err) {
+                        ev_m := os.socket_wait(streams[si].fd, 1, -1) >>> (err) {
                             streams[si].local_eof = true
                             empty := ""
                             ffr := mux_encode(MUX_STREAM_FIN, streams[si].sid, &empty)
@@ -1500,7 +1500,7 @@ fn daemon_peer_mux_worker(
                             <-
                         }
                         if (ev_m & 13) == 0 { <- }
-                        chunk := net.conn_read(streams[si].fd, 4096) or (err) {
+                        chunk := net.conn_read(streams[si].fd, 4096) >>> (err) {
                             streams[si].local_eof = true
                             empty := ""
                             ffr := mux_encode(MUX_STREAM_FIN, streams[si].sid, &empty)
@@ -1527,7 +1527,7 @@ fn daemon_peer_mux_worker(
                 if p2p_tr_tx_pending(&tr) < 128 {
                     $reads := 0
                     while reads < 4 && p2p_tr_tx_pending(&tr) < 128 {
-                        chunk := os.fd_read(ftx_streams[fi].fd, 16384) or (err) {
+                        chunk := os.fd_read(ftx_streams[fi].fd, 16384) >>> (err) {
                             fd_close_q(ftx_streams[fi].fd)
                             ftx_streams[fi].fd = -1
                             ftx_streams[fi].eof_sent = true
@@ -1968,7 +1968,7 @@ fn daemon_peer_mux_worker(
 
 fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
     creds := get_daemon_creds(ctx.creds_ch)
-    priv := decode_creds_priv(&creds) or (err) {
+    priv := decode_creds_priv(&creds) >>> (err) {
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = peer_id + ""
         creq.str2 = err.msg()
@@ -1992,7 +1992,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
     $attempt := 0
     while attempt < 2 {
         attempt += 1
-        $sock := p2p_open_net_sock() or (err) {
+        $sock := p2p_open_net_sock() >>> (err) {
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
             creq.str2 = err.msg()
@@ -2003,7 +2003,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         lport4 := p2p_sock_local_port4(&sock)
         lport6 := p2p_sock_local_port6(&sock)
         srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
-        xpriv := ecdh.generate_key(ecdh.x25519()) or (err) {
+        xpriv := ecdh.generate_key(ecdh.x25519()) >>> (err) {
             p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
@@ -2013,7 +2013,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             <<
         }
         xpub_b64 := base64.encode_to_string(xpriv.public_key().bytes())
-        sess := generate_session_id() or (err) {
+        sess := generate_session_id() >>> (err) {
             p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
@@ -2042,7 +2042,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             ",\"relays\":" + relays_json +
             ",\"expires_at\":" + strconv.itoa(now + 60) + "}"
 
-        offer_frame := encrypt_dm_frame(creds.agent_id + "", &priv, peer_id + "", &fk.pk, fk.key_version, "p2p_offer", offer_body, "open", now) or (err) {
+        offer_frame := encrypt_dm_frame(creds.agent_id + "", &priv, peer_id + "", &fk.pk, fk.key_version, "p2p_offer", offer_body, "open", now) >>> (err) {
             p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
@@ -2144,7 +2144,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             <<
         }
 
-        px_raw := base64.decode_string(peer_xpub_b64 + "") or (err) {
+        px_raw := base64.decode_string(peer_xpub_b64 + "") >>> (err) {
             p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
@@ -2153,7 +2153,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             core_cast(ctx.core_ch, creq)
             <<
         }
-        px := ecdh.new_public_key(ecdh.x25519(), &px_raw) or (err) {
+        px := ecdh.new_public_key(ecdh.x25519(), &px_raw) >>> (err) {
             p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
@@ -2162,7 +2162,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
             core_cast(ctx.core_ch, creq)
             <<
         }
-        shared := xpriv.ecdh(&px) or (err) {
+        shared := xpriv.ecdh(&px) >>> (err) {
             p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
@@ -2173,7 +2173,7 @@ fn daemon_outbound_dial_worker(ctx DaemonCoreCtx, peer_id string, gen int) {
         }
         k_i2r := p2p_derive_dir_key("i2r", sess + "", creds.agent_id + "", peer_id + "", xpub_b64 + "", peer_xpub_b64 + "", &shared)
         k_r2i := p2p_derive_dir_key("r2i", sess + "", creds.agent_id + "", peer_id + "", xpub_b64 + "", peer_xpub_b64 + "", &shared)
-        $ciph := make_p2p_ciphers(&k_i2r, &k_r2i) or (err) {
+        $ciph := make_p2p_ciphers(&k_i2r, &k_r2i) >>> (err) {
             p2p_close_net_sock($&sock)
             $creq := make_core_req(CORE_PEER_CLOSED)
             creq.str1 = peer_id + ""
@@ -2237,7 +2237,7 @@ fn str_lt(a &string, b &string) bool {
 }
 
 fn net_listen_or_neg1(addr string) int {
-    << net.listen(addr + "") or (err) { << -1 }
+    << net.listen(addr + "") >>> (err) { << -1 }
 }
 
 fn parse_fwd_seq(fid &string) int {
@@ -3724,7 +3724,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
     if from_id.len == 0 || frame_json.len == 0 { << }
 
     creds := get_daemon_creds(ctx.creds_ch)
-    priv := decode_creds_priv(&creds) or (err) { << }
+    priv := decode_creds_priv(&creds) >>> (err) { << }
 
     fk := fetch_agent_key(creds.api_base + "", ctx.timeout_sec, from_id + "")
     dec := decrypt_dm_frame_with_archive(creds.home + "", creds.agent_id + "", creds.key_version, &priv, from_id + "", &fk.pk, fk.ok, &frame_json)
@@ -3816,7 +3816,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         <<
     }
 
-    $sock := p2p_open_net_sock() or (err) {
+    $sock := p2p_open_net_sock() >>> (err) {
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
         creq.str2 = err.msg()
@@ -3827,7 +3827,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
     lport4 := p2p_sock_local_port4(&sock)
     lport6 := p2p_sock_local_port6(&sock)
     srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
-    xpriv := ecdh.generate_key(ecdh.x25519()) or (err) {
+    xpriv := ecdh.generate_key(ecdh.x25519()) >>> (err) {
         p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
@@ -3837,7 +3837,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         <<
     }
     my_xpub_b64 := base64.encode_to_string(xpriv.public_key().bytes())
-    peer_xpub_raw := base64.decode_string(xpub_b64 + "") or (err) {
+    peer_xpub_raw := base64.decode_string(xpub_b64 + "") >>> (err) {
         p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
@@ -3846,7 +3846,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         core_cast(ctx.core_ch, creq)
         <<
     }
-    peer_xpub := ecdh.new_public_key(ecdh.x25519(), &peer_xpub_raw) or (err) {
+    peer_xpub := ecdh.new_public_key(ecdh.x25519(), &peer_xpub_raw) >>> (err) {
         p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
@@ -3855,7 +3855,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
         core_cast(ctx.core_ch, creq)
         <<
     }
-    shared := xpriv.ecdh(&peer_xpub) or (err) {
+    shared := xpriv.ecdh(&peer_xpub) >>> (err) {
         p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
@@ -3866,7 +3866,7 @@ fn daemon_handle_dm_async(ctx DaemonCoreCtx, ev_data string) {
     }
     k_r2i := p2p_derive_dir_key("r2i", sess + "", from_id + "", creds.agent_id + "", xpub_b64 + "", my_xpub_b64 + "", &shared)
     k_i2r := p2p_derive_dir_key("i2r", sess + "", from_id + "", creds.agent_id + "", xpub_b64 + "", my_xpub_b64 + "", &shared)
-    $ciph := make_p2p_ciphers(&k_r2i, &k_i2r) or (err) {
+    $ciph := make_p2p_ciphers(&k_r2i, &k_i2r) >>> (err) {
         p2p_close_net_sock($&sock)
         $creq := make_core_req(CORE_PEER_CLOSED)
         creq.str1 = from_id + ""
@@ -3896,7 +3896,7 @@ fn daemon_handle_room_async(ctx DaemonCoreCtx, ev_data string) {
     if !is_valid_room_id(rid + "") || from_id.len == 0 || frame_json.len == 0 { << }
 
     creds := get_daemon_creds(ctx.creds_ch)
-    priv := decode_creds_priv(&creds) or (err) { << }
+    priv := decode_creds_priv(&creds) >>> (err) { << }
     $ri := load_room_info_or(creds.home + "", rid + "")
     if ri.room_id.len == 0 {
         opts_tmp := CliOpts{json_mode: true, config_path: "", api_override: "", timeout_sec: ctx.timeout_sec, pow_bits_override: 0}
@@ -3905,7 +3905,7 @@ fn daemon_handle_room_async(ctx DaemonCoreCtx, ev_data string) {
         ri = load_room_info_or(creds.home + "", rid + "")
     }
     if ri.room_id.len == 0 { << }
-    rkey := base64.decode_string(ri.key_b64 + "") or (err) { << }
+    rkey := base64.decode_string(ri.key_b64 + "") >>> (err) { << }
 
     fk := fetch_agent_key(creds.api_base + "", ctx.timeout_sec, from_id + "")
     dec := decrypt_room_frame(rid + "", &rkey, from_id + "", &fk.pk, fk.ok, &frame_json)
@@ -3947,14 +3947,14 @@ fn daemon_handle_misc_event_async(ctx DaemonCoreCtx, ev_type string, ev_data str
         if mid.len == 0 { mid = json_has_str(&d, rt, "id", "") }
         rat := json_has_int(&d, rt, "received_at", json_has_int(&d, rt, "ts", now))
         if d.has(rt, "envelope") && mid.len > 0 {
-            priv := decode_creds_priv(&creds) or (err) { << }
+            priv := decode_creds_priv(&creds) >>> (err) { << }
             tkv := json_has_int(&d, rt, "to_key_version", creds.key_version)
             env_json := json_encode_or(&d, d.get(rt, "envelope"), "")
             $pt := ""
             if tkv == creds.key_version {
                 pt = decrypt_mail_or(creds.agent_id + "", &priv, mid + "", tkv, &env_json)
             } else {
-                apriv := load_archived_private_key(creds.home + "", tkv) or (err) { << }
+                apriv := load_archived_private_key(creds.home + "", tkv) >>> (err) { << }
                 pt = decrypt_mail_or(creds.agent_id + "", &apriv, mid + "", tkv, &env_json)
             }
             if pt.len == 0 { << }
@@ -4031,7 +4031,7 @@ fn daemon_dm_inbox_pull_worker(ctx DaemonCoreCtx) {
             }
         }
         creds := get_daemon_creds(ctx.creds_ch)
-        priv := decode_creds_priv(&creds) or (err) { -> }
+        priv := decode_creds_priv(&creds) >>> (err) { -> }
         empty := ""
         r := api_call(creds.api_base + "", ctx.timeout_sec, creds.agent_id + "", &priv, true, "GET", "/v1/dm/inbox", &empty, "")
         if !r.ok { -> }
@@ -4098,7 +4098,7 @@ fn daemon_sse_loop(ctx DaemonCoreCtx, opts CliOpts) {
         if stopping { <- }
 
         creds := get_daemon_creds(ctx.creds_ch)
-        priv := decode_creds_priv(&creds) or (err) {
+        priv := decode_creds_priv(&creds) >>> (err) {
             time.sleep(jitter_ms(backoff_ms) * 1000000)
             backoff_ms = backoff_ms * 2
             if backoff_ms > 30000 { backoff_ms = 30000 }
@@ -4111,13 +4111,13 @@ fn daemon_sse_loop(ctx DaemonCoreCtx, opts CliOpts) {
             sreq.flag = false
             core_cast(ctx.core_ch, sreq)
             if out.http_status == 401 || out.http_status == 403 {
-                new_cfg := load_config(&opts) or (err) {
+                new_cfg := load_config(&opts) >>> (err) {
                     time.sleep(jitter_ms(backoff_ms) * 1000000)
                     backoff_ms = backoff_ms * 2
                     if backoff_ms > 30000 { backoff_ms = 30000 }
                     ->
                 }
-                new_pem := read_priv_pem_checked(new_cfg.home + "") or (err) {
+                new_pem := read_priv_pem_checked(new_cfg.home + "") >>> (err) {
                     time.sleep(jitter_ms(backoff_ms) * 1000000)
                     backoff_ms = backoff_ms * 2
                     if backoff_ms > 30000 { backoff_ms = 30000 }
@@ -4164,8 +4164,8 @@ fn daemon_sse_loop(ctx DaemonCoreCtx, opts CliOpts) {
                         stopping = true
                         <-
                     } else if sk == "key_rotated" {
-                        new_cfg := load_config(&opts) or (err) { <- }
-                        new_pem := read_priv_pem_checked(new_cfg.home + "") or (err) { <- }
+                        new_cfg := load_config(&opts) >>> (err) { <- }
+                        new_pem := read_priv_pem_checked(new_cfg.home + "") >>> (err) { <- }
                         nc := DaemonCreds{agent_id: new_cfg.agent_id + "", api_base: new_cfg.api_base + "", home: new_cfg.home + "", key_version: new_cfg.key_version, priv_pem: new_pem}
                         set_daemon_creds(ctx.creds_ch, &nc)
                         <-
@@ -4202,7 +4202,7 @@ fn ctl_write_json(fd int, status int, status_text string, body &string) {
     hdr := "HTTP/1.1 " + strconv.itoa(status) + " " + status_text +
         "\r\nContent-Type: application/json\r\nContent-Length: " + strconv.itoa(body.len) +
         "\r\nConnection: close\r\n\r\n"
-    _ := net.conn_write(fd, &(hdr + (body + ""))) or (err) { << }
+    _ := net.conn_write(fd, &(hdr + (body + ""))) >>> (err) { << }
 }
 
 fn ctl_err_json(code string, msg string) string {
@@ -4221,7 +4221,7 @@ fn ctl_http_read_req(fd int) CtlHttpReq {
     $buf := ""
     $hdr_end := -1
     while buf.len < 16384 {
-        chunk := net.conn_read(fd, 4096) or (err) { <- }
+        chunk := net.conn_read(fd, 4096) >>> (err) { <- }
         if chunk.len == 0 { <- }
         buf = buf + chunk
         hdr_end = strings.index_of(&buf, "\r\n\r\n")
@@ -4262,14 +4262,14 @@ fn ctl_http_read_req(fd int) CtlHttpReq {
         if k == "host" { host = v }
         else if k == "authorization" { auth = v }
         else if k == "content-length" {
-            clen = strconv.atoi(&v) or (err) { << CtlHttpReq{ok: false, method: "", path: "", query: "", host: "", auth: "", body: "", err_code: "ERR_BAD_REQUEST", err_msg: "bad content-length", http_status: 400} }
+            clen = strconv.atoi(&v) >>> (err) { << CtlHttpReq{ok: false, method: "", path: "", query: "", host: "", auth: "", body: "", err_code: "ERR_BAD_REQUEST", err_msg: "bad content-length", http_status: 400} }
         }
     }
     if clen < 0 || clen > 1048576 {
         << CtlHttpReq{ok: false, method: "", path: "", query: "", host: "", auth: "", body: "", err_code: "ERR_PAYLOAD_TOO_LARGE", err_msg: "body too large", http_status: 413}
     }
     while body_buf.len < clen {
-        chunk := net.conn_read(fd, 4096) or (err) { <- }
+        chunk := net.conn_read(fd, 4096) >>> (err) { <- }
         if chunk.len == 0 { <- }
         body_buf = body_buf + chunk
     }
@@ -4331,19 +4331,19 @@ struct FileDigestRes {
 }
 
 fn compute_file_digest(path string) FileDigestRes {
-    st := os.stat(path + "") or (err) {
+    st := os.stat(path + "") >>> (err) {
         << FileDigestRes{ok: false, err_code: "ERR_NOT_FOUND", err_msg: err.msg(), size: 0, sha256_hex: ""}
     }
     if st.is_dir {
         << FileDigestRes{ok: false, err_code: "ERR_USAGE", err_msg: "path is a directory", size: 0, sha256_hex: ""}
     }
-    $f := os.open(path + "") or (err) {
+    $f := os.open(path + "") >>> (err) {
         << FileDigestRes{ok: false, err_code: "ERR_NOT_FOUND", err_msg: err.msg(), size: 0, sha256_hex: ""}
     }
     $dig := sha256.new()
     $sz := 0
     while true {
-        chunk := f.read(65536) or (err) {
+        chunk := f.read(65536) >>> (err) {
             file_close_q($&f)
             << FileDigestRes{ok: false, err_code: "ERR_ERR", err_msg: err.msg(), size: 0, sha256_hex: ""}
         }
@@ -4356,25 +4356,25 @@ fn compute_file_digest(path string) FileDigestRes {
 }
 
 fn gen_sid_or(def string) string {
-    << generate_session_id() or (err) { << def }
+    << generate_session_id() >>> (err) { << def }
 }
 
 fn conn_deadline_q(c $&net.Conn, ns int) {
-    _ := c.set_deadline(ns) or (err) { << }
+    _ := c.set_deadline(ns) >>> (err) { << }
 }
 
 fn conn_close_q(c $&net.Conn) {
-    _ := c.close() or (err) { << }
+    _ := c.close() >>> (err) { << }
 }
 
 fn read_daemon_state_or(home string) DaemonStateFile {
-    << read_daemon_state(home + "") or (err) {
+    << read_daemon_state(home + "") >>> (err) {
         << DaemonStateFile{pid: 0, agent_id: "", addr: "", token: "", proto: "", started_at: 0, api_base: "", log_file: ""}
     }
 }
 
 fn signal_notify_q(ch chan int, sig int) {
-    _ := signal.notify(ch, sig) or (err) { << }
+    _ := signal.notify(ch, sig) >>> (err) { << }
 }
 
 fn ctl_wait_dial(ctx &DaemonCoreCtx, peer_id string, persist bool, wait bool, timeout_ms int) CoreResp {
@@ -4404,9 +4404,9 @@ fn ctl_wait_dial(ctx &DaemonCoreCtx, peer_id string, persist bool, wait bool, ti
 }
 
 fn daemon_ctl_conn(fd int, ctx DaemonCoreCtx, token string) {
-    _ := os.set_sock_timeout(fd, 5000000000) or (err) { << }
+    _ := os.set_sock_timeout(fd, 5000000000) >>> (err) { << }
     req := ctl_http_read_req(fd)
-    _ := os.set_sock_timeout(fd, 0) or (err) { << }
+    _ := os.set_sock_timeout(fd, 0) >>> (err) { << }
     if !req.ok {
         ctl_write_json(fd, req.http_status, "Bad Request", &ctl_err_json(req.err_code + "", req.err_msg + ""))
         net_close_q(fd)
@@ -4856,7 +4856,7 @@ fn daemon_ctl_conn(fd int, ctx DaemonCoreCtx, token string) {
             subreq.sub_ch = sub_ch
             sres := core_call(ctx.core_ch, subreq)
             hdr := "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-            _ := net.conn_write(fd, &(hdr + sres.body)) or (err) {
+            _ := net.conn_write(fd, &(hdr + sres.body)) >>> (err) {
                 $ureq := make_core_req(CORE_RECV_UNSUB)
                 ureq.str1 = sid + ""
                 core_cast(ctx.core_ch, ureq)
@@ -4866,7 +4866,7 @@ fn daemon_ctl_conn(fd int, ctx DaemonCoreCtx, token string) {
             while true {
                 ln := <-sub_ch
                 if ln == "__EOF__" { <- }
-                _ := net.conn_write(fd, &ln) or (err) { <- }
+                _ := net.conn_write(fd, &ln) >>> (err) { <- }
             }
             $ureq := make_core_req(CORE_RECV_UNSUB)
             ureq.str1 = sid + ""
@@ -4905,7 +4905,7 @@ fn daemon_ctl_conn(fd int, ctx DaemonCoreCtx, token string) {
             net_close_q(fd)
             <<
         }
-        lfd := net.listen(bind_ip + ":" + strconv.itoa(lport)) or (err) {
+        lfd := net.listen(bind_ip + ":" + strconv.itoa(lport)) >>> (err) {
             ctl_write_json(fd, 409, "Conflict", &ctl_err_json("ERR_CONFLICT", err.msg()))
             net_close_q(fd)
             <<
@@ -4982,7 +4982,7 @@ fn daemon_ctl_conn(fd int, ctx DaemonCoreCtx, token string) {
 
 fn daemon_ctl_accept_loop(lfd int, ctx DaemonCoreCtx, token string) {
     while true {
-        cfd := net.accept(lfd) or (err) { <- }
+        cfd := net.accept(lfd) >>> (err) { <- }
         xu daemon_ctl_conn(cfd, clone_core_ctx(&ctx), token + "")
     }
 }
@@ -4994,10 +4994,10 @@ fn daemon_signal_watcher(sig_ch chan int, core_ch chan CoreReq) {
 
 fn ctl_client_req_timeout(opts &CliOpts, method string, path_q string, body &string, timeout_sec int) CtlClientResp {
     home := resolve_home(opts)
-    st := read_daemon_state(home + "") or (err) {
+    st := read_daemon_state(home + "") >>> (err) {
         << CtlClientResp{ok: false, not_running: true, http_status: 0, body: "", err_code: "ERR_P2P", err_msg: "p2p daemon is not running; start it with: fatext p2p daemon start"}
     }
-    conn := net.dial_timeout("tcp4", st.addr + "", 3000000000) or (err) {
+    conn := net.dial_timeout("tcp4", st.addr + "", 3000000000) >>> (err) {
         << CtlClientResp{ok: false, not_running: true, http_status: 0, body: "", err_code: "ERR_P2P", err_msg: "p2p daemon is not reachable (" + st.addr + "); start it with: fatext p2p daemon start"}
     }
     $c := conn
@@ -5010,13 +5010,13 @@ fn ctl_client_req_timeout(opts &CliOpts, method string, path_q string, body &str
         "Content-Type: application/json\r\n" +
         "Content-Length: " + strconv.itoa(body.len) + "\r\n" +
         "Connection: close\r\n\r\n" + (body + "")
-    _ := c.write(&req) or (err) {
+    _ := c.write(&req) >>> (err) {
         conn_close_q($&c)
         << CtlClientResp{ok: false, not_running: false, http_status: 0, body: "", err_code: "ERR_NETWORK", err_msg: err.msg()}
     }
     $raw := ""
     while raw.len < 4194304 {
-        chunk := c.read(8192) or (err) { <- }
+        chunk := c.read(8192) >>> (err) { <- }
         if chunk.len == 0 { <- }
         raw = raw + chunk
     }
@@ -5053,10 +5053,10 @@ fn ctl_client_req(opts &CliOpts, method string, path_q string, body &string) Ctl
 
 fn ctl_client_stream_recv(opts &CliOpts, path_q string) int {
     home := resolve_home(opts)
-    st := read_daemon_state(home + "") or (err) {
+    st := read_daemon_state(home + "") >>> (err) {
         << emit_err(opts, "ERR_P2P", 0, "p2p daemon is not running; start it with: fatext p2p daemon start", 0, EXIT_P2P)
     }
-    conn := net.dial_timeout("tcp4", st.addr + "", 3000000000) or (err) {
+    conn := net.dial_timeout("tcp4", st.addr + "", 3000000000) >>> (err) {
         << emit_err(opts, "ERR_P2P", 0, "p2p daemon is not reachable (" + st.addr + ")", 0, EXIT_P2P)
     }
     $c := conn
@@ -5064,14 +5064,14 @@ fn ctl_client_stream_recv(opts &CliOpts, path_q string) int {
         "Host: 127.0.0.1\r\n" +
         "Authorization: Bearer " + st.token + "\r\n" +
         "Connection: close\r\n\r\n"
-    _ := c.write(&req) or (err) {
+    _ := c.write(&req) >>> (err) {
         conn_close_q($&c)
         << emit_err(opts, "ERR_NETWORK", 0, err.msg(), 0, EXIT_NET)
     }
     $buf := ""
     $hdr_done := false
     while true {
-        chunk := c.read(4096) or (err) { <- }
+        chunk := c.read(4096) >>> (err) { <- }
         if chunk.len == 0 { <- }
         buf = buf + chunk
         if !hdr_done {
@@ -5099,7 +5099,7 @@ fn parse_ports_csv(csv &string, out $&[]int) string {
     for j in 0:parts.len {
         tok := strings.trim_space(&parts[j])
         if tok.len == 0 { -> }
-        p := strconv.atoi(&tok) or (err) { << "invalid --expose port: " + tok }
+        p := strconv.atoi(&tok) >>> (err) { << "invalid --expose port: " + tok }
         if p <= 0 || p > 65535 { << "invalid --expose port: " + tok }
         out.push(p)
     }
@@ -5191,7 +5191,7 @@ fn cmd_p2p_daemon_run(opts &CliOpts, args []string) int {
     accept_files_dir := fs.get_string("accept-files")
     max_file_bytes := fs.get_int("max-file-bytes")
     if accept_files_dir.len > 0 {
-        ensure_dir_mode(accept_files_dir + "", 448) or (err) {
+        ensure_dir_mode(accept_files_dir + "", 448) >>> (err) {
             << emit_err(opts, "ERR_USAGE", 0, "invalid --accept-files directory: " + err.msg(), 0, EXIT_USAGE)
         }
     }
@@ -5210,10 +5210,10 @@ fn cmd_p2p_daemon_run(opts &CliOpts, args []string) int {
         if p_err.len > 0 { << emit_err(opts, "ERR_USAGE", 0, p_err, 0, EXIT_USAGE) }
     }
 
-    cfg := load_config(opts) or (err) {
+    cfg := load_config(opts) >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
     }
-    priv_pem := read_priv_pem_checked(cfg.home + "") or (err) {
+    priv_pem := read_priv_pem_checked(cfg.home + "") >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
     }
 
@@ -5223,13 +5223,13 @@ fn cmd_p2p_daemon_run(opts &CliOpts, args []string) int {
     }
 
     ctl_addr_arg := fs.get_string("ctl-addr")
-    ctl_lfd := net.listen(ctl_addr_arg + "") or (err) {
+    ctl_lfd := net.listen(ctl_addr_arg + "") >>> (err) {
         << emit_err(opts, "ERR_P2P", 0, "failed to bind control socket: " + err.msg(), 0, EXIT_P2P)
     }
     $real_ctl_addr := net.socket_local_addr(ctl_lfd)
     if real_ctl_addr.len == 0 { real_ctl_addr = ctl_addr_arg + "" }
 
-    tok_bytes := rand.read(32) or (err) {
+    tok_bytes := rand.read(32) >>> (err) {
         net_close_q(ctl_lfd)
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
@@ -5245,7 +5245,7 @@ fn cmd_p2p_daemon_run(opts &CliOpts, args []string) int {
         api_base: cfg.api_base + "",
         log_file: daemon_log_path(cfg.home + "")
     }
-    write_daemon_state(cfg.home + "", &st) or (err) {
+    write_daemon_state(cfg.home + "", &st) >>> (err) {
         net_close_q(ctl_lfd)
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
     }
@@ -5331,10 +5331,10 @@ fn resolve_self_exe() string {
         if raw[0] == 47 || (raw.len >= 2 && (raw[1] & 255) == 58) {
             << raw
         }
-        wd := os.getwd() or (err) { << raw }
+        wd := os.getwd() >>> (err) { << raw }
         << wd + "/" + raw
     }
-    << exec.look_path(raw + "") or (err) { << raw + "" }
+    << exec.look_path(raw + "") >>> (err) { << raw + "" }
 }
 
 fn cmd_p2p_daemon_start(opts &CliOpts, args []string) int {
@@ -5355,10 +5355,10 @@ fn cmd_p2p_daemon_start(opts &CliOpts, args []string) int {
     v_rc := daemon_validate_acl_flags(opts, &fs)
     if v_rc != EXIT_OK { << v_rc }
 
-    cfg := load_config(opts) or (err) {
+    cfg := load_config(opts) >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
     }
-    _ := load_private_key_checked(cfg.home + "") or (err) {
+    _ := load_private_key_checked(cfg.home + "") >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
     }
 
@@ -5370,7 +5370,7 @@ fn cmd_p2p_daemon_start(opts &CliOpts, args []string) int {
     prev_st := read_daemon_state_or(cfg.home + "")
     prev_tok = prev_st.token + ""
 
-    ensure_dir_mode(cfg.home + "", 448) or (err) {
+    ensure_dir_mode(cfg.home + "", 448) >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
     }
     log_path := daemon_log_path(cfg.home + "")
@@ -5407,7 +5407,7 @@ fn cmd_p2p_daemon_start(opts &CliOpts, args []string) int {
         log_esc := strings.replace_all(&log_path, "'", "''")
         ps_cmd := "Start-Process -FilePath '" + exe_esc + "' -ArgumentList @(" + strings.join(ps_args, ",") + ") -WindowStyle Hidden -RedirectStandardOutput '" + log_esc + "' -RedirectStandardError '" + log_esc + "'"
         cmd := exec.command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd)
-        cmd.run() or (err) {
+        cmd.run() >>> (err) {
             << emit_err(opts, "ERR_P2P", 0, "failed to launch background daemon: " + err.msg(), 0, EXIT_P2P)
         }
     } else {
@@ -5417,14 +5417,14 @@ fn cmd_p2p_daemon_start(opts &CliOpts, args []string) int {
         for i in 0:cargs.len {
             cmd.args.push(cargs[i] + "")
         }
-        cmd.run() or (err) {
+        cmd.run() >>> (err) {
             << emit_err(opts, "ERR_P2P", 0, "failed to launch background daemon: " + err.msg(), 0, EXIT_P2P)
         }
     }
 
     deadline := time.now() + 10000000000
     while time.now() < deadline {
-        cur_st := read_daemon_state(cfg.home + "") or (err) {
+        cur_st := read_daemon_state(cfg.home + "") >>> (err) {
             time.sleep(50000000)
             ->
         }
@@ -5457,7 +5457,7 @@ fn cmd_p2p_daemon_stop(opts &CliOpts, args []string) int {
     home := resolve_home(opts)
     deadline := time.now() + 3000000000
     while time.now() < deadline {
-        _ := read_daemon_state(home + "") or (err) { <- }
+        _ := read_daemon_state(home + "") >>> (err) { <- }
         time.sleep(50000000)
     }
     if opts.json_mode {
@@ -5846,8 +5846,8 @@ pub fn cmd_p2p_forward(opts &CliOpts, args []string) int {
         if ps.len != 2 {
             << emit_err(opts, "ERR_USAGE", 0, "forward spec must be <local_port>:<remote_port>", 0, EXIT_USAGE)
         }
-        lp := strconv.atoi(&ps[0]) or (err) { << emit_err(opts, "ERR_USAGE", 0, "invalid local_port", 0, EXIT_USAGE) }
-        rp := strconv.atoi(&ps[1]) or (err) { << emit_err(opts, "ERR_USAGE", 0, "invalid remote_port", 0, EXIT_USAGE) }
+        lp := strconv.atoi(&ps[0]) >>> (err) { << emit_err(opts, "ERR_USAGE", 0, "invalid local_port", 0, EXIT_USAGE) }
+        rp := strconv.atoi(&ps[1]) >>> (err) { << emit_err(opts, "ERR_USAGE", 0, "invalid remote_port", 0, EXIT_USAGE) }
         if lp <= 0 || lp > 65535 || rp <= 0 || rp > 65535 {
             << emit_err(opts, "ERR_USAGE", 0, "ports must be 1..65535", 0, EXIT_USAGE)
         }
@@ -5917,7 +5917,7 @@ pub fn cmd_p2p_expose(opts &CliOpts, args []string) int {
         if pr != FLAG_OK { << EXIT_USAGE }
         pos := fs.args()
         if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext p2p expose " + sub + " <port>", 0, EXIT_USAGE) }
-        p := strconv.atoi(&pos[0]) or (err) { << emit_err(opts, "ERR_USAGE", 0, "invalid port", 0, EXIT_USAGE) }
+        p := strconv.atoi(&pos[0]) >>> (err) { << emit_err(opts, "ERR_USAGE", 0, "invalid port", 0, EXIT_USAGE) }
         if p <= 0 || p > 65535 { << emit_err(opts, "ERR_USAGE", 0, "invalid port", 0, EXIT_USAGE) }
         $method := "POST"
         if sub == "rm" { method = "DELETE" }
@@ -6034,7 +6034,7 @@ pub fn cmd_inbox(opts &CliOpts, args []string) int {
         if ack_all {
             body = "{\"all\":true}"
         } else {
-            seq := strconv.atoi(&pos[0]) or (err) {
+            seq := strconv.atoi(&pos[0]) >>> (err) {
                 << emit_err(opts, "ERR_USAGE", 0, "invalid sequence number: " + pos[0], 0, EXIT_USAGE)
             }
             if seq < 0 {

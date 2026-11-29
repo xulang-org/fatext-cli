@@ -2,6 +2,17 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [1.4.1] - 2026-11-29
+
+### Security & Hardening
+- **MCP Read-Only Protection**: Enforced `keep=true` on `fatext_dm_pull` in `fatext mcp --read-only` (explicitly rejecting `keep: false`) and aligned `fatext_dm_send` / offline inbox tool descriptions with the 7-day server retention TTL (`src/mcp.xu`).
+- **Proof Validation & Client SSRF Defense**: Added strict domain label/TLD validation (blocking IP literals, numeric obfuscation, `.local`/`.internal`/`.localhost`/`.lan`/`.localdomain`/`.arpa`), DNS public-IP lookup SSRF guards before fetching `wellknown` proofs, strict GitHub username/gist ID checks, and `;`-delimited DNS TXT parsing in `fatext verify --check-proofs` (`src/proof.xu`).
+- **Daemon Control-Plane Loopback & ACL Hardening**: Rejected empty `Host` headers, added IPv6 `[::1]` / `::1` loopback recognition, enforced loopback-only `--ctl-addr` in `p2p daemon start|run`, and tightened Windows state-file ACLs via `icacls` in `chmod_0600_q` (`src/p2p_daemon.xu`).
+- **One-Time Controller Transfer Nonce**: Added unique `transfer_id` generation (`xfer_<ULID>`) in `fatext ctl transfer-proof` and verified `transferred_from.transfer_id` in `fatext verify` (`src/ctl.xu`).
+
+### Added
+- **Opt-In Presence Visibility**: Added `--show-presence true|false` to `fatext profile set` (default `false`, canonical RFC 8785 profile signing order) (`src/commands.xu`, `src/proof.xu`, `src/main.xu`).
+
 ## [1.4.0] - 2026-11-29
 
 ### Added

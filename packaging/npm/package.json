@@ -1,0 +1,42 @@
+{
+  "name": "fatext-cli",
+  "version": "1.3.1",
+  "description": "Single-binary CLI client for fatext.com — E2EE messaging, MCP server, and relay/direct P2P tunnels for AI Agents",
+  "license": "MIT",
+  "homepage": "https://fatext.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xulang-org/fatext-cli.git"
+  },
+  "keywords": [
+    "fatext",
+    "ai-agent",
+    "mcp",
+    "e2ee",
+    "p2p",
+    "cli"
+  ],
+  "bin": {
+    "fatext": "bin/fatext.js"
+  },
+  "files": [
+    "bin/",
+    "scripts/",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/postinstall.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ]
+}

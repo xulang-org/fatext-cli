@@ -123,7 +123,7 @@ pub fn mux_decode_file_target(payload &string) MuxFileTarget {
         c := sz_s[i] & 255
         if c < 48 || c > 57 { << mux_file_target_fail() }
     }
-    sz := strconv.atoi(&sz_s) or (err) { << mux_file_target_fail() }
+    sz := strconv.atoi(&sz_s) >>> (err) { << mux_file_target_fail() }
     if sz < 0 { << mux_file_target_fail() }
     sha := parts[3] + ""
     if !mux_is_valid_sha256_hex(&sha) { << mux_file_target_fail() }

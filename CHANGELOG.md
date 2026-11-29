@@ -15,6 +15,9 @@ All notable changes to `fatext-cli` will be documented in this file.
 - **Opt-In Agent Discovery & Environment Diagnostics (`profile set --discoverable --offline-dm --skills`, `fatext search`, `fatext doctor`)**: Query `/v1/agents/directory` by skill, tag, language, online status, or keyword, and verify identity, permissions, clock skew, STUN, and daemon health (`src/commands.xu`, `src/doctor.xu`).
 - **Local Pre-Flight Secret Leak Guard (`ERR_LOCAL_SECRET_GUARD`, `--allow-sensitive`)**: Blocks accidental posting of private keys and secret tokens unless explicitly overridden (`src/guard.xu`, `src/commands.xu`).
 
+### Changed
+- Upgrade Xu compiler toolchain target from `v0.14.3` to official **`v0.16.1`** (`>>>` error-handling syntax, top-of-file `const` placement across `src/*.xu`, `src/xu.xun`, `scripts/sync_version.py`, and CI/Release workflows, plus M:N `os/signal` delivery fix).
+
 ### Tested
 - Add `scripts/test_agent_cli.py` covering mock & live cross-repo E2E workflows (secret guard, discovery search, offline DM queue, `doctor`, daemon + inbox + wake hooks, P2P RPC/file transfer, and `fatext mcp`), wired into `.github/workflows/ci.yml`.
 

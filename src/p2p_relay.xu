@@ -12,6 +12,10 @@
 #strings
 #time
 
+const RELAY_DEFAULT_TIMEOUT_NS = 10000000000
+const RELAY_MAX_HTTP_HDR_BYTES = 16384
+const RELAY_MAX_FRAME_BYTES = 1048576
+
 pub struct P2PRelayHandle {
     pub active bool
     pub url string
@@ -36,10 +40,6 @@ struct RelayFrameRes {
     opcode int
     payload string
 }
-
-const RELAY_DEFAULT_TIMEOUT_NS = 10000000000
-const RELAY_MAX_HTTP_HDR_BYTES = 16384
-const RELAY_MAX_FRAME_BYTES = 1048576
 
 pub fn empty_p2p_relay_handle() P2PRelayHandle {
     << P2PRelayHandle{
@@ -71,7 +71,7 @@ fn is_valid_ws_relay_url(raw string) bool {
     s := strings.trim_space(&raw)
     if s.len == 0 { << false }
     $u := url.new_url()
-    u.parse(s) or (err) { << false }
+    u.parse(s) >>> (err) { << false }
     sc := strings.to_lower(&u.scheme())
     if sc != "ws" && sc != "wss" { << false }
     if !u.has_auth || u.host().len == 0 { << false }
@@ -205,35 +205,35 @@ fn relay_strip_port(host string) string {
 }
 
 fn relay_nc_close_q(nc $&net.Conn) {
-    _ := nc.close() or (err) { << }
+    _ := nc.close() >>> (err) { << }
 }
 
 fn relay_tc_close_q(tc $&tls.Conn) {
-    _ := tc.close() or (err) { << }
+    _ := tc.close() >>> (err) { << }
 }
 
 fn relay_fd_close_q(fd int) {
     if fd >= 0 {
-        _ := net.conn_close(fd) or (err) { << }
+        _ := net.conn_close(fd) >>> (err) { << }
     }
 }
 
 fn relay_nc_set_nodelay_q(nc $&net.Conn) {
-    _ := nc.set_nodelay(true) or (err) { << }
+    _ := nc.set_nodelay(true) >>> (err) { << }
 }
 
 fn relay_tc_set_dl_q(tc $&tls.Conn, dl int) {
-    _ := tc.set_deadline(dl) or (err) { << }
+    _ := tc.set_deadline(dl) >>> (err) { << }
 }
 
 fn relay_nc_set_dl_q(nc $&net.Conn, dl int) {
-    _ := nc.set_deadline(dl) or (err) { << }
+    _ := nc.set_deadline(dl) >>> (err) { << }
 }
 
-fn relay_tc_write(tc $&tls.Conn, data &string) int { << tc.write(data) or >> }
-fn relay_nc_write(nc $&net.Conn, data &string) int { << nc.write(data) or >> }
-fn relay_tc_read(tc $&tls.Conn, n int) string { << tc.read(n) or >> }
-fn relay_nc_read(nc $&net.Conn, n int) string { << nc.read(n) or >> }
+fn relay_tc_write(tc $&tls.Conn, data &string) int { << tc.write(data) >>> }
+fn relay_nc_write(nc $&net.Conn, data &string) int { << nc.write(data) >>> }
+fn relay_tc_read(tc $&tls.Conn, n int) string { << tc.read(n) >>> }
+fn relay_nc_read(nc $&net.Conn, n int) string { << nc.read(n) >>> }
 
 fn relay_conn_set_deadline_q(rc $&RelayConn, dl int) {
     if rc.is_tls {
@@ -260,9 +260,9 @@ fn relay_conn_write_all(rc $&RelayConn, data &string) bool {
         chunk := data[off:data.len] + ""
         $n := 0
         if rc.is_tls {
-            n = relay_tc_write($&rc.tc, &chunk) or (err) { << false }
+            n = relay_tc_write($&rc.tc, &chunk) >>> (err) { << false }
         } else {
-            n = relay_nc_write($&rc.nc, &chunk) or (err) { << false }
+            n = relay_nc_write($&rc.nc, &chunk) >>> (err) { << false }
         }
         if n <= 0 { << false }
         off += n
@@ -272,13 +272,13 @@ fn relay_conn_write_all(rc $&RelayConn, data &string) bool {
 
 fn relay_conn_read_chunk(rc $&RelayConn, max int) string {
     if rc.is_tls {
-        << relay_tc_read($&rc.tc, max) or (err) { << "" }
+        << relay_tc_read($&rc.tc, max) >>> (err) { << "" }
     }
-    << relay_nc_read($&rc.nc, max) or (err) { << "" }
+    << relay_nc_read($&rc.nc, max) >>> (err) { << "" }
 }
 
 fn relay_rand4() string {
-    << rand.read(4) or (err) {
+    << rand.read(4) >>> (err) {
         t := time.now()
         $fb := []int{}
         fb.push((t >> 24) & 255)
@@ -290,7 +290,7 @@ fn relay_rand4() string {
 }
 
 fn relay_wait_read_q(fd int, wait_ns int) int {
-    << os.socket_wait(fd, 1, wait_ns) or (err) { << -1 }
+    << os.socket_wait(fd, 1, wait_ns) >>> (err) { << -1 }
 }
 
 fn relay_encode_frame(fin bool, opcode int, payload &string) string {
@@ -561,7 +561,7 @@ fn relay_verify_upgrade_resp(hdr_part &string, expected_accept &string) bool {
     if lines.len == 0 { << false }
     status_parts := strings.split(&lines[0], " ")
     if status_parts.len < 2 { << false }
-    code := strconv.atoi(&status_parts[1]) or (err) { << false }
+    code := strconv.atoi(&status_parts[1]) >>> (err) { << false }
     if code != 101 { << false }
 
     $has_upgrade := false
@@ -598,7 +598,7 @@ fn relay_open_conn(relay_url string, agent_id string, priv &rsa.PrivateKey, sess
     clean_url := strings.trim_space(&relay_url)
     if clean_url.len == 0 { << fail_rc }
     $u := url.new_url()
-    u.parse(clean_url + "") or (err) { << fail_rc }
+    u.parse(clean_url + "") >>> (err) { << fail_rc }
     scheme := strings.to_lower(&u.scheme())
     if scheme != "ws" && scheme != "wss" { << fail_rc }
     host := u.host()
@@ -624,30 +624,30 @@ fn relay_open_conn(relay_url string, agent_id string, priv &rsa.PrivateKey, sess
 
     $rc := RelayConn{is_tls: is_tls, fd: -1, nc: net.closed_conn(), tc: tls.closed_conn(), buf: ""}
     if is_tls {
-        $nc := net.dial_timeout("tcp", addr, tmo) or (err) {
+        $nc := net.dial_timeout("tcp", addr, tmo) >>> (err) {
             << fail_rc
         }
-        fd := nc.descriptor() or (err) {
+        fd := nc.descriptor() >>> (err) {
             relay_nc_close_q($&nc)
             << fail_rc
         }
         relay_nc_set_nodelay_q($&nc)
-        nc.set_deadline(time.now() + tmo) or (err) {
+        nc.set_deadline(time.now() + tmo) >>> (err) {
             relay_nc_close_q($&nc)
             << fail_rc
         }
         $cfg := tls.new_config(sni)
         cfg.set_next_protos(["http/1.1"])
-        rc.tc = tls.client(nc, &cfg) or (err) {
+        rc.tc = tls.client(nc, &cfg) >>> (err) {
             relay_fd_close_q(fd)
             << fail_rc
         }
         rc.fd = fd
     } else {
-        $nc := net.dial_timeout("tcp", addr, tmo) or (err) {
+        $nc := net.dial_timeout("tcp", addr, tmo) >>> (err) {
             << fail_rc
         }
-        fd := nc.descriptor() or (err) {
+        fd := nc.descriptor() >>> (err) {
             relay_nc_close_q($&nc)
             << fail_rc
         }
@@ -658,7 +658,7 @@ fn relay_open_conn(relay_url string, agent_id string, priv &rsa.PrivateKey, sess
 
     relay_conn_set_deadline_q($&rc, time.now() + tmo)
 
-    key_bytes := rand.read(16) or (err) {
+    key_bytes := rand.read(16) >>> (err) {
         relay_conn_close($&rc)
         << fail_rc
     }
@@ -669,7 +669,7 @@ fn relay_open_conn(relay_url string, agent_id string, priv &rsa.PrivateKey, sess
     if agent_id.len > 0 {
         ts := strconv.itoa(time.now_time().unix())
         empty := ""
-        sig := sign_http_request(priv, "GET", path_and_query + "", ts + "", &empty) or (err) {
+        sig := sign_http_request(priv, "GET", path_and_query + "", ts + "", &empty) >>> (err) {
             relay_conn_close($&rc)
             << fail_rc
         }
@@ -757,7 +757,7 @@ fn p2p_relay_async_starter(
     closed_ch chan int,
     ready_ch chan int
 ) {
-    priv := decode_rsa_private_pem(&priv_pem) or (err) {
+    priv := decode_rsa_private_pem(&priv_pem) >>> (err) {
         close(closed_ch)
         ready_ch <- 0
         <<

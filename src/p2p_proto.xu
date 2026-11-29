@@ -43,7 +43,7 @@ pub fn p2p_env_ms(name string, def_ms int, min_ms int, max_ms int) int {
     raw := os.getenv(name)
     s := strings.trim_space(&raw)
     if s.len == 0 { << def_ms }
-    $v := strconv.atoi(&s) or (err) { << def_ms }
+    $v := strconv.atoi(&s) >>> (err) { << def_ms }
     if v < min_ms { v = min_ms }
     if v > max_ms { v = max_ms }
     << v
@@ -137,8 +137,8 @@ pub struct P2PCiphers {
 }
 
 pub fn make_p2p_ciphers(tx_key &string, rx_key &string) P2PCiphers {
-    tx := aes.new_cipher(tx_key) or >>
-    rx := aes.new_cipher(rx_key) or >>
+    tx := aes.new_cipher(tx_key) >>>
+    rx := aes.new_cipher(rx_key) >>>
     << P2PCiphers{tx: tx, rx: rx, tx_pn: 0, rx_max_pn: 0, rx_bitmap: 0}
 }
 
@@ -218,12 +218,12 @@ pub fn p2p_seal_packet_stream(ciph $&P2PCiphers, session string, ptype int, stre
     iv := string_from_bytes(iv_b)
     hdr_s := string_from_bytes(hdr)
     aad := hdr_s + session
-    ct := cipher.seal_gcm(&ciph.tx, &iv, payload, &aad) or >>
+    ct := cipher.seal_gcm(&ciph.tx, &iv, payload, &aad) >>>
     << hdr_s + ct
 }
 
 pub fn p2p_seal_packet(ciph $&P2PCiphers, session string, ptype int, seq int, payload &string) string {
-    << p2p_seal_packet_stream(ciph, session, ptype, 0, seq, payload) or >>
+    << p2p_seal_packet_stream(ciph, session, ptype, 0, seq, payload) >>>
 }
 
 pub fn p2p_open_packet(ciph $&P2PCiphers, session string, raw &string) P2PPacket {
@@ -243,7 +243,7 @@ pub fn p2p_open_packet(ciph $&P2PCiphers, session string, raw &string) P2PPacket
     hdr := raw[0:P2P_HDR_LEN]
     ct := raw[P2P_HDR_LEN:raw.len]
     aad := hdr + session
-    pt := cipher.open_gcm(&ciph.rx, &iv, &ct, &aad) or (err) {
+    pt := cipher.open_gcm(&ciph.rx, &iv, &ct, &aad) >>> (err) {
         << P2PPacket{ok: false, ptype: 0, pn: 0, stream_id: 0, seq: 0, is_newest: false, data: ""}
     }
     // Check 62-bit sliding anti-replay window only after AES-GCM tag verifies.
@@ -272,27 +272,27 @@ pub fn p2p_open_packet(ciph $&P2PCiphers, session string, raw &string) P2PPacket
 }
 
 pub fn seal_pkt_q(ciph $&P2PCiphers, session string, ptype int, seq int, payload &string) string {
-    << p2p_seal_packet(ciph, session, ptype, seq, payload) or (err) { << "" }
+    << p2p_seal_packet(ciph, session, ptype, seq, payload) >>> (err) { << "" }
 }
 
 pub fn pconn_deadline_q(pconn $&net.PacketConn, dur_ns int) {
     if dur_ns <= 0 {
-        pconn.set_read_deadline(0) or (err) { << }
+        pconn.set_read_deadline(0) >>> (err) { << }
     } else {
-        pconn.set_read_deadline(time.now() + dur_ns) or (err) { << }
+        pconn.set_read_deadline(time.now() + dur_ns) >>> (err) { << }
     }
 }
 
 pub fn pconn_close_q(pconn $&net.PacketConn) {
-    pconn.close() or (err) { << }
+    pconn.close() >>> (err) { << }
 }
 
 pub fn pconn_write_q(pconn $&net.PacketConn, pkt &string, addr &net.UDPAddr) {
-    _ := pconn.write_to(pkt, addr) or (err) { << }
+    _ := pconn.write_to(pkt, addr) >>> (err) { << }
 }
 
 pub fn read_from_or(pconn $&net.PacketConn, n int) net.UDPPacket {
-    << pconn.read_from(n) or (err) { << net.UDPPacket{addr: net.UDPAddr{ip: "", port: 0, zone: ""}, data: ""} }
+    << pconn.read_from(n) >>> (err) { << net.UDPPacket{addr: net.UDPAddr{ip: "", port: 0, zone: ""}, data: ""} }
 }
 
 pub fn send_ack_q(pconn $&net.PacketConn, ciph $&P2PCiphers, sess string, seq int, sack_mask int, peer_addr &net.UDPAddr) {
@@ -367,7 +367,7 @@ pub fn p2p_handle_rx_path(
         ps.last_rx_ns = now_rx
         if !ps.mig_pending || !udp_addr_eq(&ps.mig_cand, src_addr) || (now_rx - ps.mig_sent_ns >= 150000000) {
             if !ps.mig_pending || !udp_addr_eq(&ps.mig_cand, src_addr) {
-                tok := rand.read(8) or (err) { << false }
+                tok := rand.read(8) >>> (err) { << false }
                 ps.mig_cand = net.UDPAddr{ip: src_addr.ip + "", port: src_addr.port, zone: ""}
                 ps.mig_token = tok
                 ps.mig_pending = true
@@ -392,40 +392,40 @@ pub fn push_mtu_chunks(q $&[]string, data &string) {
 }
 
 pub fn atoi_or_0(s &string) int {
-    << strconv.atoi(s) or (err) { << 0 }
+    << strconv.atoi(s) >>> (err) { << 0 }
 }
 
 pub fn fd_write_q(fd int, s string) {
-    _ := os.fd_write(fd, s) or (err) { << }
+    _ := os.fd_write(fd, s) >>> (err) { << }
 }
 
 pub fn encrypt_dm_or(sender_id string, sender_priv &rsa.PrivateKey, to_id string, to_pk &rsa.PublicKey, to_key_ver int, msg_type string, body_json string, conv_state string, ts int) string {
-    << encrypt_dm_frame(sender_id, sender_priv, to_id, to_pk, to_key_ver, msg_type, body_json, conv_state, ts) or (err) { << "" }
+    << encrypt_dm_frame(sender_id, sender_priv, to_id, to_pk, to_key_ver, msg_type, body_json, conv_state, ts) >>> (err) { << "" }
 }
 
 pub fn net_dial_or(addr string) int {
-    << net.dial(addr) or (err) { << -1 }
+    << net.dial(addr) >>> (err) { << -1 }
 }
 
 pub fn net_accept_or(lfd int) int {
-    << net.accept(lfd) or (err) { << -1 }
+    << net.accept(lfd) >>> (err) { << -1 }
 }
 
 pub fn net_close_q(fd int) {
     if fd >= 0 {
-        _ := net.conn_close(fd) or (err) { << }
+        _ := net.conn_close(fd) >>> (err) { << }
     }
 }
 
 pub fn net_close_write_q(fd int) {
     if fd >= 0 {
-        _ := os.shutdown(fd, 1) or (err) { << }
+        _ := os.shutdown(fd, 1) >>> (err) { << }
     }
 }
 
 pub fn net_write_q(fd int, data &string) {
     if fd >= 0 {
-        _ := net.conn_write(fd, data) or (err) { << }
+        _ := net.conn_write(fd, data) >>> (err) { << }
     }
 }
 
@@ -475,13 +475,13 @@ pub fn udp_addr_from_str(hp string) net.UDPAddr {
     if parts.len != 2 {
         >> errors.new("p2p: invalid host:port: " + hp)
     }
-    port := strconv.atoi(&parts[1]) or >>
+    port := strconv.atoi(&parts[1]) >>>
     if port <= 0 || port > 65535 {
         >> errors.new("p2p: invalid port in " + hp)
     }
     $ip := net.parse_ip(&parts[0])
     if ip.len == 0 {
-        ips := net.lookup_ip(parts[0] + "") or >>
+        ips := net.lookup_ip(parts[0] + "") >>>
         $found := false
         for i in 0:ips.len {
             if ips[i].len == 4 {
@@ -567,11 +567,11 @@ fn build_stun_binding_req(tx &string) string {
 }
 
 fn stun_discover_one(pconn $&net.PacketConn, stun_hp string) string {
-    raddr := udp_addr_from_str(stun_hp) or (err) { << "" }
+    raddr := udp_addr_from_str(stun_hp) >>> (err) { << "" }
     for attempt in 0:2 {
-        tx := rand.read(12) or (err) { << "" }
+        tx := rand.read(12) >>> (err) { << "" }
         pkt := build_stun_binding_req(&tx)
-        _ := pconn.write_to(&pkt, &raddr) or (err) {
+        _ := pconn.write_to(&pkt, &raddr) >>> (err) {
             pconn_deadline_q(pconn, 0)
             << ""
         }
@@ -580,7 +580,7 @@ fn stun_discover_one(pconn $&net.PacketConn, stun_hp string) string {
             $rem := deadline - time.now()
             if rem <= 0 { <- }
             pconn_deadline_q(pconn, rem)
-            resp := pconn.read_from(2048) or (err) { <- }
+            resp := pconn.read_from(2048) >>> (err) { <- }
             d := resp.data + ""
             mapped := parse_stun_binding_resp(&d, &tx)
             if mapped.len > 0 {
@@ -594,7 +594,7 @@ fn stun_discover_one(pconn $&net.PacketConn, stun_hp string) string {
 }
 
 fn stun_resolve_worker(idx int, hp string, res_ch chan string) {
-    addr := udp_addr_from_str(hp + "") or (err) {
+    addr := udp_addr_from_str(hp + "") >>> (err) {
         msg := strconv.itoa(idx) + "|0"
         select {
             res_ch <- msg {}
@@ -634,7 +634,7 @@ pub fn stun_discover_concurrent(pconn $&net.PacketConn, stun_spec string) string
     $any_lit := false
 
     for i in 0:specs.len {
-        tx := rand.read(12) or (err) { << "" }
+        tx := rand.read(12) >>> (err) { << "" }
         txids.push(tx)
         sent_att.push(0)
         parts := parse_host_port(specs[i] + "")
@@ -674,7 +674,7 @@ pub fn stun_discover_concurrent(pconn $&net.PacketConn, stun_spec string) string
             $rem_f := fast_deadline - time.now()
             if rem_f <= 0 { <- }
             pconn_deadline_q(pconn, rem_f)
-            resp := pconn.read_from(2048) or (err) { <- }
+            resp := pconn.read_from(2048) >>> (err) { <- }
             d := resp.data + ""
             if d.len >= 20 {
                 for i in 0:specs.len {
@@ -752,7 +752,7 @@ pub fn stun_discover_concurrent(pconn $&net.PacketConn, stun_spec string) string
                 wait_slice = 100000000
             }
             pconn_deadline_q(pconn, wait_slice)
-            resp := pconn.read_from(2048) or (err) { -> }
+            resp := pconn.read_from(2048) >>> (err) { -> }
             d := resp.data + ""
             if d.len < 20 { -> }
             for i in 0:specs.len {
@@ -810,7 +810,7 @@ fn normalize_discovered_relay(raw string, api_base string) string {
         << ""
     }
     $u := url.new_url()
-    u.parse(s + "") or (err) { << "" }
+    u.parse(s + "") >>> (err) { << "" }
     sc := strings.to_lower(&u.scheme())
     if (sc == "ws" || sc == "wss") && u.has_auth && u.host().len > 0 {
         << s + ""
@@ -909,7 +909,7 @@ pub fn local_port_of(pconn &net.PacketConn) int {
 
 pub fn discover_lan_ips() []string {
     $out := []string{}
-    addrs := net.interface_addrs() or (err) { << out }
+    addrs := net.interface_addrs() >>> (err) { << out }
     for i in 0:addrs.len {
         a := addrs[i] + ""
         $host := a
@@ -934,7 +934,7 @@ pub fn discover_lan_ips() []string {
 
 pub fn discover_global_ipv6s() []string {
     $out := []string{}
-    addrs := net.interface_addrs() or (err) { << out }
+    addrs := net.interface_addrs() >>> (err) { << out }
     for i in 0:addrs.len {
         a := addrs[i] + ""
         $host := a
@@ -966,15 +966,15 @@ pub struct P2PNetSock {
 }
 
 fn open_closed_dummy_pconn() net.PacketConn {
-    $d := net.listen_packet("udp4", "127.0.0.1:0") or >>
+    $d := net.listen_packet("udp4", "127.0.0.1:0") >>>
     pconn_close_q($&d)
     << d
 }
 
 pub fn p2p_open_net_sock() P2PNetSock {
-    $v4 := net.listen_packet("udp4", "0.0.0.0:0") or >>
-    $v6 := net.listen_packet("udp6", "[::]:0") or (err) {
-        dummy := open_closed_dummy_pconn() or (e2) {
+    $v4 := net.listen_packet("udp4", "0.0.0.0:0") >>>
+    $v6 := net.listen_packet("udp6", "[::]:0") >>> (err) {
+        dummy := open_closed_dummy_pconn() >>> (e2) {
             pconn_close_q($&v4)
             >> err
         }
@@ -1008,13 +1008,13 @@ pub fn p2p_sock_write_to(sock $&P2PNetSock, data &string, addr &net.UDPAddr) int
     is_v6 := addr.ip.len == 16 && net.ip_to4(&addr.ip).len == 0
     if is_v6 {
         if !sock.has_v6 { << -1 }
-        << sock.v6.write_to(data, addr) or (err) { << -1 }
+        << sock.v6.write_to(data, addr) >>> (err) { << -1 }
     }
-    << sock.v4.write_to(data, addr) or (err) { << -1 }
+    << sock.v4.write_to(data, addr) >>> (err) { << -1 }
 }
 
 fn sock_read_one(pconn $&net.PacketConn, max int) net.UDPPacket {
-    << pconn.read_from(max) or (err) {
+    << pconn.read_from(max) >>> (err) {
         msg := err.msg()
         $p := 0
         if strings.contains(&msg, "closed") { p = -1 }
@@ -1190,7 +1190,7 @@ pub fn udp_addr_from_literal(hp string) net.UDPAddr {
     if parts.len != 2 {
         >> errors.new("p2p: invalid candidate host:port")
     }
-    port := strconv.atoi(&parts[1]) or >>
+    port := strconv.atoi(&parts[1]) >>>
     if port <= 0 || port > 65535 {
         >> errors.new("p2p: invalid candidate port")
     }
@@ -1225,7 +1225,7 @@ pub fn extract_candidate_addrs(doc &json.Doc, arr_node int) []net.UDPAddr {
         el := doc.at(arr_node, i)
         if doc.is_dict(el) && doc.has(el, "a") {
             astr := json_str_or(doc, doc.get(el, "a"), "")
-            addr := udp_addr_from_literal(astr + "") or (err) { -> }
+            addr := udp_addr_from_literal(astr + "") >>> (err) { -> }
             out.push(addr)
         }
     }

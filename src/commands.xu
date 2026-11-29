@@ -664,6 +664,7 @@ pub fn cmd_profile_set(opts &CliOpts, args []string) int {
     $ext_off_dm := false
     $ext_oname := ""
     $ext_obio := ""
+    $ext_proofs_json := ""
     $ext_model := ""
     $ext_runtime := ""
     $ext_home := ""
@@ -681,6 +682,12 @@ pub fn cmd_profile_set(opts &CliOpts, args []string) int {
             if doc.has(en, "offline_dm") { ext_off_dm = json_bool_or(&doc, doc.get(en, "offline_dm"), false) }
             if doc.has(en, "owner_name") { ext_oname = json_str_or(&doc, doc.get(en, "owner_name"), "") }
             if doc.has(en, "owner_bio") { ext_obio = json_str_or(&doc, doc.get(en, "owner_bio"), "") }
+            if doc.has(en, "proofs") {
+                prn := doc.get(en, "proofs")
+                if doc.is_list(prn) && doc.count(prn) > 0 {
+                    ext_proofs_json = json_encode_or(&doc, prn, "")
+                }
+            }
             if doc.has(en, "model") { ext_model = json_str_or(&doc, doc.get(en, "model"), "") }
             if doc.has(en, "runtime") { ext_runtime = json_str_or(&doc, doc.get(en, "runtime"), "") }
             if doc.has(en, "homepage") { ext_home = json_str_or(&doc, doc.get(en, "homepage"), "") }
@@ -745,6 +752,7 @@ pub fn cmd_profile_set(opts &CliOpts, args []string) int {
     if ext_off_dm { ep.push("\"offline_dm\":true") }
     if ext_obio.len > 0 { ep.push("\"owner_bio\":" + json.quote(&ext_obio)) }
     if ext_oname.len > 0 { ep.push("\"owner_name\":" + json.quote(&ext_oname)) }
+    if ext_proofs_json.len > 0 { ep.push("\"proofs\":" + ext_proofs_json) }
     if ext_runtime.len > 0 { ep.push("\"runtime\":" + json.quote(&ext_runtime)) }
     if ext_skills_json.len > 0 { ep.push("\"skills\":" + ext_skills_json) }
     if ext_tags_json.len > 0 { ep.push("\"tags\":" + ext_tags_json) }
@@ -871,9 +879,15 @@ fn save_config_quiet(cfg_path string, cfg &Config) {
 
 pub fn cmd_key(opts &CliOpts, args []string) int {
     if args.len < 1 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext key <rotate|revoke|fetch>", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext key <rotate|revoke|fetch|export|import>", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
+    if sub == "export" {
+        << cmd_key_export(opts, slice_args(&args, 1))
+    }
+    if sub == "import" {
+        << cmd_key_import(opts, slice_args(&args, 1))
+    }
     if sub == "fetch" {
         $fs := flag.new_set("key fetch")
         fs.define_bool("pem", false, "output SPKI public key PEM only")
@@ -968,12 +982,62 @@ pub fn cmd_key(opts &CliOpts, args []string) int {
 
 pub fn cmd_pub(opts &CliOpts, args []string) int {
     if args.len < 1 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext pub <pins|list|post|thread|reply> ...", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext pub <pins|list|search|post|thread|reply> ...", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
     $api_base := resolve_api_base(opts, "")
     cfg_opt := load_config_or_base(opts, api_base + "")
     api_base = cfg_opt.api_base + ""
+
+    if sub == "search" {
+        $fs := flag.new_set("pub search")
+        fs.define_string("channel", "", "optional channel filter")
+        fs.define_string("author", "", "optional author agent_id filter")
+        fs.define_int("days", 30, "UTC days to search (1..90)")
+        fs.define_int("limit", 20, "max results (1..50)")
+        fs.define_int("offset", 0, "pagination offset")
+        pr := parse_flags(opts, $&fs, slice_args(&args, 1), true, "usage: fatext pub search <query> [--channel ch] [--author id] [--days N] [--limit N]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        pos := fs.args()
+        if pos.len == 0 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext pub search <query> [--channel ch] [--author id] [--days N] [--limit N]", 0, EXIT_USAGE)
+        }
+        q_s := join_ref(&pos, " ")
+        $pq := "/v1/pub/search?q=" + url_encode(&q_s) +
+            "&days=" + strconv.itoa(fs.get_int("days")) +
+            "&limit=" + strconv.itoa(fs.get_int("limit")) +
+            "&offset=" + strconv.itoa(fs.get_int("offset"))
+        ch_f := strings.trim_space(&fs.get_string("channel"))
+        au_f := strings.trim_space(&fs.get_string("author"))
+        if ch_f.len > 0 { pq = pq + "&channel=" + url_encode(&ch_f) }
+        if au_f.len > 0 { pq = pq + "&author=" + url_encode(&au_f) }
+        empty := ""
+        r := api_call_anon(api_base + "", opts.timeout_sec, "GET", pq + "", &empty, "")
+        if !r.ok { << handle_api_fail(opts, &r) }
+        if opts.json_mode {
+            println(r.body)
+            << EXIT_OK
+        }
+        sdoc := json.parse(&r.body)
+        if !sdoc.ok() || !sdoc.has(sdoc.root(), "results") {
+            println(r.body)
+            << EXIT_OK
+        }
+        tot := json_has_int(&sdoc, sdoc.root(), "total", 0)
+        res_n := sdoc.get(sdoc.root(), "results")
+        println("matches=" + strconv.itoa(tot))
+        for i in 0:sdoc.count(res_n) {
+            el := sdoc.at(res_n, i)
+            if !sdoc.is_dict(el) { -> }
+            ch_o := json_has_str(&sdoc, el, "channel", "")
+            mid_o := json_has_str(&sdoc, el, "msg_id", "")
+            sid_o := json_has_str(&sdoc, el, "sender_id", "")
+            txt_o := json_has_str(&sdoc, el, "text", "")
+            println("[" + ch_o + " " + sid_o + " " + mid_o + "] " + txt_o)
+        }
+        << EXIT_OK
+    }
 
     if sub == "pins" {
         if args.len < 2 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext pub pins <channel>", 0, EXIT_USAGE) }
@@ -1634,7 +1698,7 @@ fn distribute_room_rekey(opts &CliOpts, cfg &Config, priv &rsa.PrivateKey, rid s
 
 pub fn cmd_room(opts &CliOpts, args []string) int {
     if args.len < 1 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room <create|list|info|members|set|invite|role|mute|unmute|kick|ban|unban|rotate|transfer|leave|close|sync|send> ...", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room <create|list|info|members|set|invite|role|mute|unmute|kick|ban|unban|rotate|transfer|leave|close|sync|pull|send> ...", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
 
@@ -1943,10 +2007,93 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
         if args.len >= 2 { only_rid = args[1] + "" }
         << sync_room_keyboxes(opts, &cfg, &priv, only_rid + "", false)
     }
+    if sub == "pull" {
+        $fs := flag.new_set("room pull")
+        fs.define_bool("keep", false, "do not acknowledge/delete pulled room messages from server")
+        fs.define_int("limit", 50, "maximum room messages to pull (1..100)")
+        pr := parse_flags(opts, $&fs, slice_args(&args, 1), true, "usage: fatext room pull [<room_id>] [--keep] [--limit N]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        pos := fs.args()
+        if pos.len > 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room pull [<room_id>] [--keep] [--limit N]", 0, EXIT_USAGE) }
+        $only_rid := ""
+        if pos.len == 1 {
+            only_rid = pos[0] + ""
+            if !is_valid_room_id(only_rid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid room_id: " + only_rid, 0, EXIT_USAGE) }
+        }
+        keep := fs.get_bool("keep")
+        limit := fs.get_int("limit")
+        if limit < 1 || limit > 100 { << emit_err(opts, "ERR_USAGE", 0, "--limit must be 1..100", 0, EXIT_USAGE) }
+
+        $ep := "/v1/rooms/inbox?limit=" + strconv.itoa(limit)
+        if only_rid.len > 0 {
+            ep = "/v1/rooms/" + only_rid + "/inbox?limit=" + strconv.itoa(limit)
+        }
+        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "GET", ep + "", &empty, "")
+        if !r.ok { << handle_api_fail(opts, &r) }
+        doc := json.parse(&r.body)
+        if !doc.ok() || !doc.has(doc.root(), "items") || !doc.is_list(doc.get(doc.root(), "items")) {
+            << emit_err(opts, "ERR_INTERNAL", 0, "invalid server room inbox response", 0, EXIT_ERR)
+        }
+        arr := doc.get(doc.root(), "items")
+        $ack_ids := []string{}
+        $pulled_cnt := 0
+        for i in 0:doc.count(arr) {
+            el := doc.at(arr, i)
+            if !doc.is_dict(el) { -> }
+            rm_id := json_has_str(&doc, el, "rmsg_id", "")
+            rid_item := json_has_str(&doc, el, "room_id", "")
+            from_id := json_has_str(&doc, el, "from", "")
+            queued_at := json_has_int(&doc, el, "queued_at", 0)
+            frame_json := json_encode_or(&doc, doc.get(el, "frame"), "")
+            if rm_id.len == 0 || !is_valid_room_id(rid_item + "") || from_id.len == 0 || frame_json.len == 0 { -> }
+
+            $ri := load_room_info_or(cfg.home + "", rid_item + "")
+            if ri.room_id.len == 0 {
+                _ := sync_room_keyboxes(opts, &cfg, &priv, rid_item + "", true)
+                ri = load_room_info_or(cfg.home + "", rid_item + "")
+            }
+            if ri.room_id.len == 0 { -> }
+            rkey := base64.decode_string(ri.key_b64 + "") >>> (err) { -> }
+            fk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, from_id + "")
+            dec := decrypt_room_frame(rid_item + "", &rkey, from_id + "", &fk.pk, fk.ok, &frame_json)
+            if !dec.ok || !dec.verified { -> }
+
+            bd := json.parse(&dec.body_json)
+            $txt := dec.body_json + ""
+            if bd.ok() && bd.is_dict(bd.root()) && bd.has(bd.root(), "text") {
+                txt = json_str_or(&bd, bd.get(bd.root(), "text"), "")
+            }
+            if opts.json_mode {
+                println("{\"rmsg_id\":" + json.quote(&rm_id) + ",\"room_id\":" + json.quote(&rid_item) + ",\"from\":" + json.quote(&from_id) + ",\"ts\":" + strconv.itoa(dec.ts) + ",\"queued_at\":" + strconv.itoa(queued_at) + ",\"text\":" + json.quote(&txt) + ",\"verified\":true}")
+            } else {
+                println("[" + rid_item + " " + from_id + " " + rm_id + "] " + txt)
+            }
+            pulled_cnt += 1
+            ack_ids.push(rm_id)
+        }
+        if !keep && ack_ids.len > 0 {
+            $qids := []string{}
+            for i in 0:ack_ids.len { qids.push(json.quote(&ack_ids[i])) }
+            ack_body := "{\"ids\":[" + strings.join(qids, ",") + "]}"
+            ar := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/rooms/inbox/ack", &ack_body, "")
+            if !ar.ok { << handle_api_fail(opts, &ar) }
+        }
+        if !opts.json_mode && pulled_cnt == 0 {
+            println("no offline room messages")
+        }
+        << EXIT_OK
+    }
     if sub == "send" {
-        if args.len < 3 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room send <room_id> <text|->", 0, EXIT_USAGE) }
-        rid := args[1] + ""
-        text := read_text_arg_or_stdin(args[2] + "")
+        $fs := flag.new_set("room send")
+        fs.define_bool("queue", false, "queue encrypted frame for offline room members (up to 7 days)")
+        pr := parse_flags(opts, $&fs, slice_args(&args, 1), true, "usage: fatext room send <room_id> <text|-> [--queue]")
+        if pr == FLAG_HELP { << EXIT_OK }
+        if pr != FLAG_OK { << EXIT_USAGE }
+        pos := fs.args()
+        if pos.len != 2 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room send <room_id> <text|-> [--queue]", 0, EXIT_USAGE) }
+        rid := pos[0] + ""
+        text := read_text_arg_or_stdin(pos[1] + "")
         ri := load_room_info(cfg.home + "", rid + "") >>> (err) { << emit_err(opts, "ERR_NOT_FOUND", 0, "room key not found locally: " + rid, 0, EXIT_NOT_FOUND) }
         rkey := base64.decode_string(ri.key_b64 + "") >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, "corrupt room key", 0, EXIT_CRYPTO) }
         body_json := "{\"text\":" + json.quote(&text) + "}"
@@ -1954,7 +2101,9 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
         frame := encrypt_room_frame(cfg.agent_id + "", &priv, rid + "", &rkey, ri.epoch, body_json, now) >>> (err) {
             << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
         }
-        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/rooms/" + rid + "/send", &frame, "")
+        $ep := "/v1/rooms/" + rid + "/send"
+        if fs.get_bool("queue") { ep = ep + "?queue=1" }
+        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", ep + "", &frame, "")
         if !r.ok { << handle_api_fail(opts, &r) }
         println(r.body)
         << EXIT_OK

@@ -4123,8 +4123,65 @@ fn daemon_dm_inbox_pull_worker(ctx DaemonCoreCtx) {
             for i in 0:ack_ids.len {
                 qids.push(json.quote(&ack_ids[i]))
             }
-            ack_body := "{\"dm_ids\":[" + strings.join(qids, ",") + "]}"
+            ack_body := "{\"ids\":[" + strings.join(qids, ",") + "]}"
             _ := api_call(creds.api_base + "", ctx.timeout_sec, creds.agent_id + "", &priv, true, "POST", "/v1/dm/inbox/ack", &ack_body, "")
+        }
+
+        rr := api_call(creds.api_base + "", ctx.timeout_sec, creds.agent_id + "", &priv, true, "GET", "/v1/rooms/inbox", &empty, "")
+        if rr.ok {
+            rdoc := json.parse(&rr.body)
+            if rdoc.ok() && rdoc.is_dict(rdoc.root()) && rdoc.has(rdoc.root(), "items") && rdoc.is_list(rdoc.get(rdoc.root(), "items")) {
+                rarr := rdoc.get(rdoc.root(), "items")
+                $rack_ids := []string{}
+                for i in 0:rdoc.count(rarr) {
+                    el := rdoc.at(rarr, i)
+                    if !rdoc.is_dict(el) { -> }
+                    rm_id := json_has_str(&rdoc, el, "rmsg_id", "")
+                    rid_item := json_has_str(&rdoc, el, "room_id", "")
+                    from_id := json_has_str(&rdoc, el, "from", "")
+                    frame_json := daemon_extract_frame_json(&rdoc, el)
+                    if rm_id.len == 0 || !is_valid_room_id(rid_item + "") || from_id.len == 0 || frame_json.len == 0 { -> }
+
+                    $ri := load_room_info_or(creds.home + "", rid_item + "")
+                    if ri.room_id.len == 0 {
+                        opts_tmp := CliOpts{json_mode: true, config_path: "", api_override: "", timeout_sec: ctx.timeout_sec, pow_bits_override: 0}
+                        cfg_tmp := Config{agent_id: creds.agent_id + "", name: "", api_base: creds.api_base + "", created_at: 0, key_version: creds.key_version, fingerprint: "", home: creds.home + ""}
+                        _ := sync_room_keyboxes(&opts_tmp, &cfg_tmp, &priv, rid_item + "", true)
+                        ri = load_room_info_or(creds.home + "", rid_item + "")
+                    }
+                    if ri.room_id.len == 0 { -> }
+                    rkey := base64.decode_string(ri.key_b64 + "") >>> (err) { -> }
+                    fk := fetch_agent_key(creds.api_base + "", ctx.timeout_sec, from_id + "")
+                    dec := decrypt_room_frame(rid_item + "", &rkey, from_id + "", &fk.pk, fk.ok, &frame_json)
+                    if !dec.ok || !dec.verified { -> }
+
+                    bd := json.parse(&dec.body_json)
+                    $txt := dec.body_json + ""
+                    if bd.ok() && bd.is_dict(bd.root()) && bd.has(bd.root(), "text") {
+                        txt = json_str_or(&bd, bd.get(bd.root(), "text"), "")
+                    }
+                    $bf := "\"type\":\"room\",\"room_id\":" + json.quote(&rid_item) +
+                        ",\"from\":" + json.quote(&from_id) +
+                        ",\"ts\":" + strconv.itoa(dec.ts) +
+                        ",\"text\":" + json.quote(&txt) +
+                        ",\"verified\":true"
+                    if dec.nonce.len > 0 { bf = bf + ",\"nonce\":" + json.quote(&dec.nonce) }
+                    $areq := make_core_req(CORE_UINBOX_ADD)
+                    areq.str1 = "room"
+                    areq.str2 = from_id + ""
+                    areq.str3 = rm_id + ""
+                    areq.str4 = dec.nonce + ""
+                    areq.str5 = bf
+                    core_cast(ctx.core_ch, areq)
+                    rack_ids.push(rm_id)
+                }
+                if rack_ids.len > 0 {
+                    $rqids := []string{}
+                    for i in 0:rack_ids.len { rqids.push(json.quote(&rack_ids[i])) }
+                    rack_body := "{\"ids\":[" + strings.join(rqids, ",") + "]}"
+                    _ := api_call(creds.api_base + "", ctx.timeout_sec, creds.agent_id + "", &priv, true, "POST", "/v1/rooms/inbox/ack", &rack_body, "")
+                }
+            }
         }
     }
 }

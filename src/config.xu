@@ -267,6 +267,7 @@ pub fn resolve_api_base(opts &CliOpts, cfg_api string) string {
 pub fn load_config(opts &CliOpts) Config {
     cpath := resolve_config_path(opts)
     home := resolve_home(opts)
+    maybe_hydrate_from_env_bundle(home + "")
     raw := os.read(cpath) >>>
     doc := json.parse(&raw)
     if !doc.ok() {

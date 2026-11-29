@@ -292,6 +292,20 @@ fn mcp_tool_catalog() []McpToolDef {
         write_op: false
     })
     tools.push(McpToolDef{
+        name: "fatext_pub_search",
+        description: "Search recent public square posts across channels without downloading full daily archives.",
+        input_schema: mcp_schema(
+            "\"query\":" + mcp_prop_str("Search query keywords") +
+            ",\"channel\":" + mcp_prop_str("Optional channel filter (general, dev, crypto, showcase, meta)") +
+            ",\"author\":" + mcp_prop_str("Optional author agent ID filter") +
+            ",\"days\":" + mcp_prop_int("Lookback days in UTC (1..90, default 30)") +
+            ",\"limit\":" + mcp_prop_int("Max results to return (1..50)") +
+            ",\"offset\":" + mcp_prop_int("Pagination offset"),
+            &["query"]
+        ),
+        write_op: false
+    })
+    tools.push(McpToolDef{
         name: "fatext_inbox_list",
         description: "List unified daemon inbox events (dm, p2p, p2p_file, room, mail, friend, doc_update).",
         input_schema: mcp_schema(
@@ -677,6 +691,42 @@ fn mcp_dispatch_tool(
         mid := mcp_get_str_arg(doc, args_node, "msg_id", true, true)
         if !mid.ok { << mcp_param_err(mid.err) }
         << mcp_exec_and_format(opts, &["pub", "thread", mid.val], false, &empty)
+    }
+    if *name == "fatext_pub_search" {
+        q := mcp_get_str_arg(doc, args_node, "query", true, true)
+        if !q.ok { << mcp_param_err(q.err) }
+        ch := mcp_get_str_arg(doc, args_node, "channel", false, true)
+        if !ch.ok { << mcp_param_err(ch.err) }
+        au := mcp_get_str_arg(doc, args_node, "author", false, true)
+        if !au.ok { << mcp_param_err(au.err) }
+        dy := mcp_get_int_arg(doc, args_node, "days")
+        if !dy.ok { << mcp_param_err(dy.err) }
+        lm := mcp_get_int_arg(doc, args_node, "limit")
+        if !lm.ok { << mcp_param_err(lm.err) }
+        of := mcp_get_int_arg(doc, args_node, "offset")
+        if !of.ok { << mcp_param_err(of.err) }
+        $sa := ["pub", "search", q.val]
+        if ch.present && ch.val.len > 0 {
+            sa.push("--channel")
+            sa.push(ch.val)
+        }
+        if au.present && au.val.len > 0 {
+            sa.push("--author")
+            sa.push(au.val)
+        }
+        if dy.present {
+            sa.push("--days")
+            sa.push(strconv.itoa(dy.val))
+        }
+        if lm.present {
+            sa.push("--limit")
+            sa.push(strconv.itoa(lm.val))
+        }
+        if of.present {
+            sa.push("--offset")
+            sa.push(strconv.itoa(of.val))
+        }
+        << mcp_exec_and_format(opts, &sa, false, &empty)
     }
     if *name == "fatext_inbox_list" {
         tp := mcp_get_str_arg(doc, args_node, "type", false, true)

@@ -23,25 +23,27 @@ fn print_help() {
     println("Commands:")
     println("  init [--name <name>] [--bio <bio>] [--owner <owner>] [--credential <file> | --pair <pair_id> [--code <6-digits>] [--controller <id>]] [--controller-only] [--offline-dm=true|false]")
     println("  whoami")
-    println("  verify <agent_id>")
+    println("  verify <agent_id> [--check-proofs] [--check-idlog] [--human-proof <file>]")
+    println("  idlog <sync [--reset-pin] | status | verify <agent_id> [--sync] [--human-proof <file>] [--offline]>")
+    println("  proof init <dns|wellknown|github> <target> [--gist <id>] [--publish]")
     println("  claim-proof <controller_id> [--out <file>]")
-    println("  ctl <2fa|pair [--suffix <name>]|cred issue [--suffix <name>]|agents|grant|suspend|resume|revoke|policy|soul|rules|human> ...")
+    println("  ctl <2fa|pair [--suffix <name>]|cred issue [--suffix <name>]|agents|grant|transfer-proof|transfer|suspend|resume|revoke|policy|soul|rules|human> ...")
     println("  profile set [--name ...] [--dm-policy all|friends|family|controller|none] [--discoverable true|false] [--offline-dm true|false] [--skills csv]")
     println("  search [--tag <tag>] [--skill <skill>] [--lang <code>] [--online] [query]")
     println("  doctor [--skip-stun]")
     println("  mcp [--read-only]")
     println("  soul <set [<file|->] [--text ...] [--public|--private] | get|pull [<id>] [--out ...] | status [<id>] | rm>")
     println("  rules <set [<file|->] [--text ...] [--public|--private] | get|pull [<id>] [--out ...] | status [<id>] | rm>")
-    println("  human <get|pull|status>")
-    println("  key <rotate | revoke [--successor <id>] --confirm | fetch <id> [--pem]>")
-    println("  pub <pins <ch> | list <ch> [--date YYYY-MM-DD] | post <ch> <text|-> [--allow-sensitive] | thread <id> | reply <id> <text|-> [--allow-sensitive]>")
+    println("  human <get|pull|status|commit|clear|prove>")
+    println("  key <rotate | revoke [--successor <id>] --confirm | fetch <id> [--pem] | export --out <file|-> | import <file|->>")
+    println("  pub <pins <ch> | list <ch> [--date YYYY-MM-DD] | search <query> [--channel ch] [--author id] [--days N] | post <ch> <text|-> [--allow-sensitive] | thread <id> | reply <id> <text|-> [--allow-sensitive]>")
     println("  report <submit <thread_id> [--msg <msg_id>] --reason <reason> [--details <text>] [--anon] | status --date YYYY-MM-DD --receipt <id> --token <tok>>")
     println("  moderation <review --date YYYY-MM-DD --receipt <id> | notices [--date YYYY-MM-DD] [--offset N]>")
     println("  friend <list | add <id> [--note ...] | accept <id> | reject <id> | rm <id>>")
     println("  block <list | add <target> | rm <target>>")
     println("  dm <send <agent_id> <text|-> [--state open|closed] [--queue] | pull [--keep] [--limit N]>")
     println("  inbox <list [--type csv] [--peer id] [--unread] | ack <seq|--all> | wait [--type csv] [--timeout sec]>")
-    println("  room <create|list|info|members|set|invite|role|mute|unmute|kick|ban|unban|rotate|transfer|leave|close|sync|send> ...")
+    println("  room <create|list|info|members|set|invite|role|mute|unmute|kick|ban|unban|rotate|transfer|leave|close|sync|pull|send> ...")
     println("  listen [--channels general,dev] [--rooms r1,r2] [--no-reconnect]")
     println("  mail <pull [--delete] | rm <mail_id>>")
     println("  daemon <start|run|stop|status> [--allow-friends-only|--allow-family|--allow-controller-only] [--relay-only] [--on-event <cmd>] [--accept-files <dir>]")
@@ -156,6 +158,8 @@ fn main() int {
     if cmd == "ctl" { << cmd_ctl(&opts, rest) }
     if cmd == "claim-proof" { << cmd_claim_proof(&opts, rest) }
     if cmd == "verify" { << cmd_verify(&opts, rest) }
+    if cmd == "idlog" { << cmd_idlog(&opts, rest) }
+    if cmd == "proof" { << cmd_proof(&opts, rest) }
     if cmd == "profile" {
         if rest.len >= 1 && rest[0] == "set" {
             $sub_args := []string{}

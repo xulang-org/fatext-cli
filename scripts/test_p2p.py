@@ -2834,6 +2834,78 @@ def t25_concurrent_stun_and_dualstack_ipv6(ctx):
         sim.stop()
 
 
+def t26_relay_only_ip_privacy(ctx):
+    api = ctx["api"]
+    for bad_cmd in (
+        ["--json", "p2p", "listen", "--relay-only", "--relay", "none"],
+        ["--json", "p2p", "connect", ctx["bid"], "--relay-only", "--relay", "none"],
+        ["--json", "p2p", "daemon", "run", "--relay-only", "--relay", "none"],
+        ["--json", "p2p", "daemon", "start", "--relay-only", "--relay", "none"],
+    ):
+        rc_bad, _, err_bad = run_cli(bad_cmd, home=ctx["ha"], api_url=api)
+        assert_eq(rc_bad, 2, f"t26 invalid combo {bad_cmd} stderr={err_bad}")
+
+    sim = UdpNatSim(nat_mode="port_restricted", delay_ms=5.0).start()
+    stun_arg = f"127.0.0.1:{sim.stun_port}"
+    payload = os.urandom(16 * 1024)
+    rx = tx = None
+    try:
+        # 1. Even with --stun pointing to a reachable STUN server and without --no-host-candidates,
+        # --relay-only must skip STUN, publish zero IP candidates, and connect solely via WS relay.
+        rx = LineProc(
+            ["--json", "p2p", "listen", "--stdio", "--stun", stun_arg, "--relay-only"],
+            home=ctx["hb"], api_url=api, binary_stdout=True,
+        )
+        rx.wait_err_state("listening")
+        tx = LineProc(
+            ["--json", "p2p", "connect", ctx["bid"], "--stun", stun_arg, "--relay-only"],
+            home=ctx["ha"], api_url=api,
+        )
+        ev_tx = tx.wait_err_state("connected", timeout=10.0)
+        ev_rx = rx.wait_err_state("connected", timeout=10.0)
+        assert_eq(ev_tx.get("path"), "relay", f"t26 tx relay path: {ev_tx}")
+        assert_eq(ev_rx.get("path"), "relay", f"t26 rx relay path: {ev_rx}")
+
+        tx.send_stdin(payload)
+        tx.close_stdin()
+        assert_eq(tx.proc.wait(timeout=12), 0, f"t26 tx exit stderr={tx.err_dump()}")
+        assert_eq(rx.proc.wait(timeout=12), 0, f"t26 rx exit stderr={rx.err_dump()}")
+        rx._out_done.wait(timeout=2.0)
+        assert_eq(hashlib.sha256(bytes(rx.out_bytes)).hexdigest(), hashlib.sha256(payload).hexdigest(), "t26 stdio SHA-256")
+        assert_eq(sim.stats["stun_reqs"], 0, f"t26 STUN must not be queried under --relay-only: {sim.stats}")
+        if ctx.get("relay_state") is not None:
+            assert_true(ctx["relay_state"].relay_frames_relayed > 0, "t26 WS relay forwarded frames")
+
+        # 2. Daemon --relay-only bidirectional send/recv over relay
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", stun_arg, "--relay-only"], home=ctx["hb"], api_url=api)[0], 0, "t26 daemon start B")
+        assert_eq(run_cli(["--json", "p2p", "daemon", "start", "--stun", stun_arg, "--relay-only"], home=ctx["ha"], api_url=api)[0], 0, "t26 daemon start A")
+        _wait_daemon_sse(ctx["ha"], api)
+        _wait_daemon_sse(ctx["hb"], api)
+
+        rc_d, _, err_d = run_cli(["--json", "p2p", "dial", ctx["bid"]], home=ctx["ha"], api_url=api, timeout=12.0)
+        assert_eq(rc_d, 0, f"t26 dial err={err_d}")
+        peers_a = json.loads(run_cli(["--json", "p2p", "peers"], home=ctx["ha"], api_url=api)[1])["peers"]
+        assert_eq(peers_a[0].get("transport"), "relay", f"t26 daemon transport=relay: {peers_a}")
+        assert_eq(sim.stats["stun_reqs"], 0, f"t26 daemon STUN must stay 0 under --relay-only: {sim.stats}")
+
+        assert_eq(run_cli(["--json", "p2p", "send", ctx["bid"], "priv-msg", "--topic", "ro26"], home=ctx["ha"], api_url=api)[0], 0, "t26 send A->B")
+        deadline = time.time() + 8.0
+        got_b = False
+        while time.time() < deadline and not got_b:
+            rb = json.loads(run_cli(["--json", "p2p", "recv", "--topic", "ro26"], home=ctx["hb"], api_url=api)[1])["messages"]
+            got_b = any(m["text"] == "priv-msg" for m in rb)
+            time.sleep(0.05)
+        assert_true(got_b, "t26 daemon recv over relay-only")
+    finally:
+        if tx:
+            tx.close()
+        if rx:
+            rx.close()
+        _stop_daemon_safe(ctx["ha"], api)
+        _stop_daemon_safe(ctx["hb"], api)
+        sim.stop()
+
+
 TESTS = [
     ("T01_stun_discovery_and_failover", t01_stun_discovery_and_failover),
     ("T02_port_restricted_nat_and_noise", t02_port_restricted_nat_and_noise),
@@ -2860,6 +2932,7 @@ TESTS = [
     ("T23_relay_to_direct_upgrade", t23_relay_to_direct_upgrade),
     ("T24_daemon_persistence_and_outbox_dedup", t24_daemon_persistence_and_outbox_dedup),
     ("T25_concurrent_stun_and_dualstack_ipv6", t25_concurrent_stun_and_dualstack_ipv6),
+    ("T26_relay_only_ip_privacy", t26_relay_only_ip_privacy),
 ]
 
 

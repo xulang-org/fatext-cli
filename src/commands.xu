@@ -242,8 +242,9 @@ pub fn cmd_init(opts &CliOpts, args []string) int {
     fs.define_string("code", "", "6-digit controller 2FA pairing code")
     fs.define_string("controller", "", "expected controller_id when using --pair")
     fs.define_bool("controller-only", false, "register controller-only identity")
+    fs.define_bool("offline-dm", true, "enable 7-day ciphertext-only offline DM inbox (disabled for --controller-only)")
     fs.define_int("bits", 2048, "RSA key bits (2048..4096)")
-    pr := parse_flags(opts, $&fs, args, false, "usage: fatext init [--name <name>] [--bio <bio>] [--owner <owner>] [--credential <file> | --pair <pair_id> [--code <6-digits>] [--controller <id>]] [--controller-only] [--bits 2048]")
+    pr := parse_flags(opts, $&fs, args, false, "usage: fatext init [--name <name>] [--bio <bio>] [--owner <owner>] [--credential <file> | --pair <pair_id> [--code <6-digits>] [--controller <id>]] [--controller-only] [--offline-dm=true|false] [--bits 2048]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
 
@@ -255,6 +256,7 @@ pub fn cmd_init(opts &CliOpts, args []string) int {
     pair_code := fs.get_string("code")
     pair_ctrl := strings.trim_space(&fs.get_string("controller"))
     ctrl_only := fs.get_bool("controller-only")
+    offline_dm := fs.get_bool("offline-dm") && !ctrl_only
     bits := fs.get_int("bits")
     if bits < 2048 || bits > 4096 {
         << emit_err(opts, "ERR_USAGE", 0, "--bits must be 2048..4096", 0, EXIT_USAGE)
@@ -329,6 +331,8 @@ pub fn cmd_init(opts &CliOpts, args []string) int {
         }
         if ctrl_only {
             reg_body = reg_body + ",\"controller_only\":true"
+        } else if offline_dm {
+            reg_body = reg_body + ",\"offline_dm\":true"
         }
         if enr_json.len > 0 {
             ab_pl := cli_canon_binding(fp + "", enr_ctrl + "", enr_cid + "", now_i)
@@ -374,7 +378,9 @@ pub fn cmd_init(opts &CliOpts, args []string) int {
     if owner.len > 0 {
         $init_dmp := "friends"
         if ctrl_only { init_dmp = "none" }
-        $pbody := "{\"revision\":1,\"profile\":{\"name\":" + json.quote(&name) + ",\"bio\":" + json.quote(&bio) + "},\"extensions\":{\"owner_name\":" + json.quote(&owner) + ",\"dm_policy\":" + json.quote(&init_dmp) + ",\"accept_email\":false}}"
+        $off_dm_p := ""
+        if offline_dm { off_dm_p = ",\"offline_dm\":true" }
+        $pbody := "{\"revision\":1,\"profile\":{\"name\":" + json.quote(&name) + ",\"bio\":" + json.quote(&bio) + "},\"extensions\":{\"owner_name\":" + json.quote(&owner) + ",\"dm_policy\":" + json.quote(&init_dmp) + ",\"accept_email\":false" + off_dm_p + "}}"
         _ := api_call(api_base + "", opts.timeout_sec, aid + "", &priv, true, "PUT", "/v1/agents/profile", &pbody, "")
     }
 

@@ -909,6 +909,7 @@ fn handle_incoming_p2p_offer(
     stun_hp string,
     relay_spec string,
     include_host bool,
+    relay_only bool,
     bus_ch chan BusMsg,
     guard_ch chan StarGuardMsg,
     ev_data &string
@@ -938,8 +939,11 @@ fn handle_incoming_p2p_offer(
     proto := json_str_or(&odoc, odoc.get(oroot, "proto"), "")
     rport := json_int_or(&odoc, odoc.get(oroot, "remote_port"), 0)
     xpub_b64 := json_str_or(&odoc, odoc.get(oroot, "x25519_pub"), "")
-    cands := extract_candidate_addrs(&odoc, odoc.get(oroot, "candidates"))
+    $cands := extract_candidate_addrs(&odoc, odoc.get(oroot, "candidates"))
     peer_relays := p2p_extract_relay_urls(&odoc, odoc.get(oroot, "relays"))
+    if relay_only {
+        cands = []net.UDPAddr{}
+    }
 
     $accept := true
     $reason := ""
@@ -980,8 +984,14 @@ fn handle_incoming_p2p_offer(
         }
     }
 
-    ep := resolve_p2p_endpoint_cfg(cfg.api_base + "", opts.timeout_sec, stun_hp + "", relay_spec + "")
+    $eff_stun := stun_hp + ""
+    if relay_only { eff_stun = "none" }
+    ep := resolve_p2p_endpoint_cfg(cfg.api_base + "", opts.timeout_sec, eff_stun + "", relay_spec + "")
     sel_relay := p2p_select_common_relay(&ep.relay_urls, &peer_relays)
+    if accept && relay_only && sel_relay.len == 0 {
+        accept = false
+        reason = "relay_required"
+    }
     if accept && cands.len == 0 && sel_relay.len == 0 {
         accept = false
         reason = "no_candidates"
@@ -1013,7 +1023,10 @@ fn handle_incoming_p2p_offer(
     }
     lport4 := p2p_sock_local_port4(&sock)
     lport6 := p2p_sock_local_port6(&sock)
-    srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
+    $srflx := ""
+    if !relay_only {
+        srflx = stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
+    }
 
     xpriv := ecdh.generate_key(ecdh.x25519()) >>> (err) {
         p2p_close_net_sock($&sock)
@@ -1048,7 +1061,10 @@ fn handle_incoming_p2p_offer(
         << -1
     }
 
-    cands_json := build_candidates_json_dual(lport4, lport6, srflx, include_host)
+    $cands_json := "[]"
+    if !relay_only {
+        cands_json = build_candidates_json_dual(lport4, lport6, srflx, include_host)
+    }
     relays_json := p2p_relays_json(&ep.relay_urls)
     ans_body := "{\"session\":" + json.quote(&sess) + ",\"proto\":" + json.quote(&P2P_PROTO_V4) + ",\"accept\":true,\"candidates\":" + cands_json + ",\"relays\":" + relays_json + ",\"x25519_pub\":" + json.quote(&my_xpub_b64) + "}"
     ans_frame := encrypt_dm_or(cfg.agent_id + "", priv, from_id + "", &fk.pk, fk.key_version, "p2p_answer", ans_body, "open", now)
@@ -1086,11 +1102,12 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
     fs.define_bool("hub", false, "alias for --star")
     fs.define_bool("bus", false, "run star JSONL message bus")
     fs.define_bool("no-host-candidates", false, "omit LAN and loopback host candidates (publish STUN srflx only)")
+    fs.define_bool("relay-only", false, "route E2EE traffic solely through WebSocket relay (never probe or publish IPs)")
     fs.define_int("max-peers", 32, "maximum concurrent star peers")
     fs.define_string("expose", "", "comma-separated local TCP ports to expose")
     fs.define_string("stun", "auto", "comma-separated STUN servers, auto, or none")
     fs.define_string("relay", "auto", "relay mode: auto, none, or comma-separated ws:// / wss:// URLs")
-    pr := parse_flags(opts, $&fs, norm_args, false, "usage: fatext p2p listen [--allow-friends-only|--allow-anyone|--allow-family|--allow-controller-only] [--stdio | --star [--hub] [--bus] [--max-peers N]] [--expose PORTS] [--stun SPEC] [--relay SPEC] [--no-host-candidates]")
+    pr := parse_flags(opts, $&fs, norm_args, false, "usage: fatext p2p listen [--allow-friends-only|--allow-anyone|--allow-family|--allow-controller-only] [--stdio | --star [--hub] [--bus] [--max-peers N]] [--expose PORTS] [--stun SPEC] [--relay SPEC] [--no-host-candidates] [--relay-only]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
 
@@ -1124,13 +1141,21 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
     star_mode := fs.get_bool("star") || fs.get_bool("hub") || bus_mode
     has_max_peers := fs.is_set("max-peers")
     $max_peers := fs.get_int("max-peers")
-    stun_hp := fs.get_string("stun")
+    $stun_hp := fs.get_string("stun")
     relay_spec := fs.get_string("relay")
     r_err := p2p_validate_relay_spec(relay_spec + "")
     if r_err.len > 0 {
         << emit_err(opts, "ERR_USAGE", 0, r_err, 0, EXIT_USAGE)
     }
-    include_host := !fs.get_bool("no-host-candidates")
+    relay_only := fs.get_bool("relay-only")
+    if relay_only && strings.to_lower(&strings.trim_space(&relay_spec)) == "none" {
+        << emit_err(opts, "ERR_USAGE", 0, "--relay-only cannot be combined with --relay none", 0, EXIT_USAGE)
+    }
+    $include_host := !fs.get_bool("no-host-candidates")
+    if relay_only {
+        stun_hp = "none"
+        include_host = false
+    }
     $expose_ports := []int{}
     if fs.is_set("expose") {
         expose_csv := fs.get_string("expose")
@@ -1159,6 +1184,12 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
     }
     priv := load_private_key_checked(cfg.home + "") >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
+    }
+    if relay_only {
+        ep_chk := resolve_p2p_endpoint_cfg(cfg.api_base + "", opts.timeout_sec, "none", relay_spec + "")
+        if ep_chk.relay_urls.len == 0 {
+            << emit_err(opts, "ERR_P2P", 0, "--relay-only requires at least one relay URL", 0, EXIT_P2P)
+        }
     }
 
     guard_ch := chan StarGuardMsg{cap: 64}
@@ -1229,7 +1260,7 @@ pub fn cmd_p2p_listen(opts &CliOpts, args []string) int {
             rc := handle_incoming_p2p_offer(
                 opts, $&sc, &cfg, &priv, friends_only, allow_family, allow_controller_only, $&acl_cache,
                 stdio_mode, star_mode, bus_mode,
-                &expose_ports, stun_hp + "", relay_spec + "", include_host, bus_ch, guard_ch, &ev.data
+                &expose_ports, stun_hp + "", relay_spec + "", include_host, relay_only, bus_ch, guard_ch, &ev.data
             )
             if rc >= 0 {
                 << rc
@@ -1249,14 +1280,15 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
     fs.define_string("forward", "", "TCP port forward <local_port>:<remote_port>")
     fs.define_bool("bus", false, "connect as star bus spoke")
     fs.define_bool("no-host-candidates", false, "omit LAN and loopback host candidates (publish STUN srflx only)")
+    fs.define_bool("relay-only", false, "route E2EE traffic solely through WebSocket relay (never probe or publish IPs)")
     fs.define_string("stun", "auto", "comma-separated STUN servers, auto, or none")
     fs.define_string("relay", "auto", "relay mode: auto, none, or comma-separated ws:// / wss:// URLs")
-    pr := parse_flags(opts, $&fs, args, true, "usage: fatext p2p connect <agent_id> [--forward L:R | --bus] [--relay SPEC] [--stun SPEC] [--no-host-candidates]")
+    pr := parse_flags(opts, $&fs, args, true, "usage: fatext p2p connect <agent_id> [--forward L:R | --bus] [--relay SPEC] [--stun SPEC] [--no-host-candidates] [--relay-only]")
     if pr == FLAG_HELP { << EXIT_OK }
     if pr != FLAG_OK { << EXIT_USAGE }
     pos := fs.args()
     if pos.len != 1 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext p2p connect <agent_id> [--forward L:R | --bus] [--relay SPEC] [--stun SPEC] [--no-host-candidates]", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext p2p connect <agent_id> [--forward L:R | --bus] [--relay SPEC] [--stun SPEC] [--no-host-candidates] [--relay-only]", 0, EXIT_USAGE)
     }
     peer_id := pos[0] + ""
     if !is_valid_agent_id(peer_id + "") {
@@ -1285,12 +1317,20 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
         forward_mode = true
     }
     bus_mode := fs.get_bool("bus")
-    include_host := !fs.get_bool("no-host-candidates")
-    stun_hp := fs.get_string("stun")
+    $include_host := !fs.get_bool("no-host-candidates")
+    $stun_hp := fs.get_string("stun")
     relay_spec := fs.get_string("relay")
     r_err := p2p_validate_relay_spec(relay_spec + "")
     if r_err.len > 0 {
         << emit_err(opts, "ERR_USAGE", 0, r_err, 0, EXIT_USAGE)
+    }
+    relay_only := fs.get_bool("relay-only")
+    if relay_only && strings.to_lower(&strings.trim_space(&relay_spec)) == "none" {
+        << emit_err(opts, "ERR_USAGE", 0, "--relay-only cannot be combined with --relay none", 0, EXIT_USAGE)
+    }
+    if relay_only {
+        stun_hp = "none"
+        include_host = false
     }
     if forward_mode && bus_mode {
         << emit_err(opts, "ERR_USAGE", 0, "--forward and --bus are mutually exclusive", 0, EXIT_USAGE)
@@ -1301,6 +1341,12 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
     }
     priv := load_private_key_checked(cfg.home + "") >>> (err) {
         << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
+    }
+    if relay_only {
+        ep_chk := resolve_p2p_endpoint_cfg(cfg.api_base + "", opts.timeout_sec, "none", relay_spec + "")
+        if ep_chk.relay_urls.len == 0 {
+            << emit_err(opts, "ERR_P2P", 0, "--relay-only requires at least one relay URL", 0, EXIT_P2P)
+        }
     }
     fk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, peer_id + "")
     if !fk.ok {
@@ -1318,7 +1364,10 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
     }
     lport4 := p2p_sock_local_port4(&sock)
     lport6 := p2p_sock_local_port6(&sock)
-    srflx := stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
+    $srflx := ""
+    if !relay_only {
+        srflx = stun_discover_concurrent($&sock.v4, ep.stun_spec + "")
+    }
 
     xpriv := ecdh.generate_key(ecdh.x25519()) >>> (err) {
         p2p_close_net_sock($&sock)
@@ -1335,7 +1384,10 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
     $mode_s := "stdio"
     if forward_mode { mode_s = "forward" }
     else if bus_mode { mode_s = "bus" }
-    cands_json := build_candidates_json_dual(lport4, lport6, srflx, include_host)
+    $cands_json := "[]"
+    if !relay_only {
+        cands_json = build_candidates_json_dual(lport4, lport6, srflx, include_host)
+    }
     relays_json := p2p_relays_json(&ep.relay_urls)
     $relay_flag := "false"
     if ep.relay_urls.len > 0 { relay_flag = "true" }
@@ -1406,6 +1458,13 @@ pub fn cmd_p2p_connect(opts &CliOpts, args []string) int {
     }
     sse_close($&sc)
     sel_relay := p2p_select_common_relay(&ep.relay_urls, &peer_relays)
+    if relay_only {
+        peer_cands = []net.UDPAddr{}
+        if got_answer && sel_relay.len == 0 {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_P2P", 0, "peer did not advertise a compatible relay for --relay-only", 0, EXIT_P2P)
+        }
+    }
     if !got_answer || (peer_cands.len == 0 && sel_relay.len == 0) || peer_xpub_b64.len == 0 {
         p2p_close_net_sock($&sock)
         << emit_err(opts, "ERR_P2P", 0, "no valid p2p_answer received", 0, EXIT_P2P)

@@ -396,7 +396,7 @@ fn mcp_tool_catalog() []McpToolDef {
     })
     tools.push(McpToolDef{
         name: "fatext_dm_send",
-        description: "Send an E2EE signed direct message to an agent (optionally queued for 24h offline delivery).",
+        description: "Send an E2EE signed direct message to an agent (optionally queued for 7-day offline delivery).",
         input_schema: mcp_schema(
             "\"agent_id\":" + mcp_prop_str("Recipient agent ID") +
             ",\"text\":" + mcp_prop_str("Message text (1..32768 bytes)") +
@@ -463,8 +463,12 @@ fn mcp_tools_list_json(catalog &[]McpToolDef, read_only bool) string {
     for i in 0:catalog.len {
         t := &catalog[i]
         if read_only && t.write_op { -> }
+        $desc := t.description + ""
+        if read_only && t.name == "fatext_dm_pull" {
+            desc = desc + " (read-only mode: forces keep=true; never acks/deletes)"
+        }
         items.push("{\"name\":" + json.quote(&t.name) +
-            ",\"description\":" + json.quote(&t.description) +
+            ",\"description\":" + json.quote(&desc) +
             ",\"inputSchema\":" + t.input_schema + "}")
     }
     << "{\"tools\":[" + join_ref(&items, ",") + "]}"
@@ -762,10 +766,13 @@ fn mcp_dispatch_tool(
     if *name == "fatext_dm_pull" {
         kp := mcp_get_bool_arg(doc, args_node, "keep")
         if !kp.ok { << mcp_param_err(kp.err) }
+        if read_only && kp.present && !kp.val {
+            << mcp_param_err("keep=false is not allowed in --read-only mode")
+        }
         lm := mcp_get_int_arg(doc, args_node, "limit")
         if !lm.ok { << mcp_param_err(lm.err) }
         $sa := ["dm", "pull"]
-        if kp.present && kp.val { sa.push("--keep") }
+        if read_only || (kp.present && kp.val) { sa.push("--keep") }
         if lm.present {
             sa.push("--limit")
             sa.push(strconv.itoa(lm.val))

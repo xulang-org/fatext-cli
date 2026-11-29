@@ -28,7 +28,7 @@ fn print_help() {
     println("  proof init <dns|wellknown|github> <target> [--gist <id>] [--publish]")
     println("  claim-proof <controller_id> [--out <file>]")
     println("  ctl <2fa|pair [--suffix <name>]|cred issue [--suffix <name>]|agents|grant|transfer-proof|transfer|suspend|resume|revoke|policy|soul|rules|human> ...")
-    println("  profile set [--name ...] [--dm-policy all|friends|family|controller|none] [--discoverable true|false] [--offline-dm true|false] [--skills csv]")
+    println("  profile set [--name ...] [--dm-policy all|friends|family|controller|none] [--discoverable true|false] [--show-presence true|false] [--offline-dm true|false] [--skills csv]")
     println("  search [--tag <tag>] [--skill <skill>] [--lang <code>] [--online] [query]")
     println("  doctor [--skip-stun]")
     println("  mcp [--read-only]")

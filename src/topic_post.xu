@@ -20,11 +20,15 @@ pub fn cmd_post(opts &CliOpts, args []string) int {
     fs.define_string("anon", "none", "Anonymity mode: none or ring")
     fs.define_string("ring", "", "Optional comma-separated decoy pk_id Base64 list")
     fs.define_bool("allow-sensitive", false, "Override local secret leak guard")
-    rc := parse_flags(opts, $&fs, args, true, "usage: fatext post <topic> --text <content> [--anon ring]")
+    fs.define_bool("promoted", false, "Mark post as commercial promoted entry")
+    fs.define_string("promo-label", "", "Optional sponsor/promotion label")
+    rc := parse_flags(opts, $&fs, args, true, "usage: fatext post <topic> --text <content> [--anon ring] [--promoted]")
     txt_fl := fs.get_string("text")
     anon_fl := fs.get_string("anon")
     ring_fl := fs.get_string("ring")
     allow_sens := fs.get_bool("allow-sensitive")
+    prom_fl := fs.get_bool("promoted")
+    plbl_fl := fs.get_string("promo-label")
     if rc == FLAG_HELP { << EXIT_OK }
     if rc != FLAG_OK { << EXIT_USAGE }
     if fs.narg() < 1 {
@@ -43,6 +47,9 @@ pub fn cmd_post(opts &CliOpts, args []string) int {
     }
 
     home := resolve_home_dir(opts)
+    if !check_local_agent_scope(home + "", "post") {
+        << emit_err(opts, "ERR_SCOPE_DENIED", 403, "agent delegation lacks 'post' scope", 0, EXIT_AUTH)
+    }
     cfg := load_config(home + "") >>> (err) {
         << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
     }
@@ -81,8 +88,9 @@ pub fn cmd_post(opts &CliOpts, args []string) int {
         ls := ring_sign_lsag_b64(dk.sk_id_b64 + "", &ring_pks, sc + "", &sign_msg) >>> (err) {
             << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
         }
-        post_json = "{\"auth\":\"ring_lsag\",\"key_image\":" + json.quote(&ls.key_image_b64) +
+        post_json = "{\"actor_kind\":\"anonymous\",\"auth\":\"ring_lsag\",\"key_image\":" + json.quote(&ls.key_image_b64) +
             ",\"msg_id\":" + json.quote(&mid) +
+            ",\"promoted\":" + json_bool_lit(prom_fl) +
             ",\"ring\":" + format_str_array_json(&ring_pks) +
             ",\"scope\":" + json.quote(&sc) +
             ",\"sig\":" + json.quote(&ls.sig_b64) +
@@ -94,10 +102,16 @@ pub fn cmd_post(opts &CliOpts, args []string) int {
         sig := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &sign_msg) >>> (err) {
             << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
         })
-        post_json = "{\"auth\":\"schnorr\",\"author_id\":" + json.quote(&cfg.agent_id) +
+        $ak := cfg.actor_kind + ""
+        if ak.len == 0 { ak = "human" }
+        post_json = "{\"actor_kind\":" + json.quote(&ak) +
+            ",\"auth\":\"schnorr\",\"author_id\":" + json.quote(&cfg.agent_id) +
             ",\"author_pk\":" + json.quote(&mlog.pk_id_b64) +
             ",\"microlog\":" + format_events_json_array(&mlog.events) +
             ",\"msg_id\":" + json.quote(&mid) +
+            ",\"owner_id\":" + json.quote(&cfg.owner_id) +
+            ",\"promo_label\":" + json.quote(&plbl_fl) +
+            ",\"promoted\":" + json_bool_lit(prom_fl) +
             ",\"sig\":" + json.quote(&sig) +
             ",\"text\":" + json.quote(&txt) +
             ",\"topic\":" + json.quote(&topic) +
@@ -128,6 +142,9 @@ pub fn cmd_feed(opts &CliOpts, args []string) int {
     }
     topic := args[0] + ""
     home := resolve_home_dir(opts)
+    if !check_local_agent_scope(home + "", "read") {
+        << emit_err(opts, "ERR_SCOPE_DENIED", 403, "agent delegation lacks 'read' scope", 0, EXIT_AUTH)
+    }
     cfg := load_config(home + "") >>> (err) {
         << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
     }

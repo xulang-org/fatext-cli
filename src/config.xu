@@ -49,6 +49,12 @@ pub struct Config {
     pub pow_bits int
     pub pow_nonce int
     pub managed_by string
+    pub actor_kind string
+    pub display_name string
+    pub handle string
+    pub bio string
+    pub homeserver string
+    pub owner_id string
     pub seeds []string
     pub relay_urls []string
 }

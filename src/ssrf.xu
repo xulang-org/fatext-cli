@@ -1,0 +1,76 @@
+@main
+
+#net
+#net/url
+#strings
+
+fn ssrf_strip_host_port(host_port &string) string {
+    $s := strings.trim_space(host_port)
+    if strings.has_prefix(&s, "[") {
+        rb := strings.index_of(&s, "]")
+        if rb > 1 {
+            << s[1:rb]
+        }
+    }
+    col := strings.last_index(&s, ":")
+    if col > 0 && strings.index_of(&s, ":") == col {
+        << s[0:col]
+    }
+    << s
+}
+
+pub fn is_ssrf_safe_ip_bytes(ip &string, allow_local bool) bool {
+    if ip.len == 0 { << false }
+    if net.ip_is_link_local_unicast(ip) || net.ip_is_multicast(ip) || net.ip_is_unspecified(ip) {
+        << false
+    }
+    if net.ip_is_loopback(ip) {
+        << allow_local
+    }
+    << cli_is_public_ip_bytes(ip)
+}
+
+pub fn is_ssrf_safe_url(raw_url &string, allow_local bool) bool {
+    s := strings.trim_space(raw_url)
+    if s.len == 0 || s.len > 2048 { << false }
+    $u := url.new_url()
+    u.parse(s + "") >>> (err) {
+        _ := err
+        << false
+    }
+    sc := strings.to_lower(&u.scheme())
+    if sc != "http" && sc != "https" {
+        << false
+    }
+    if u.username().len > 0 || u.has_password() || strings.contains(raw_url, "@") {
+        << false
+    }
+    raw_host := u.host()
+    if raw_host.len == 0 { << false }
+    host_only := strings.to_lower(&ssrf_strip_host_port(&raw_host))
+    if host_only.len == 0 { << false }
+    if cli_host_has_numeric_ip_obfuscation(&host_only) {
+        << false
+    }
+    if host_only == "localhost" || strings.has_suffix(&host_only, ".localhost") {
+        << allow_local
+    }
+    if host_only == "metadata.google.internal" || strings.has_suffix(&host_only, ".internal") || strings.has_suffix(&host_only, ".local") {
+        << false
+    }
+    ip := net.parse_ip(&host_only)
+    if ip.len > 0 {
+        << is_ssrf_safe_ip_bytes(&ip, allow_local)
+    }
+    ips := net.lookup_ip(host_only + "") >>> (err) {
+        _ := err
+        << false
+    }
+    if ips.len == 0 { << false }
+    for i in 0:ips.len {
+        if !is_ssrf_safe_ip_bytes(&ips[i], allow_local) {
+            << false
+        }
+    }
+    << true
+}

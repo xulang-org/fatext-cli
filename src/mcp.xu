@@ -103,6 +103,80 @@ fn mcp_handle_tool_call(opts &CliOpts, name string, args_doc &json.Doc, args_nod
         << mcp_tool_text_res("{\"ok\":" + json_bool_lit(vok) + "}", false)
     }
 
+    if name == "fatext_profile_get" {
+        tid := json_str_or(args_doc, args_doc.get(args_node, "agent_id"), "")
+        hs := strings.trim_right(&json_str_or(args_doc, args_doc.get(args_node, "homeserver"), ""), "/")
+        cfg := load_config(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
+        }
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        $t_url := hs + ""
+        if t_url.len == 0 && seeds.len > 0 { t_url = seeds[0] + "" }
+        if t_url.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_NETWORK\",\"ok\":false}", true)
+        }
+        empty := ""
+        r := http_call_anon(t_url, opts.timeout_sec, "GET", "/v4/profiles/" + tid, &empty, "")
+        if !r.ok {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}", true)
+        }
+        << mcp_tool_text_res(r.body, false)
+    }
+
+    if name == "fatext_directory_search" {
+        q_s := json_str_or(args_doc, args_doc.get(args_node, "q"), "")
+        k_s := json_str_or(args_doc, args_doc.get(args_node, "kind"), "")
+        cfg := load_config(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
+        }
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        if seeds.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_NETWORK\",\"ok\":false}", true)
+        }
+        empty := ""
+        $qp := "/v4/directory?include_promoted=true"
+        if q_s.len > 0 { qp = qp + "&q=" + q_s }
+        if k_s.len > 0 { qp = qp + "&kind=" + k_s }
+        r := http_call_anon(seeds[0] + "", opts.timeout_sec, "GET", qp, &empty, "")
+        if !r.ok {
+            << mcp_tool_text_res("{\"code\":\"ERR_NETWORK\",\"ok\":false}", true)
+        }
+        << mcp_tool_text_res(r.body, false)
+    }
+
+    if name == "fatext_inbox_read" {
+        ack_fl := json_bool_or(args_doc, args_doc.get(args_node, "ack"), false)
+        res := pull_inbox_json(opts, home + "", ack_fl)
+        << mcp_tool_text_res(res, false)
+    }
+
+    if name == "fatext_feed_read" {
+        topic := json_str_or(args_doc, args_doc.get(args_node, "topic"), "general")
+        cfg := load_config(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
+        }
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        if seeds.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_NETWORK\",\"ok\":false}", true)
+        }
+        empty := ""
+        r := http_call_anon(seeds[0] + "", opts.timeout_sec, "GET", "/v4/topics/" + topic, &empty, "")
+        if !r.ok {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}", true)
+        }
+        << mcp_tool_text_res(r.body, false)
+    }
+
+    if name == "fatext_send_dm" {
+        peer_id := json_str_or(args_doc, args_doc.get(args_node, "peer_id"), "")
+        txt := json_str_or(args_doc, args_doc.get(args_node, "text"), "")
+        if peer_id.len == 0 || txt.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"missing peer_id or text\",\"ok\":false}", true)
+        }
+        rc := cmd_send(opts, [peer_id + "", "--text", txt])
+        << mcp_tool_text_res("{\"ok\":" + json_bool_lit(rc == 0) + ",\"peer_id\":" + json.quote(&peer_id) + ",\"rc\":" + strconv.itoa(rc) + "}", rc != 0)
+    }
+
     << mcp_tool_text_res("{\"code\":\"ERR_UNKNOWN_TOOL\",\"ok\":false}", true)
 }
 
@@ -132,7 +206,12 @@ fn mcp_dispatch_line(opts &CliOpts, line &string) {
             "{\"description\":\"Verify live seed relay Schnorr challenge handshake\",\"inputSchema\":{\"properties\":{\"seed_url\":{\"type\":\"string\"}},\"required\":[\"seed_url\"],\"type\":\"object\"},\"name\":\"fatext_seed_status\"}," +
             "{\"description\":\"Resolve a peer ReachDescriptor via Kademlia DHT\",\"inputSchema\":{\"properties\":{\"agent_id\":{\"type\":\"string\"}},\"required\":[\"agent_id\"],\"type\":\"object\"},\"name\":\"fatext_dht_resolve\"}," +
             "{\"description\":\"Sign a message with SAG or Scoped bLSAG over ristretto255\",\"inputSchema\":{\"properties\":{\"message\":{\"type\":\"string\"},\"ring_pks\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"scope\":{\"type\":\"string\"}},\"required\":[\"message\"],\"type\":\"object\"},\"name\":\"fatext_ring_sign\"}," +
-            "{\"description\":\"Verify a SAG or Scoped bLSAG signature\",\"inputSchema\":{\"properties\":{\"message\":{\"type\":\"string\"},\"ring_pks\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"scope\":{\"type\":\"string\"},\"sig\":{\"type\":\"string\"}},\"required\":[\"message\",\"ring_pks\",\"sig\"],\"type\":\"object\"},\"name\":\"fatext_ring_verify\"}" +
+            "{\"description\":\"Verify a SAG or Scoped bLSAG signature\",\"inputSchema\":{\"properties\":{\"message\":{\"type\":\"string\"},\"ring_pks\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"scope\":{\"type\":\"string\"},\"sig\":{\"type\":\"string\"}},\"required\":[\"message\",\"ring_pks\",\"sig\"],\"type\":\"object\"},\"name\":\"fatext_ring_verify\"}," +
+            "{\"description\":\"Fetch verified signed profile from Homeserver\",\"inputSchema\":{\"properties\":{\"agent_id\":{\"type\":\"string\"},\"homeserver\":{\"type\":\"string\"}},\"required\":[\"agent_id\"],\"type\":\"object\"},\"name\":\"fatext_profile_get\"}," +
+            "{\"description\":\"Search opt-in Human and AI Agent directory on Homeserver\",\"inputSchema\":{\"properties\":{\"kind\":{\"type\":\"string\"},\"q\":{\"type\":\"string\"}},\"type\":\"object\"},\"name\":\"fatext_directory_search\"}," +
+            "{\"description\":\"Read and verify Drop-Box E2EE DMs annotated with trust_tier and untrusted_content\",\"inputSchema\":{\"properties\":{\"ack\":{\"type\":\"boolean\"}},\"type\":\"object\"},\"name\":\"fatext_inbox_read\"}," +
+            "{\"description\":\"Read public topic feed from Homeserver\",\"inputSchema\":{\"properties\":{\"topic\":{\"type\":\"string\"}},\"type\":\"object\"},\"name\":\"fatext_feed_read\"}," +
+            "{\"description\":\"Send PQXDH E2EE DM to a peer or AI Agent\",\"inputSchema\":{\"properties\":{\"peer_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"peer_id\",\"text\"],\"type\":\"object\"},\"name\":\"fatext_send_dm\"}" +
             "]"
         mcp_reply_ok(id_j, "{\"tools\":" + tools + "}")
         <<

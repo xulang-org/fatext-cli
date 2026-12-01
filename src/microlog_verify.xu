@@ -178,7 +178,7 @@ fn mlog_fail(code string, msg string) MicrologState {
         agent_id: "", kv: 0, pk_id_b64: "", ek_kem_b64: "",
         created_at: 0, pow_bits: 0, pow_nonce: 0, seq: -1, head_hash: "",
         human_commit: "", recovery_commit: "", recovery_count: 0,
-        revoked: false, revoke_reason: "",
+        revoked: false, revoke_reason: "", revoke_equivocated: false,
         frozen_equivocation: false, events: []string{}
     }
 }
@@ -226,7 +226,7 @@ pub fn verify_microlog_chain(events_raw &[]string, min_pow_bits int) MicrologSta
         created_at: ev0.created_at, pow_bits: ev0.pow_bits, pow_nonce: ev0.pow_nonce,
         seq: 0, head_hash: ev0.event_hash + "",
         human_commit: "", recovery_commit: "", recovery_count: 0,
-        revoked: false, revoke_reason: "", frozen_equivocation: false,
+        revoked: false, revoke_reason: "", revoke_equivocated: false, frozen_equivocation: false,
         events: [ev0.raw_json + ""]
     }
 

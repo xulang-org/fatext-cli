@@ -18,6 +18,18 @@ fn find_member_index(ids &[]string, target &string) int {
     << -1
 }
 
+fn resolve_room_targets(opts &CliOpts, cfg &Config, home string, rs &RoomState) []string {
+    $out := []string{}
+    if rs.host_server.len > 0 {
+        out.push(rs.host_server + "")
+    }
+    rest := resolve_seed_urls(opts, cfg, home + "")
+    for i in 0:rest.len {
+        if !str_in_list(&out, &rest[i]) { out.push(rest[i] + "") }
+    }
+    << out
+}
+
 pub fn cmd_room_msg_ops(
     opts &CliOpts,
     sub string,
@@ -45,6 +57,9 @@ pub fn cmd_room_msg_ops(
         }
         $rs := load_room_state(home + "", rid + "")
         if !rs.ok { << emit_err(opts, "ERR_NOT_FOUND", 0, "room not found: " + rid, 0, EXIT_NOT_FOUND) }
+        if sub == "kick" && rs.admins.len > 0 && !str_in_list(&rs.admins, &cfg.agent_id) {
+            << emit_err(opts, "ERR_NOT_ROOM_ADMIN", 403, "only room admin can kick members", 0, EXIT_AUTH)
+        }
 
         $kicked_old_idx := -1
         $n_ids := []string{}
@@ -110,6 +125,33 @@ pub fn cmd_room_msg_ops(
             ",\"tree_eks\":" + format_str_array_json(&tk.tree_eks) +
             ",\"type\":\"rekey\",\"v\":4}"
 
+        seeds := resolve_room_targets(opts, cfg, home + "", &rs)
+        if !opts.offline && seeds.len > 0 {
+            $ok_srv := false
+            $conflict_409 := false
+            $forbidden_403 := false
+            for i in 0:seeds.len {
+                r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/rooms/" + rid, &rekey_ev, "")
+                if r.ok {
+                    ok_srv = true
+                    <-
+                } else if r.status == 409 {
+                    conflict_409 = true
+                } else if r.status == 403 {
+                    forbidden_403 = true
+                }
+            }
+            if !ok_srv {
+                if conflict_409 {
+                    << emit_err(opts, "ERR_EPOCH_CONFLICT", 409, "host server rejected concurrent or stale epoch (run room pull first)", 0, EXIT_ERROR)
+                }
+                if forbidden_403 {
+                    << emit_err(opts, "ERR_NOT_ROOM_ADMIN", 403, "host server rejected room rekey permission or signature", 0, EXIT_AUTH)
+                }
+                << emit_err(opts, "ERR_NETWORK", 502, "failed to commit room rekey to host server", 0, EXIT_NETWORK)
+            }
+        }
+
         rs.prev_node_secrets_b64 = clone_str_list(&rs.node_secrets_b64)
         rs.epoch = next_ep
         rs.last_commit_hash = commit_hash + ""
@@ -121,10 +163,6 @@ pub fn cmd_room_msg_ops(
         rs.node_secrets_b64 = clone_str_list(&tk.node_secrets_b64)
         save_room_state_quiet(home + "", &rs)
 
-        seeds := resolve_seed_urls(opts, cfg, home + "")
-        for i in 0:seeds.len {
-            _ := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/rooms/" + rid, &rekey_ev, "")
-        }
         println("{\"commit_hash\":" + json.quote(&commit_hash) +
             ",\"epoch\":" + strconv.itoa(rs.epoch) +
             ",\"kicked\":" + json.quote(&kicked_id) +
@@ -212,7 +250,7 @@ pub fn cmd_room_msg_ops(
                 ",\"type\":\"msg\",\"v\":4}"
         }
 
-        seeds := resolve_seed_urls(opts, cfg, home + "")
+        seeds := resolve_room_targets(opts, cfg, home + "", &rs)
         $ok_cnt := 0
         for i in 0:seeds.len {
             r := http_call_anon(seeds[i] + "", opts.timeout_sec, "POST", "/v4/rooms/" + rid, &dag_node, "")
@@ -232,7 +270,7 @@ pub fn cmd_room_msg_ops(
         rid := rest[0] + ""
         $rs := load_room_state(home + "", rid + "")
         if !rs.ok { << emit_err(opts, "ERR_NOT_FOUND", 0, "room not found: " + rid, 0, EXIT_NOT_FOUND) }
-        seeds := resolve_seed_urls(opts, cfg, home + "")
+        seeds := resolve_room_targets(opts, cfg, home + "", &rs)
         empty := ""
         $msgs_out := []string{}
         for si in 0:seeds.len {
@@ -240,29 +278,86 @@ pub fn cmd_room_msg_ops(
             if !r.ok { -> }
             doc := json.parse(&r.body)
             if !doc.ok() || !doc.has(doc.root(), "events") { -> }
+            if doc.has(doc.root(), "admins") {
+                srv_adm := json_str_list(&doc, doc.get(doc.root(), "admins"))
+                if srv_adm.len > 0 { rs.admins = clone_str_list(&srv_adm) }
+            }
             arr := doc.get(doc.root(), "events")
             for k in 0:doc.count(arr) {
                 evn := doc.at(arr, k)
                 tp := json_str_or(&doc, doc.get(evn, "type"), "")
-                if tp == "rekey" {
+                if tp == "admin_sync" {
+                    ev_ep := json_int_or(&doc, doc.get(evn, "epoch"), 0)
+                    aid := json_str_or(&doc, doc.get(evn, "actor_id"), "")
+                    apk := json_str_or(&doc, doc.get(evn, "actor_pk"), "")
+                    asig := json_str_or(&doc, doc.get(evn, "sig"), "")
+                    n_ids := json_str_list(&doc, doc.get(evn, "member_ids"))
+                    n_pks := json_str_list(&doc, doc.get(evn, "member_pks"))
+                    n_adm := json_str_list(&doc, doc.get(evn, "admins"))
+                    if ev_ep == rs.epoch && n_ids.len > rs.member_ids.len {
+                        adm_ok := (rs.admins.len == 0 || str_in_list(&rs.admins, &aid))
+                        pair_ok := (rs.member_ids.len == 0 || member_pair_matches(&rs.member_ids, &rs.member_pks, &aid, &apk))
+                        if adm_ok && pair_ok && apk.len > 0 && asig.len > 0 {
+                            u_sync := "{\"actor_id\":" + json.quote(&aid) +
+                                ",\"actor_pk\":" + json.quote(&apk) +
+                                ",\"admins\":" + format_str_array_json(&n_adm) +
+                                ",\"epoch\":" + strconv.itoa(ev_ep) +
+                                ",\"member_ids\":" + format_str_array_json(&n_ids) +
+                                ",\"member_pks\":" + format_str_array_json(&n_pks) +
+                                ",\"room_id\":" + json.quote(&rid) + ",\"type\":\"admin_sync\",\"v\":4}"
+                            pk_a := base64.decode_string(apk) >>> (err) { -> }
+                            sg_a := base64.decode_string(asig) >>> (err) { -> }
+                            pre_a := "fatext-v4-room-admin-sync\n" + u_sync
+                            if schnorr_verify_bytes(&pk_a, &pre_a, &sg_a) {
+                                rs.member_ids = clone_str_list(&n_ids)
+                                rs.member_pks = clone_str_list(&n_pks)
+                                if n_adm.len > 0 { rs.admins = clone_str_list(&n_adm) }
+                                save_room_state_quiet(home + "", &rs)
+                            }
+                        }
+                    }
+                } else if tp == "rekey" {
                     ep := json_int_or(&doc, doc.get(evn, "epoch"), 0)
                     ch := json_str_or(&doc, doc.get(evn, "commit_hash"), "")
+                    par_ch := json_str_or(&doc, doc.get(evn, "parent_commit"), "")
+                    cid := json_str_or(&doc, doc.get(evn, "committer_id"), "")
                     cpk := json_str_or(&doc, doc.get(evn, "committer_pk"), "")
                     csig := json_str_or(&doc, doc.get(evn, "sig"), "")
-                    should_try := (ep > rs.epoch) || (ep == rs.epoch && ch.len == 64 && rs.last_commit_hash.len == 64 && strings.compare(&ch, &rs.last_commit_hash) < 0)
-                    if should_try {
-                        $sig_ok := true
-                        if ch.len == 64 && cpk.len > 0 && csig.len > 0 {
+                    n_ids := json_str_list(&doc, doc.get(evn, "member_ids"))
+                    n_pks := json_str_list(&doc, doc.get(evn, "member_pks"))
+                    n_eks := json_str_list(&doc, doc.get(evn, "member_eks"))
+                    n_teks := json_str_list(&doc, doc.get(evn, "tree_eks"))
+                    parent_ok := (rs.last_commit_hash.len == 0 || par_ch == rs.last_commit_hash)
+                    if ep > rs.epoch && parent_ok && doc.has(evn, "tree_boxes") {
+                        pair_ok := (rs.member_ids.len == 0 || member_pair_matches(&rs.member_ids, &rs.member_pks, &cid, &cpk))
+                        mem_changed := sorted_ids_canon(&n_ids) != sorted_ids_canon(&rs.member_ids)
+                        adm_ok := (!mem_changed || rs.admins.len == 0 || str_in_list(&rs.admins, &cid))
+                        $sig_ok := (pair_ok && adm_ok && cpk.len > 0 && csig.len > 0 && ch.len == 64)
+                        if sig_ok {
+                            tboxes := json_stringify_node(&doc, doc.get(evn, "tree_boxes"))
+                            unsigned_rekey := "{\"committer_id\":" + json.quote(&cid) +
+                                ",\"committer_pk\":" + json.quote(&cpk) +
+                                ",\"epoch\":" + strconv.itoa(ep) +
+                                ",\"member_eks\":" + format_str_array_json(&n_eks) +
+                                ",\"member_ids\":" + format_str_array_json(&n_ids) +
+                                ",\"member_pks\":" + format_str_array_json(&n_pks) +
+                                ",\"parent_commit\":" + json.quote(&par_ch) +
+                                ",\"proto\":\"PQ-TreeKEM-v4\"" +
+                                ",\"room_id\":" + json.quote(&rid) +
+                                ",\"tree_boxes\":" + tboxes +
+                                ",\"tree_eks\":" + format_str_array_json(&n_teks) +
+                                ",\"type\":\"rekey\",\"v\":4}"
+                            if hex.encode_to_string(sha3.sum256_bytes(unsigned_rekey + "")) != ch {
+                                sig_ok = false
+                            }
+                        }
+                        if sig_ok {
                             pk_c := base64.decode_string(cpk) >>> (err) { -> }
                             sg_c := base64.decode_string(csig) >>> (err) { -> }
                             spre := "fatext-v4-room-rekey\n" + ch
                             sig_ok = schnorr_verify_bytes(&pk_c, &spre, &sg_c)
                         }
-                        if sig_ok && doc.has(evn, "tree_boxes") {
-                            n_ids := json_str_list(&doc, doc.get(evn, "member_ids"))
-                            n_pks := json_str_list(&doc, doc.get(evn, "member_pks"))
-                            n_eks := json_str_list(&doc, doc.get(evn, "member_eks"))
-                            n_teks := json_str_list(&doc, doc.get(evn, "tree_eks"))
+                        if sig_ok {
                             my_idx := find_member_index(&n_ids, &cfg.agent_id)
                             if my_idx >= 0 {
                                 $tko := apply_treekem_commit_for_member(

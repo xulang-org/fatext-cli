@@ -1,0 +1,346 @@
+@main
+
+#encoding/base64
+#encoding/json
+#flag
+#net/url
+#os
+#strconv
+#strings
+#time
+
+pub struct VerifiedProfile {
+    pub ok bool
+    pub err_code string
+    pub err_msg string
+    pub agent_id string
+    pub pk_id_b64 string
+    pub actor_kind string
+    pub display_name string
+    pub handle string
+    pub bio string
+    pub homeserver string
+    pub owner_id string
+    pub discoverable bool
+    pub promoted bool
+    pub promo_label string
+    pub tags []string
+    pub updated_at int
+}
+
+fn fail_profile(code string, msg string) VerifiedProfile {
+    << VerifiedProfile{
+        ok: false, err_code: code, err_msg: msg,
+        agent_id: "", pk_id_b64: "", actor_kind: "",
+        display_name: "", handle: "", bio: "",
+        homeserver: "", owner_id: "",
+        discoverable: false, promoted: false, promo_label: "",
+        tags: []string{}, updated_at: 0
+    }
+}
+
+pub fn build_profile_unsigned_jcs(
+    actor_kind string,
+    agent_id string,
+    bio string,
+    discoverable bool,
+    display_name string,
+    handle string,
+    homeserver string,
+    owner_id string,
+    pk_id string,
+    promo_label string,
+    promoted bool,
+    tags &[]string,
+    updated_at int
+) string {
+    << "{\"actor_kind\":" + json.quote(&actor_kind) +
+        ",\"agent_id\":" + json.quote(&agent_id) +
+        ",\"bio\":" + json.quote(&bio) +
+        ",\"discoverable\":" + json_bool_lit(discoverable) +
+        ",\"display_name\":" + json.quote(&display_name) +
+        ",\"handle\":" + json.quote(&handle) +
+        ",\"homeserver\":" + json.quote(&homeserver) +
+        ",\"owner_id\":" + json.quote(&owner_id) +
+        ",\"pk_id\":" + json.quote(&pk_id) +
+        ",\"promo_label\":" + json.quote(&promo_label) +
+        ",\"promoted\":" + json_bool_lit(promoted) +
+        ",\"tags\":" + format_str_array_json(tags) +
+        ",\"type\":\"profile\",\"updated_at\":" + strconv.itoa(updated_at) + ",\"v\":4}"
+}
+
+pub fn verify_signed_profile_json(raw &string, min_pow_bits int) VerifiedProfile {
+    doc := json.parse(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << fail_profile("ERR_PROFILE_JSON", "invalid profile JSON")
+    }
+    rt := doc.root()
+    if json_int_or(&doc, doc.get(rt, "v"), 0) != 4 || json_str_or(&doc, doc.get(rt, "type"), "") != "profile" {
+        << fail_profile("ERR_PROFILE_TYPE", "expected v=4 profile")
+    }
+    ak := json_str_or(&doc, doc.get(rt, "actor_kind"), "human")
+    if ak != "human" && ak != "agent" {
+        << fail_profile("ERR_PROFILE_KIND", "actor_kind must be human or agent")
+    }
+    aid := json_str_or(&doc, doc.get(rt, "agent_id"), "")
+    pk := json_str_or(&doc, doc.get(rt, "pk_id"), "")
+    dname := json_str_or(&doc, doc.get(rt, "display_name"), "")
+    hdl := json_str_or(&doc, doc.get(rt, "handle"), "")
+    bio := json_str_or(&doc, doc.get(rt, "bio"), "")
+    hs := strings.trim_right(&json_str_or(&doc, doc.get(rt, "homeserver"), ""), "/")
+    oid := json_str_or(&doc, doc.get(rt, "owner_id"), "")
+    disc := json_bool_or(&doc, doc.get(rt, "discoverable"), true)
+    prom := json_bool_or(&doc, doc.get(rt, "promoted"), false)
+    plbl := json_str_or(&doc, doc.get(rt, "promo_label"), "")
+    tags := json_str_list(&doc, doc.get(rt, "tags"))
+    uts := json_int_or(&doc, doc.get(rt, "updated_at"), 0)
+    sig := json_str_or(&doc, doc.get(rt, "sig"), "")
+
+    evs := parse_events_json_array(raw)
+    mst := verify_microlog_chain(&evs, min_pow_bits)
+    if !mst.ok || mst.revoked || mst.agent_id != aid || mst.pk_id_b64 != pk {
+        << fail_profile("ERR_PROFILE_MLOG", "profile microlog invalid, revoked, or key mismatch")
+    }
+    u := build_profile_unsigned_jcs(ak + "", aid + "", bio + "", disc, dname + "", hdl + "", hs + "", oid + "", pk + "", plbl + "", prom, &tags, uts)
+    pre := "fatext-v4-profile\n" + u
+    pk_raw := base64.decode_string(pk + "") >>> (err) { << fail_profile("ERR_PROFILE_SIG", "invalid pk_id") }
+    sg_raw := base64.decode_string(sig + "") >>> (err) { << fail_profile("ERR_PROFILE_SIG", "invalid sig") }
+    if !schnorr_verify_bytes(&pk_raw, &pre, &sg_raw) {
+        << fail_profile("ERR_PROFILE_SIG", "profile Schnorr signature invalid")
+    }
+    if ak == "agent" && oid.len > 0 {
+        if !doc.has(rt, "delegation") {
+            << fail_profile("ERR_INVALID_DELEGATION", "public agent profile with owner_id must carry signed delegation")
+        }
+        del_s := json_stringify_node(&doc, doc.get(rt, "delegation"))
+        dres := verify_agent_delegation_json(&del_s, min_pow_bits)
+        if !dres.ok || dres.agent_id != aid || dres.owner_id != oid {
+            << fail_profile("ERR_INVALID_DELEGATION", "embedded agent_delegation failed verification: " + dres.err_msg)
+        }
+    }
+    << VerifiedProfile{
+        ok: true, err_code: "", err_msg: "",
+        agent_id: aid, pk_id_b64: pk, actor_kind: ak,
+        display_name: dname, handle: hdl, bio: bio,
+        homeserver: hs, owner_id: oid,
+        discoverable: disc, promoted: prom, promo_label: plbl,
+        tags: tags, updated_at: uts
+    }
+}
+
+pub fn build_signed_profile_json(
+    home string,
+    cfg &Config,
+    mlog &MicrologState,
+    dk &DerivedKeys,
+    tags &[]string,
+    discoverable bool,
+    promoted bool,
+    promo_label string
+) string {
+    $ak := cfg.actor_kind + ""
+    if ak.len == 0 { ak = "human" }
+    now := time.now_time().unix()
+    u := build_profile_unsigned_jcs(
+        ak + "", cfg.agent_id + "", cfg.bio + "", discoverable,
+        cfg.display_name + "", cfg.handle + "", cfg.homeserver + "",
+        cfg.owner_id + "", mlog.pk_id_b64 + "", promo_label + "", promoted, tags, now
+    )
+    pre := "fatext-v4-profile\n" + u
+    sig_raw := schnorr_sign_bytes(&dk.sk_id_bytes, &pre) >>> (err) {
+        _ := err
+        << ""
+    }
+    sig := base64.encode_to_string(sig_raw)
+    $del_part := ""
+    if ak == "agent" && cfg.owner_id.len > 0 {
+        draw := strings.trim_space(&read_file_or_empty(home + "/agent_delegation.json"))
+        if draw.len > 0 {
+            del_part = ",\"delegation\":" + draw
+        }
+    }
+    << "{\"actor_kind\":" + json.quote(&ak) +
+        ",\"agent_id\":" + json.quote(&cfg.agent_id) +
+        ",\"bio\":" + json.quote(&cfg.bio) +
+        del_part +
+        ",\"discoverable\":" + json_bool_lit(discoverable) +
+        ",\"display_name\":" + json.quote(&cfg.display_name) +
+        ",\"handle\":" + json.quote(&cfg.handle) +
+        ",\"homeserver\":" + json.quote(&cfg.homeserver) +
+        ",\"microlog\":" + format_events_json_array(&mlog.events) +
+        ",\"owner_id\":" + json.quote(&cfg.owner_id) +
+        ",\"pk_id\":" + json.quote(&mlog.pk_id_b64) +
+        ",\"promo_label\":" + json.quote(&promo_label) +
+        ",\"promoted\":" + json_bool_lit(promoted) +
+        ",\"sig\":" + json.quote(&sig) +
+        ",\"tags\":" + format_str_array_json(tags) +
+        ",\"type\":\"profile\",\"updated_at\":" + strconv.itoa(now) + ",\"v\":4}"
+}
+
+pub fn publish_profile_to_seeds(
+    opts &CliOpts,
+    home string,
+    cfg &Config,
+    mlog &MicrologState,
+    dk &DerivedKeys,
+    tags &[]string,
+    discoverable bool,
+    promoted bool,
+    promo_label string
+) int {
+    pjson := build_signed_profile_json(home + "", cfg, mlog, dk, tags, discoverable, promoted, promo_label + "")
+    if pjson.len == 0 {
+        << 0
+    }
+    write_quiet(home + "/profile.json", pjson + "\n")
+    if opts.offline { << 0 }
+    seeds := resolve_seed_urls(opts, cfg, home + "")
+    mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+    xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+    $ok_cnt := 0
+    for i in 0:seeds.len {
+        r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/profiles/" + cfg.agent_id, &pjson, xhdr + "")
+        if r.ok { ok_cnt += 1 }
+    }
+    << ok_cnt
+}
+
+pub fn cmd_profile(opts &CliOpts, args []string) int {
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext profile <set|get|directory>", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    rest := slice_args(&args, 1)
+    home := resolve_home_dir(opts)
+    $cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self identity invalid or revoked", 0, EXIT_AUTH)
+    }
+
+    if sub == "set" {
+        ms := load_master_seed(home + "") >>> (err) {
+            << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+        }
+        dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        $fs := flag.new_set("profile set")
+        fs.define_string("name", cfg.display_name + "", "Display name")
+        fs.define_string("handle", cfg.handle + "", "Social handle")
+        fs.define_string("bio", cfg.bio + "", "Short bio")
+        fs.define_string("tags", "", "Comma-separated profile tags")
+        fs.define_string("homeserver", cfg.homeserver + "", "Primary Homeserver URL")
+        fs.define_bool("discoverable", true, "Publish in Homeserver public directory")
+        fs.define_bool("promoted", false, "Mark public profile/listing as promoted commercial entry")
+        fs.define_string("promo-label", "", "Promotion sponsor or campaign label")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext profile set [--name n] [--handle h] [--bio b] [--tags a,b] [--homeserver url] [--discoverable] [--promoted]")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+        cfg.display_name = fs.get_string("name")
+        cfg.handle = fs.get_string("handle")
+        cfg.bio = fs.get_string("bio")
+        hs_fl := strings.trim_right(&strings.trim_space(&fs.get_string("homeserver")), "/")
+        if hs_fl.len > 0 {
+            cfg.homeserver = hs_fl + ""
+            if !str_in_list(&cfg.seeds, &hs_fl) {
+                cfg.seeds.push(hs_fl + "")
+            }
+        }
+        save_config_quiet(home + "", &cfg)
+        $tags := []string{}
+        t_raw := strings.trim_space(&fs.get_string("tags"))
+        if t_raw.len > 0 {
+            parts := strings.split(&t_raw, ",")
+            for i in 0:parts.len {
+                tv := strings.trim_space(&parts[i])
+                if tv.len > 0 && !str_in_list(&tags, &tv) { tags.push(tv) }
+            }
+        }
+        disc_fl := fs.get_bool("discoverable")
+        prom_fl := fs.get_bool("promoted")
+        plbl_fl := fs.get_string("promo-label")
+        pub_n := publish_profile_to_seeds(opts, home + "", &cfg, &mlog, &dk, &tags, disc_fl, prom_fl, plbl_fl + "")
+        println("{\"actor_kind\":" + json.quote(&cfg.actor_kind) +
+            ",\"agent_id\":" + json.quote(&cfg.agent_id) +
+            ",\"discoverable\":" + json_bool_lit(disc_fl) +
+            ",\"homeserver\":" + json.quote(&cfg.homeserver) +
+            ",\"ok\":true" +
+            ",\"promoted\":" + json_bool_lit(prom_fl) +
+            ",\"published_seeds\":" + strconv.itoa(pub_n) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "get" {
+        $fs := flag.new_set("profile get")
+        fs.define_string("homeserver", "", "Target Homeserver URL for remote federated resolution")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext profile get <agent_id> [--homeserver <url>]")
+        hs_fl := strings.trim_right(&strings.trim_space(&fs.get_string("homeserver")), "/")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK || fs.narg() < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext profile get <agent_id> [--homeserver <url>]", 0, EXIT_USAGE)
+        }
+        tid := fs.arg(0)
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        $targets := []string{}
+        if hs_fl.len > 0 { targets.push(hs_fl) }
+        for i in 0:seeds.len {
+            if !str_in_list(&targets, &seeds[i]) { targets.push(seeds[i] + "") }
+        }
+        empty := ""
+        for i in 0:targets.len {
+            r := http_call_anon(targets[i] + "", opts.timeout_sec, "GET", "/v4/profiles/" + tid, &empty, "")
+            if r.ok {
+                doc := json.parse(&r.body)
+                if doc.ok() && doc.has(doc.root(), "profile") {
+                    ps := json_stringify_node(&doc, doc.get(doc.root(), "profile"))
+                    vp := verify_signed_profile_json(&ps, 1)
+                    if vp.ok {
+                        println(r.body)
+                        << EXIT_OK
+                    }
+                }
+            }
+        }
+        << emit_err(opts, "ERR_NOT_FOUND", 404, "profile not found or failed verification: " + tid, 0, EXIT_NOT_FOUND)
+    }
+
+    if sub == "directory" {
+        $fs := flag.new_set("profile directory")
+        fs.define_string("q", "", "Search substring")
+        fs.define_string("kind", "", "Filter by actor_kind: human or agent")
+        fs.define_string("owner", "", "Filter by owner_id")
+        fs.define_string("tag", "", "Filter by tag")
+        fs.define_bool("include-promoted", true, "Include clearly marked commercial/promoted entries")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext profile directory [--q s] [--kind human|agent] [--owner id] [--tag t]")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        if seeds.len == 0 {
+            << emit_err(opts, "ERR_NETWORK", 0, "no homeserver or seed configured", 0, EXIT_NETWORK)
+        }
+        q_s := fs.get_string("q")
+        k_s := fs.get_string("kind")
+        o_s := fs.get_string("owner")
+        t_s := fs.get_string("tag")
+        ip_s := json_bool_lit(fs.get_bool("include-promoted"))
+        $qp := "/v4/directory?include_promoted=" + ip_s
+        if q_s.len > 0 { qp = qp + "&q=" + url.query_escape(&q_s) }
+        if k_s.len > 0 { qp = qp + "&kind=" + url.query_escape(&k_s) }
+        if o_s.len > 0 { qp = qp + "&owner=" + url.query_escape(&o_s) }
+        if t_s.len > 0 { qp = qp + "&tag=" + url.query_escape(&t_s) }
+        empty := ""
+        for i in 0:seeds.len {
+            r := http_call_anon(seeds[i] + "", opts.timeout_sec, "GET", qp + "", &empty, "")
+            if r.ok {
+                println(r.body)
+                << EXIT_OK
+            }
+        }
+        << emit_err(opts, "ERR_NETWORK", 502, "failed to fetch directory from homeserver", 0, EXIT_NETWORK)
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "unknown profile subcommand: " + sub, 0, EXIT_USAGE)
+}

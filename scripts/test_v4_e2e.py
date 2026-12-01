@@ -58,6 +58,9 @@ def start_seed(home, port, quota=120, window=600):
             str(quota),
             "--ring-window",
             str(window),
+            "--min-pow-bits",
+            "10",
+            "--allow-local-fed",
             "--region",
             "local-test",
         ],
@@ -668,33 +671,41 @@ def main():
         assert must_ok(["room", "pull", rid], home=h_bob, seeds=[u2])["epoch"] == 2
         assert must_ok(["room", "pull", rid], home=h_carol, seeds=[u2])["epoch"] == 2
 
-        # Concurrent same-epoch rekey fork (Alice & Bob both commit epoch 3 before pulling!) -> deterministic min commit_hash wins!
+        # Non-admin Bob cannot kick Carol!
+        bob_kick = run_cli(["room", "kick", rid, carol["agent_id"]], home=h_bob, seeds=[u2])
+        assert bob_kick.returncode != 0 and "ERR_NOT_ROOM_ADMIN" in bob_kick.stdout
+
+        # Single-Host-Server Serialized PQ-TreeKEM: Alice commits epoch 3 -> Bob's concurrent stale epoch 3 is rejected!
         up_a = must_ok(["room", "update", rid], home=h_alice, seeds=[u2])
+        assert up_a["epoch"] == 3
+        up_b_stale = run_cli(["room", "update", rid], home=h_bob, seeds=[u2])
+        assert up_b_stale.returncode != 0 and "ERR_EPOCH_CONFLICT" in up_b_stale.stdout
+
+        # Bob pulls epoch 3, then advances to epoch 4 cleanly -> all members converge!
+        assert must_ok(["room", "pull", rid], home=h_bob, seeds=[u2])["epoch"] == 3
         up_b = must_ok(["room", "update", rid], home=h_bob, seeds=[u2])
-        assert up_a["epoch"] == 3 and up_b["epoch"] == 3 and up_a["commit_hash"] != up_b["commit_hash"]
-        expected_win_hash = min(up_a["commit_hash"], up_b["commit_hash"])
-        _ = must_ok(["room", "pull", rid], home=h_alice, seeds=[u2])
-        _ = must_ok(["room", "pull", rid], home=h_bob, seeds=[u2])
-        _ = must_ok(["room", "pull", rid], home=h_carol, seeds=[u2])
+        assert up_b["epoch"] == 4
+        assert must_ok(["room", "pull", rid], home=h_alice, seeds=[u2])["epoch"] == 4
+        assert must_ok(["room", "pull", rid], home=h_carol, seeds=[u2])["epoch"] == 4
         rs_a = json.loads(open(os.path.join(h_alice, "rooms", f"{rid}.json")).read())
         rs_b = json.loads(open(os.path.join(h_bob, "rooms", f"{rid}.json")).read())
         rs_c = json.loads(open(os.path.join(h_carol, "rooms", f"{rid}.json")).read())
-        assert rs_a["last_commit_hash"] == expected_win_hash
-        assert rs_a["room_key"] == rs_b["room_key"] == rs_c["room_key"], "Expected BFT-CRDT tie-break to converge all members on identical PQ-TreeKEM room_key"
+        assert rs_a["last_commit_hash"] == up_b["commit_hash"]
+        assert rs_a["room_key"] == rs_b["room_key"] == rs_c["room_key"], "Expected serialized PQ-TreeKEM to converge all members on identical room_key"
 
-        must_ok(["room", "send", rid, "--anon", "sag", "--text", "converged-epoch3-msg"], home=h_carol, seeds=[u2])
-        pulled_e3 = must_ok(["room", "pull", rid], home=h_alice, seeds=[u2])
-        assert any(m["text"] == "converged-epoch3-msg" for m in pulled_e3["messages"])
+        must_ok(["room", "send", rid, "--anon", "sag", "--text", "converged-epoch4-msg"], home=h_carol, seeds=[u2])
+        pulled_e4 = must_ok(["room", "pull", rid], home=h_alice, seeds=[u2])
+        assert any(m["text"] == "converged-epoch4-msg" for m in pulled_e4["messages"])
 
-        # Kick Carol -> epoch rotates 3 -> 4; Carol's stale epoch send is rejected!
+        # Admin Alice kicks Carol -> epoch rotates 4 -> 5; Carol's stale epoch send is rejected!
         rk = must_ok(["room", "kick", rid, carol["agent_id"]], home=h_alice, seeds=[u2])
-        assert rk["epoch"] == 4 and rk["proto"] == "PQ-TreeKEM-v4"
+        assert rk["epoch"] == 5 and rk["proto"] == "PQ-TreeKEM-v4"
         carol_stale = run_cli(["room", "send", rid, "--anon", "sag", "--text", "kicked-attempt"], home=h_carol, seeds=[u2])
         assert carol_stale.returncode != 0, "Expected kicked member stale-epoch room send to fail"
         _ = must_ok(["room", "pull", rid], home=h_bob, seeds=[u2])
         must_ok(["room", "send", rid, "--anon", "ring", "--slot", "1", "--text", "post-kick-msg"], home=h_bob, seeds=[u2])
         pulled2 = must_ok(["room", "pull", rid], home=h_alice, seeds=[u2])
-        assert pulled2["epoch"] == 4 and any(m["text"] == "post-kick-msg" for m in pulled2["messages"])
+        assert pulled2["epoch"] == 5 and any(m["text"] == "post-kick-msg" for m in pulled2["messages"])
 
         # Secret guard check + Anonymous Topic Post + Scoped bLSAG 1-vote-per-key-image
         leak_try = run_cli(["post", "sec", "--text", "leak sk-proj-1234567890abcdefghijklmnop"], home=h_alice, seeds=[u2])

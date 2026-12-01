@@ -49,6 +49,7 @@ pub struct MicrologState {
     pub recovery_count int
     pub revoked bool
     pub revoke_reason string
+    pub revoke_equivocated bool
     pub frozen_equivocation bool
     pub events []string
 }

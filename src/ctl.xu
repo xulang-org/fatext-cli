@@ -76,9 +76,135 @@ fn chain_has_kv_pk(events_raw &[]string, target_kv int, target_pk_b64 &string) b
     << false
 }
 
+pub struct DelegationVerifyResult {
+    pub ok bool
+    pub err_code string
+    pub err_msg string
+    pub owner_id string
+    pub agent_id string
+    pub scopes []string
+    pub expires_at int
+    pub is_public bool
+}
+
+fn del_fail(code string, msg string) DelegationVerifyResult {
+    << DelegationVerifyResult{
+        ok: false, err_code: code, err_msg: msg,
+        owner_id: "", agent_id: "", scopes: []string{}, expires_at: 0, is_public: false
+    }
+}
+
+pub fn normalize_csv_scopes(raw_csv &string) []string {
+    $out := []string{}
+    parts := strings.split(raw_csv, ",")
+    for i in 0:parts.len {
+        s := strings.to_lower(&strings.trim_space(&parts[i]))
+        if s.len > 0 && !str_in_list(&out, &s) {
+            out.push(s)
+        }
+    }
+    if out.len == 0 {
+        out = ["dm", "post", "room", "read"]
+    }
+    << sort_ascii_strings(&out)
+}
+
+pub fn build_agent_delegation_unsigned_jcs(
+    agent_id string,
+    agent_pk string,
+    expires_at int,
+    issued_at int,
+    label string,
+    owner_id string,
+    owner_kv int,
+    owner_pk string,
+    is_public bool,
+    scopes &[]string
+) string {
+    << "{\"agent_id\":" + json.quote(&agent_id) +
+        ",\"agent_pk\":" + json.quote(&agent_pk) +
+        ",\"expires_at\":" + strconv.itoa(expires_at) +
+        ",\"issued_at\":" + strconv.itoa(issued_at) +
+        ",\"label\":" + json.quote(&label) +
+        ",\"owner_id\":" + json.quote(&owner_id) +
+        ",\"owner_kv\":" + strconv.itoa(owner_kv) +
+        ",\"owner_pk\":" + json.quote(&owner_pk) +
+        ",\"public\":" + json_bool_lit(is_public) +
+        ",\"scopes\":" + format_str_array_json(scopes) +
+        ",\"type\":\"agent_delegation\",\"v\":4}"
+}
+
+pub fn verify_agent_delegation_json(raw &string, min_pow_bits int) DelegationVerifyResult {
+    doc := json.parse(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << del_fail("ERR_DELEGATION_JSON", "invalid agent_delegation JSON")
+    }
+    rt := doc.root()
+    if json_int_or(&doc, doc.get(rt, "v"), 0) != 4 || json_str_or(&doc, doc.get(rt, "type"), "") != "agent_delegation" {
+        << del_fail("ERR_DELEGATION_TYPE", "expected v=4 agent_delegation")
+    }
+    owner_id := json_str_or(&doc, doc.get(rt, "owner_id"), "")
+    owner_kv := json_int_or(&doc, doc.get(rt, "owner_kv"), 0)
+    owner_pk := json_str_or(&doc, doc.get(rt, "owner_pk"), "")
+    agent_id := json_str_or(&doc, doc.get(rt, "agent_id"), "")
+    agent_pk := json_str_or(&doc, doc.get(rt, "agent_pk"), "")
+    lbl := json_str_or(&doc, doc.get(rt, "label"), "")
+    iss := json_int_or(&doc, doc.get(rt, "issued_at"), 0)
+    exp := json_int_or(&doc, doc.get(rt, "expires_at"), 0)
+    is_pub := json_bool_or(&doc, doc.get(rt, "public"), false)
+    scopes := sort_ascii_strings(&json_str_list(&doc, doc.get(rt, "scopes")))
+    sig_o := json_str_or(&doc, doc.get(rt, "sig_owner"), "")
+    sig_a := json_str_or(&doc, doc.get(rt, "sig_agent"), "")
+
+    if !is_valid_self_agent_id(&owner_id) || !is_valid_self_agent_id(&agent_id) || owner_id == agent_id {
+        << del_fail("ERR_DELEGATION_ID", "invalid owner_id or agent_id")
+    }
+    now := time.now_time().unix()
+    if exp <= iss || exp < now {
+        << del_fail("ERR_DELEGATION_EXPIRED", "agent delegation expired or invalid timestamps")
+    }
+    om_node := doc.get(rt, "owner_microlog")
+    if !doc.valid_node(om_node) || !doc.is_list(om_node) {
+        << del_fail("ERR_DELEGATION_OWNER", "missing owner_microlog")
+    }
+    om_raw := json_stringify_node(&doc, om_node)
+    om_evs := parse_events_json_array(&om_raw)
+    om_st := verify_microlog_chain(&om_evs, min_pow_bits)
+    if !om_st.ok || om_st.revoked || om_st.agent_id != owner_id || !chain_has_kv_pk(&om_st.events, owner_kv, &owner_pk) {
+        << del_fail("ERR_DELEGATION_OWNER", "owner_microlog invalid, revoked, or key mismatch")
+    }
+
+    u := build_agent_delegation_unsigned_jcs(
+        agent_id + "", agent_pk + "", exp, iss, lbl + "",
+        owner_id + "", owner_kv, owner_pk + "", is_pub, &scopes
+    )
+    pre := "fatext-v4-agent-delegation\n" + u
+    opk_r := base64.decode_string(owner_pk + "") >>> (err) { << del_fail("ERR_DELEGATION_SIG", "invalid owner_pk") }
+    apk_r := base64.decode_string(agent_pk + "") >>> (err) { << del_fail("ERR_DELEGATION_SIG", "invalid agent_pk") }
+    sigo_r := base64.decode_string(sig_o + "") >>> (err) { << del_fail("ERR_DELEGATION_SIG", "invalid sig_owner") }
+    siga_r := base64.decode_string(sig_a + "") >>> (err) { << del_fail("ERR_DELEGATION_SIG", "invalid sig_agent") }
+    if !schnorr_verify_bytes(&opk_r, &pre, &sigo_r) || !schnorr_verify_bytes(&apk_r, &pre, &siga_r) {
+        << del_fail("ERR_DELEGATION_SIG", "delegation dual Schnorr signature invalid")
+    }
+    << DelegationVerifyResult{
+        ok: true, err_code: "", err_msg: "",
+        owner_id: owner_id, agent_id: agent_id, scopes: scopes, expires_at: exp, is_public: is_pub
+    }
+}
+
+pub fn check_local_agent_scope(home string, required_scope string) bool {
+    raw := strings.trim_space(&read_file_or_empty(home + "/agent_delegation.json"))
+    if raw.len == 0 { << true }
+    dr := verify_agent_delegation_json(&raw, 1)
+    if !dr.ok { << false }
+    if str_in_list(&dr.scopes, &required_scope) { << true }
+    req_all := "all"
+    << str_in_list(&dr.scopes, &req_all)
+}
+
 pub fn cmd_ctl(opts &CliOpts, args []string) int {
     if args.len == 0 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl <spawn|kill|list|verify-voucher|fleet-sign|fleet-verify|2fa>", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl <spawn|kill|list|verify-voucher|verify-delegation|fleet-sign|fleet-verify|2fa>", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
     rest := slice_args(&args, 1)
@@ -88,16 +214,50 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         << cmd_ctl_2fa(opts, rest)
     }
 
+    if sub == "verify-delegation" {
+        $fs := flag.new_set("ctl verify-delegation")
+        fs.define_string("required-scope", "", "Optional required scope to check")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl verify-delegation <delegation.json> [--required-scope dm]")
+        req_sc := strings.to_lower(&strings.trim_space(&fs.get_string("required-scope")))
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK || fs.narg() < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl verify-delegation <delegation.json> [--required-scope dm]", 0, EXIT_USAGE)
+        }
+        raw := os.read(fs.arg(0)) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        dr := verify_agent_delegation_json(&raw, 1)
+        if !dr.ok {
+            << emit_err(opts, dr.err_code + "", 0, dr.err_msg + "", 0, EXIT_CRYPTO)
+        }
+        if req_sc.len > 0 && !str_in_list(&dr.scopes, &req_sc) {
+            << emit_err(opts, "ERR_SCOPE_DENIED", 0, "delegation lacks required scope: " + req_sc, 0, EXIT_AUTH)
+        }
+        println("{\"agent_id\":" + json.quote(&dr.agent_id) +
+            ",\"expires_at\":" + strconv.itoa(dr.expires_at) +
+            ",\"ok\":true" +
+            ",\"owner_id\":" + json.quote(&dr.owner_id) +
+            ",\"public\":" + json_bool_lit(dr.is_public) +
+            ",\"scopes\":" + format_str_array_json(&dr.scopes) + "}")
+        << EXIT_OK
+    }
+
     if sub == "spawn" {
         $fs := flag.new_set("ctl spawn")
         fs.define_string("worker-home", "", "Target directory for spawned isomorphic worker")
-        fs.define_string("label", "", "Optional local-only vault label")
+        fs.define_string("label", "", "Optional vault label / display name")
         fs.define_int("pow-bits", DEFAULT_POW_BITS, "Genesis SHA3-256 PoW difficulty bits for worker")
+        fs.define_string("scopes", "dm,post,room,read", "Comma-separated capability scopes for AI Agent delegation")
+        fs.define_int("ttl", 2592000, "Delegation TTL in seconds (default 30d)")
+        fs.define_bool("public-delegation", false, "Publicly bind agent profile & owner delegation on Homeserver")
         fs.define_bool("no-commit", false, "Omit salted human_commit and offline voucher (tombstone still vaulted)")
-        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext ctl spawn --worker-home <dir> [--pow-bits 22] [--label <alias>] [--no-commit]")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext ctl spawn --worker-home <dir> [--pow-bits 22] [--label <alias>] [--scopes dm,post] [--public-delegation]")
         whome := strings.trim_right(&strings.trim_space(&fs.get_string("worker-home")), "/")
         label_fl := fs.get_string("label")
         pow_fl := fs.get_int("pow-bits")
+        scopes_fl := fs.get_string("scopes")
+        ttl_fl := fs.get_int("ttl")
+        pub_del_fl := fs.get_bool("public-delegation")
         no_commit := fs.get_bool("no-commit")
         if rc == FLAG_HELP { << EXIT_OK }
         if rc != FLAG_OK { << EXIT_USAGE }
@@ -242,14 +402,68 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             u := opts.seed_urls[i] + ""
             if !str_in_list(&w_seeds, &u) { w_seeds.push(u) }
         }
+        $pub_owner := ""
+        $pub_name := ""
+        $pub_hs := ""
+        if pub_del_fl {
+            pub_owner = ctrl_cfg.agent_id + ""
+            pub_name = label_fl + ""
+            if pub_name.len == 0 { pub_name = "Agent " + worker_id }
+            pub_hs = ctrl_cfg.homeserver + ""
+            if pub_hs.len == 0 && w_seeds.len > 0 { pub_hs = w_seeds[0] + "" }
+        }
         w_cfg := Config{
             v: 4, agent_id: worker_id + "", kv: 1,
             pk_id_b64: w_dk.pk_id_b64 + "", ek_kem_b64: w_dk.ek_kem_b64 + "",
             created_at: now, pow_bits: bits, pow_nonce: nonce,
             managed_by: ctrl_cfg.agent_id + "",
-            seeds: w_seeds, relay_urls: clone_str_list(&ctrl_cfg.relay_urls)
+            actor_kind: "agent",
+            display_name: pub_name + "",
+            handle: "",
+            bio: "",
+            homeserver: pub_hs + "",
+            owner_id: pub_owner + "",
+            seeds: clone_str_list(&w_seeds), relay_urls: clone_str_list(&ctrl_cfg.relay_urls)
         }
         _ := save_config(whome + "", &w_cfg) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+
+        // 3. Scoped AI Agent delegation certificate (dual-signed by owner + agent)
+        scopes_list := normalize_csv_scopes(&scopes_fl)
+        $del_ttl := ttl_fl
+        if del_ttl <= 0 { del_ttl = 2592000 }
+        del_exp := now + del_ttl
+        u_del := build_agent_delegation_unsigned_jcs(
+            worker_id + "", w_dk.pk_id_b64 + "", del_exp, now, label_fl + "",
+            ctrl_cfg.agent_id + "", ctrl_mlog.kv, ctrl_dk.pk_id_b64 + "", pub_del_fl, &scopes_list
+        )
+        del_pre := "fatext-v4-agent-delegation\n" + u_del
+        del_sig_o := base64.encode_to_string(schnorr_sign_bytes(&ctrl_dk.sk_id_bytes, &del_pre) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        del_sig_a := base64.encode_to_string(schnorr_sign_bytes(&w_dk.sk_id_bytes, &del_pre) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        del_body := "{\"agent_id\":" + json.quote(&worker_id) +
+            ",\"agent_pk\":" + json.quote(&w_dk.pk_id_b64) +
+            ",\"expires_at\":" + strconv.itoa(del_exp) +
+            ",\"issued_at\":" + strconv.itoa(now) +
+            ",\"label\":" + json.quote(&label_fl) +
+            ",\"owner_id\":" + json.quote(&ctrl_cfg.agent_id) +
+            ",\"owner_kv\":" + strconv.itoa(ctrl_mlog.kv) +
+            ",\"owner_microlog\":" + format_events_json_array(&ctrl_mlog.events) +
+            ",\"owner_pk\":" + json.quote(&ctrl_dk.pk_id_b64) +
+            ",\"public\":" + json_bool_lit(pub_del_fl) +
+            ",\"scopes\":" + format_str_array_json(&scopes_list) +
+            ",\"sig_agent\":" + json.quote(&del_sig_a) +
+            ",\"sig_owner\":" + json.quote(&del_sig_o) +
+            ",\"type\":\"agent_delegation\",\"v\":4}\n"
+        del_path := vdir + "/" + worker_id + ".delegation.json"
+        _ := write_private_file(del_path + "", del_body + "") >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        _ := write_private_file(whome + "/agent_delegation.json", del_body + "") >>> (err) {
             << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
         }
 
@@ -257,17 +471,24 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         _ := merge_peer_microlog(whome + "", &ctrl_mlog.events, 1)
         append_ctl_index_line(home + "", "{\"commitment\":" + json.quote(&commit_hex) + ",\"created_at\":" + strconv.itoa(now) + ",\"label\":" + json.quote(&label_fl) + ",\"pk_id\":" + json.quote(&w_dk.pk_id_b64) + ",\"pow_bits\":" + strconv.itoa(bits) + ",\"worker_id\":" + json.quote(&worker_id) + "}")
 
-        if !opts.offline && opts.seed_urls.len > 0 {
+        if !opts.offline && w_seeds.len > 0 {
             empty_u := []string{}
             w_mlog := load_self_microlog(whome + "")
             _ := dht_publish_self_reach(opts, whome + "", &w_cfg, &w_mlog, &w_dk.sk_id_bytes, &empty_u)
+            if pub_del_fl {
+                def_tags := ["ai-agent"]
+                _ := publish_profile_to_seeds(opts, whome + "", &w_cfg, &w_mlog, &w_dk, &def_tags, true, false, "")
+            }
         }
 
         println("{\"commitment\":" + json.quote(&commit_hex) +
+            ",\"delegation_path\":" + json.quote(&del_path) +
             ",\"ok\":true" +
             ",\"pk_id\":" + json.quote(&w_dk.pk_id_b64) +
             ",\"pow_bits\":" + strconv.itoa(bits) +
             ",\"pow_nonce\":" + strconv.itoa(nonce) +
+            ",\"public_delegation\":" + json_bool_lit(pub_del_fl) +
+            ",\"scopes\":" + format_str_array_json(&scopes_list) +
             ",\"tombstone_path\":" + json.quote(&tomb_path) +
             ",\"voucher_path\":" + json.quote(&voucher_path) +
             ",\"worker_id\":" + json.quote(&worker_id) + "}")

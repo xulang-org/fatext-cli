@@ -24,6 +24,14 @@ pub struct SeedState {
     pub reg_epoch int
     pub reg_hash string
     pub reg_entry_sig string
+    pub min_pow_bits int
+    pub allow_local_fed bool
+    pub opk_claim_limit int
+    pub homeserver_url string
+    pub server_mode string
+    pub server_name string
+    pub promotion_policy string
+    pub payment_url string
     pub store_ch chan SeedStoreCmd
     pub ws_hub_ch chan WsHubCmd
 }
@@ -43,6 +51,14 @@ pub fn clone_seed_state(s &SeedState) SeedState {
         reg_epoch: s.reg_epoch,
         reg_hash: s.reg_hash + "",
         reg_entry_sig: s.reg_entry_sig + "",
+        min_pow_bits: s.min_pow_bits,
+        allow_local_fed: s.allow_local_fed,
+        opk_claim_limit: s.opk_claim_limit,
+        homeserver_url: s.homeserver_url + "",
+        server_mode: s.server_mode + "",
+        server_name: s.server_name + "",
+        promotion_policy: s.promotion_policy + "",
+        payment_url: s.payment_url + "",
         store_ch: s.store_ch,
         ws_hub_ch: s.ws_hub_ch
     }
@@ -104,7 +120,7 @@ fn seed_verify_http_schnorr(st &SeedState, c &http.Context, expected_id string, 
         if mb64.len > 0 {
             mraw := base64.decode_string(mb64) >>> (err) { << false }
             evs := parse_events_json_array(&mraw)
-            mst := verify_microlog_chain(&evs, 1)
+            mst := verify_microlog_chain(&evs, st.min_pow_bits)
             if mst.ok && !mst.revoked && mst.agent_id == aid {
                 pk_b64 = mst.pk_id_b64 + ""
             }
@@ -115,7 +131,7 @@ fn seed_verify_http_schnorr(st &SeedState, c &http.Context, expected_id string, 
 }
 
 pub fn seed_collect_verified_ring_pks(st &SeedState) []string {
-    $pool := collect_verified_decoy_pks(st.home_dir + "", 1)
+    $pool := collect_verified_decoy_pks(st.home_dir + "", st.min_pow_bits)
     if is_valid_ristretto_pk_b64(&st.pk_id_b64) && !str_in_list(&pool, &st.pk_id_b64) {
         pool.push(st.pk_id_b64 + "")
     }
@@ -124,7 +140,7 @@ pub fn seed_collect_verified_ring_pks(st &SeedState) []string {
     $rev_pks := []string{}
     for i in 0:ents.len {
         nm := ents[i].name + ""
-        if ents[i].is_dir || !strings.has_suffix(&nm, ".json") || strings.has_suffix(&nm, ".equivocation.json") { -> }
+        if ents[i].is_dir || !strings.has_suffix(&nm, ".json") || strings.has_suffix(&nm, ".equivocation.json") || strings.has_suffix(&nm, ".revoke_equivocation.json") { -> }
         aid := nm[0:(nm.len - 5)]
         if seed_is_peer_revoked(st, aid + "") {
             pst := load_peer_unfrozen(st.home_dir + "", aid + "")
@@ -150,7 +166,7 @@ pub fn seed_verify_ring_membership(st &SeedState, ring_b64 &[]string) bool {
     << true
 }
 
-fn seed_verify_blind_ring_quota(st &SeedState, c &http.Context, body &string) int {
+fn seed_verify_blind_ring_quota_custom(st &SeedState, c &http.Context, body &string, bucket_prefix string, max_limit int) int {
     rsig := strings.trim_space(&c.header("x-ring-sig"))
     rpks := strings.trim_space(&c.header("x-ring-pks"))
     if rsig.len == 0 && rpks.len == 0 { << 0 }
@@ -177,8 +193,16 @@ fn seed_verify_blind_ring_quota(st &SeedState, c &http.Context, body &string) in
     ki := ring_verify_lsag_b64(&ring_b64, sc + "", &body_h, rsig)
     if ki.len == 0 { << 403 }
 
-    rep := seed_store_call(st, STORE_QUOTA_TAKE, sc, ki, "", st.ring_quota)
+    $qscope := sc + ""
+    if bucket_prefix.len > 0 {
+        qscope = bucket_prefix + ":" + strconv.itoa(slot)
+    }
+    rep := seed_store_call(st, STORE_QUOTA_TAKE, qscope, ki, "", max_limit)
     << rep.code
+}
+
+fn seed_verify_blind_ring_quota(st &SeedState, c &http.Context, body &string) int {
+    << seed_verify_blind_ring_quota_custom(st, c, body, "", st.ring_quota)
 }
 
 pub fn handle_seed_http(st &SeedState, c http.Context) {
@@ -187,6 +211,56 @@ pub fn handle_seed_http(st &SeedState, c http.Context) {
 
     if p == "/v4/relay" {
         handle_seed_ws_relay(st.ws_hub_ch, c)
+        <<
+    }
+
+    if meth == "GET" && p == "/" {
+        handle_web_ui(st, c)
+        <<
+    }
+
+    if meth == "GET" && p == "/v4/kt/head" {
+        krep := seed_store_call(st, STORE_KT_HEAD, "", "", "", 0)
+        kdoc := json.parse(&krep.body)
+        ep := json_int_or(&kdoc, kdoc.get(kdoc.root(), "kt_epoch"), 0)
+        hh := json_str_or(&kdoc, kdoc.get(kdoc.root(), "kt_head_hash"), "")
+        pre := "fatext-v4-kt-head\n" + st.relay_id + "\n" + strconv.itoa(ep) + "\n" + hh
+        sig_r := schnorr_sign_bytes(&st.sk_id_bytes, &pre) >>> (err) {
+            seed_reply_json(c, 500, "{\"code\":\"ERR_SIGN\",\"ok\":false}")
+            <<
+        }
+        sig_b64 := base64.encode_to_string(sig_r)
+        seed_reply_json(c, 200, "{\"kt_epoch\":" + strconv.itoa(ep) +
+            ",\"kt_head_hash\":" + json.quote(&hh) +
+            ",\"ok\":true" +
+            ",\"pk_id\":" + json.quote(&st.pk_id_b64) +
+            ",\"server_id\":" + json.quote(&st.relay_id) +
+            ",\"sig\":" + json.quote(&sig_b64) +
+            ",\"v\":4}")
+        <<
+    }
+
+    if meth == "GET" && p == "/.well-known/fatext-homeserver.json" {
+        krep := seed_store_call(st, STORE_KT_HEAD, "", "", "", 0)
+        kdoc := json.parse(&krep.body)
+        ep := json_int_or(&kdoc, kdoc.get(kdoc.root(), "kt_epoch"), 0)
+        hh := json_str_or(&kdoc, kdoc.get(kdoc.root(), "kt_head_hash"), "")
+        resp := "{\"capabilities\":[\"bootstrap\",\"dropbox\",\"ws_relay\",\"topic_gossip\",\"qad\",\"onion\",\"prekeys\",\"ring_pool\",\"homeserver\",\"federation_s2s\",\"profiles\",\"directory\",\"devices\",\"serialized_treekem\",\"key_transparency\",\"web_ui\"]" +
+            ",\"commercial\":{\"mandatory_wallet\":false,\"payment_url\":" + json.quote(&st.payment_url) + ",\"promotion_policy\":" + json.quote(&st.promotion_policy) + "}" +
+            ",\"ek_kem\":\"\"" +
+            ",\"federation\":{\"dm_endpoint\":\"/v4/federation/dm\",\"protocol\":\"fatext-s2s-v4.1\",\"resolve_endpoint\":\"/v4/federation/resolve/{agent_id}\",\"room_endpoint\":\"/v4/federation/room/{room_id}\"}" +
+            ",\"homeserver_url\":" + json.quote(&st.homeserver_url) +
+            ",\"kt_head\":{\"epoch\":" + strconv.itoa(ep) + ",\"head_hash\":" + json.quote(&hh) + "}" +
+            ",\"microlog\":" + st.mlog_array_json +
+            ",\"min_pow_bits\":" + strconv.itoa(st.min_pow_bits) +
+            ",\"mode\":" + json.quote(&st.server_mode) +
+            ",\"ok\":true" +
+            ",\"pk_id\":" + json.quote(&st.pk_id_b64) +
+            ",\"protocol\":\"fatext-homeserver-v4.1\"" +
+            ",\"relay_id\":" + json.quote(&st.relay_id) +
+            ",\"server_name\":" + json.quote(&st.server_name) +
+            ",\"v\":4}"
+        seed_reply_json(c, 200, resp)
         <<
     }
 
@@ -202,10 +276,19 @@ pub fn handle_seed_http(st &SeedState, c http.Context) {
             }
             csig_b64 = base64.encode_to_string(sig_r)
         }
+        krep := seed_store_call(st, STORE_KT_HEAD, "", "", "", 0)
+        kdoc := json.parse(&krep.body)
+        kt_ep := json_int_or(&kdoc, kdoc.get(kdoc.root(), "kt_epoch"), 0)
+        kt_hh := json_str_or(&kdoc, kdoc.get(kdoc.root(), "kt_head_hash"), "")
         obs_addr := c.remote_addr()
-        resp := "{\"capabilities\":[\"bootstrap\",\"dropbox\",\"ws_relay\",\"topic_gossip\",\"qad\",\"onion\",\"prekeys\",\"ring_pool\"]" +
+        resp := "{\"capabilities\":[\"bootstrap\",\"dropbox\",\"ws_relay\",\"topic_gossip\",\"qad\",\"onion\",\"prekeys\",\"ring_pool\",\"homeserver\",\"federation_s2s\",\"profiles\",\"directory\",\"devices\",\"serialized_treekem\",\"key_transparency\",\"web_ui\"]" +
             ",\"challenge_sig\":" + json.quote(&csig_b64) +
+            ",\"homeserver_url\":" + json.quote(&st.homeserver_url) +
+            ",\"kt_epoch\":" + strconv.itoa(kt_ep) +
+            ",\"kt_head_hash\":" + json.quote(&kt_hh) +
             ",\"microlog\":" + st.mlog_array_json +
+            ",\"min_pow_bits\":" + strconv.itoa(st.min_pow_bits) +
+            ",\"mode\":" + json.quote(&st.server_mode) +
             ",\"observed_addr\":" + json.quote(&obs_addr) +
             ",\"ok\":true" +
             ",\"pk_id\":" + json.quote(&st.pk_id_b64) +
@@ -214,6 +297,7 @@ pub fn handle_seed_http(st &SeedState, c http.Context) {
             ",\"relay_id\":" + json.quote(&st.relay_id) +
             ",\"ring_quota\":" + strconv.itoa(st.ring_quota) +
             ",\"ring_window_sec\":" + strconv.itoa(st.ring_window_sec) +
+            ",\"server_name\":" + json.quote(&st.server_name) +
             ",\"tier\":" + json.quote(&st.tier) +
             ",\"ts\":" + strconv.itoa(now) +
             ",\"v\":4}"

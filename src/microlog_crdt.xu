@@ -51,7 +51,7 @@ pub fn load_self_microlog(home string) MicrologState {
             agent_id: "", kv: 0, pk_id_b64: "", ek_kem_b64: "",
             created_at: 0, pow_bits: 0, pow_nonce: 0, seq: -1, head_hash: "",
             human_commit: "", recovery_commit: "", recovery_count: 0,
-            revoked: false, revoke_reason: "",
+            revoked: false, revoke_reason: "", revoke_equivocated: false,
             frozen_equivocation: false, events: []string{}
         }
     }
@@ -65,6 +65,10 @@ fn peer_file_path(home string, agent_id string) string {
 
 fn peer_equivocation_path(home string, agent_id string) string {
     << home + "/peers/" + agent_id + ".equivocation.json"
+}
+
+fn peer_revoke_equivocation_path(home string, agent_id string) string {
+    << home + "/peers/" + agent_id + ".revoke_equivocation.json"
 }
 
 pub fn load_peer_state(home string, agent_id string) MicrologState {
@@ -87,16 +91,47 @@ pub fn load_peer_unfrozen(home string, agent_id string) MicrologState {
             agent_id: agent_id, kv: 0, pk_id_b64: "", ek_kem_b64: "",
             created_at: 0, pow_bits: 0, pow_nonce: 0, seq: -1, head_hash: "",
             human_commit: "", recovery_commit: "", recovery_count: 0,
-            revoked: false, revoke_reason: "",
+            revoked: false, revoke_reason: "", revoke_equivocated: false,
             frozen_equivocation: false, events: []string{}
         }
     }
     evs := parse_events_json_array(&raw)
-    << verify_microlog_chain(&evs, 1)
+    $st := verify_microlog_chain(&evs, 1)
+    req_raw := os.read(peer_revoke_equivocation_path(home + "", agent_id + "")) >>> (err) { << st }
+    if st.ok && st.revoked && req_raw.len > 0 {
+        st.revoke_equivocated = true
+        st.revoke_reason = "equivocated-revoke"
+    }
+    << st
+}
+
+fn clone_mlog_state(s &MicrologState) MicrologState {
+    << MicrologState{
+        ok: s.ok,
+        err_code: s.err_code + "",
+        err_msg: s.err_msg + "",
+        agent_id: s.agent_id + "",
+        kv: s.kv,
+        pk_id_b64: s.pk_id_b64 + "",
+        ek_kem_b64: s.ek_kem_b64 + "",
+        created_at: s.created_at,
+        pow_bits: s.pow_bits,
+        pow_nonce: s.pow_nonce,
+        seq: s.seq,
+        head_hash: s.head_hash + "",
+        human_commit: s.human_commit + "",
+        recovery_commit: s.recovery_commit + "",
+        recovery_count: s.recovery_count,
+        revoked: s.revoked,
+        revoke_reason: s.revoke_reason + "",
+        revoke_equivocated: s.revoke_equivocated,
+        frozen_equivocation: s.frozen_equivocation,
+        events: clone_str_list(&s.events)
+    }
 }
 
 // merge_peer_microlog enforces the 4 CRDT laws:
-// 1) Tombstone-Wins (any valid signed revoke branch permanently revokes the identity)
+// 1) Tombstone-Wins (commutative: dual competing revokes select min(head_hash) & flag revoke_equivocated)
 // 2) Cold-Recovery-Override (did:plc-style cold recovery supersedes hot-key forks & unfreezes equivocation)
 // 3) Equivocation Freeze (two distinct non-revoke signed branches at same recovery_count & seq freeze the peer)
 // 4) Valid Extension (longer valid prefix-consistent chain advances state)
@@ -109,13 +144,38 @@ pub fn merge_peer_microlog(home string, incoming_evs &[]string, min_pow_bits int
     cur_unfrz := load_peer_unfrozen(home + "", inc.agent_id + "")
     cur := load_peer_state(home + "", inc.agent_id + "")
 
-    // Law 1: Tombstone-Wins overrides even prior non-revoke branches or equivocation
+    // Law 1: Tombstone-Wins (strictly commutative even on competing revoke chains)
+    if cur.revoked && inc.revoked {
+        if cur.head_hash == inc.head_hash {
+            << cur
+        }
+        choose_inc := strings.compare(&inc.head_hash, &cur.head_hash) < 0
+        $win := clone_mlog_state(&cur)
+        $h1 := cur.head_hash + ""
+        $h2 := inc.head_hash + ""
+        if choose_inc {
+            win = clone_mlog_state(&inc)
+            body_win := "{\"microlog\":" + format_events_json_array(&inc.events) + ",\"v\":4}\n"
+            write_quiet(peer_file_path(home + "", inc.agent_id + ""), body_win)
+        }
+        if strings.compare(&h2, &h1) < 0 {
+            tmp_h := h1 + ""
+            h1 = h2 + ""
+            h2 = tmp_h
+        }
+        req_proof := "{\"agent_id\":" + json.quote(&inc.agent_id) +
+            ",\"head_a\":" + json.quote(&h1) +
+            ",\"head_b\":" + json.quote(&h2) +
+            ",\"type\":\"revoke_equivocation_proof\",\"v\":4}\n"
+        write_quiet(peer_revoke_equivocation_path(home + "", inc.agent_id + ""), req_proof)
+        win.revoke_equivocated = true
+        win.revoke_reason = "equivocated-revoke"
+        << win
+    }
     if inc.revoked {
         remove_quiet(peer_equivocation_path(home + "", inc.agent_id + ""))
-        if !cur.revoked {
-            body_rev := "{\"microlog\":" + format_events_json_array(&inc.events) + ",\"v\":4}\n"
-            write_quiet(peer_file_path(home + "", inc.agent_id + ""), body_rev)
-        }
+        body_rev := "{\"microlog\":" + format_events_json_array(&inc.events) + ",\"v\":4}\n"
+        write_quiet(peer_file_path(home + "", inc.agent_id + ""), body_rev)
         << inc
     }
     if cur.revoked {

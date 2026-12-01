@@ -30,6 +30,10 @@ pub fn ensure_home_dirs(home string) int {
     _ := os.mkdir_all(home + "/topics") >>>
     _ := os.mkdir_all(home + "/dropbox") >>>
     _ := os.mkdir_all(home + "/dht") >>>
+    _ := os.mkdir_all(home + "/contacts") >>>
+    chmod_quiet(home + "/contacts", 448)
+    _ := os.mkdir_all(home + "/devices") >>>
+    chmod_quiet(home + "/devices", 448)
     << 0
 }
 
@@ -69,11 +73,19 @@ pub fn format_str_array_json(items &[]string) string {
 
 pub fn save_config(home string, cfg &Config) int {
     _ := ensure_home_dirs(home + "") >>>
-    body := "{\"agent_id\":" + json.quote(&cfg.agent_id) +
+    $ak := cfg.actor_kind + ""
+    if ak.len == 0 { ak = "human" }
+    body := "{\"actor_kind\":" + json.quote(&ak) +
+        ",\"agent_id\":" + json.quote(&cfg.agent_id) +
+        ",\"bio\":" + json.quote(&cfg.bio) +
         ",\"created_at\":" + strconv.itoa(cfg.created_at) +
+        ",\"display_name\":" + json.quote(&cfg.display_name) +
         ",\"ek_kem\":" + json.quote(&cfg.ek_kem_b64) +
+        ",\"handle\":" + json.quote(&cfg.handle) +
+        ",\"homeserver\":" + json.quote(&cfg.homeserver) +
         ",\"kv\":" + strconv.itoa(cfg.kv) +
         ",\"managed_by\":" + json.quote(&cfg.managed_by) +
+        ",\"owner_id\":" + json.quote(&cfg.owner_id) +
         ",\"pk_id\":" + json.quote(&cfg.pk_id_b64) +
         ",\"pow_bits\":" + strconv.itoa(cfg.pow_bits) +
         ",\"pow_nonce\":" + strconv.itoa(cfg.pow_nonce) +
@@ -97,6 +109,8 @@ pub fn load_config(home string) Config {
     if v != 4 {
         >> errors.new("unsupported config version (expected v=4)")
     }
+    $ak := json_str_or(&doc, doc.get(rt, "actor_kind"), "human")
+    if ak.len == 0 { ak = "human" }
     << Config{
         v: 4,
         agent_id: json_str_or(&doc, doc.get(rt, "agent_id"), ""),
@@ -107,6 +121,12 @@ pub fn load_config(home string) Config {
         pow_bits: json_int_or(&doc, doc.get(rt, "pow_bits"), DEFAULT_POW_BITS),
         pow_nonce: json_int_or(&doc, doc.get(rt, "pow_nonce"), 0),
         managed_by: json_str_or(&doc, doc.get(rt, "managed_by"), ""),
+        actor_kind: ak,
+        display_name: json_str_or(&doc, doc.get(rt, "display_name"), ""),
+        handle: json_str_or(&doc, doc.get(rt, "handle"), ""),
+        bio: json_str_or(&doc, doc.get(rt, "bio"), ""),
+        homeserver: json_str_or(&doc, doc.get(rt, "homeserver"), ""),
+        owner_id: json_str_or(&doc, doc.get(rt, "owner_id"), ""),
         seeds: json_str_list(&doc, doc.get(rt, "seeds")),
         relay_urls: json_str_list(&doc, doc.get(rt, "relay_urls"))
     }
@@ -122,6 +142,11 @@ pub fn save_config_quiet(home string, cfg &Config) {
 pub fn load_config_or_zero(home string) Config {
     << load_config(home) >>> (err) {
         _ := err
-        << Config{v: 0, agent_id: "", kv: 0, pk_id_b64: "", ek_kem_b64: "", created_at: 0, pow_bits: 0, pow_nonce: 0, managed_by: "", seeds: []string{}, relay_urls: []string{}}
+        << Config{
+            v: 0, agent_id: "", kv: 0, pk_id_b64: "", ek_kem_b64: "",
+            created_at: 0, pow_bits: 0, pow_nonce: 0, managed_by: "",
+            actor_kind: "human", display_name: "", handle: "", bio: "",
+            homeserver: "", owner_id: "", seeds: []string{}, relay_urls: []string{}
+        }
     }
 }

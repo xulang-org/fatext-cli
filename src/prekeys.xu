@@ -160,13 +160,36 @@ pub fn claim_remote_peer_opk(
     seeds &[]string,
     timeout_sec int,
     target_id string,
-    target_pk_b64 string
+    target_pk_b64 string,
+    home string,
+    caller_id string,
+    sk_id_b64 string,
+    self_pk_b64 string,
+    self_mlog_events &[]string,
+    use_blind bool,
+    ring_csv string
 ) ClaimedOpk {
     fail_opk := ClaimedOpk{ok: false, opk_id: "", ek_kem_b64: "", kv: 0}
     pk_raw := base64.decode_string(target_pk_b64 + "") >>> (err) { << fail_opk }
     empty := "{}"
+    mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(self_mlog_events) + "}")
+    xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
     for i in 0:seeds.len {
-        r := http_call_anon(seeds[i] + "", timeout_sec, "POST", "/v4/prekeys/" + target_id + "/claim", &empty, "")
+        su := seeds[i] + ""
+        $r := HttpResp{ok: false, status: 0, body: "", err_msg: ""}
+        if use_blind {
+            $rid := ""
+            live := verify_live_relay_handshake(su + "", "", "", timeout_sec)
+            if live.ok { rid = live.relay_id + "" }
+            if rid.len > 0 {
+                qhdr := build_blind_quota_headers(su + "", timeout_sec, home + "", sk_id_b64 + "", self_pk_b64 + "", self_mlog_events, rid, 600, -1, ring_csv + "", &empty)
+                if qhdr.len > 0 {
+                    r = http_call_anon(su + "", timeout_sec, "POST", "/v4/prekeys/" + target_id + "/claim", &empty, qhdr)
+                }
+            }
+        } else {
+            r = http_call_v4(su + "", timeout_sec, caller_id + "", sk_id_b64 + "", "POST", "/v4/prekeys/" + target_id + "/claim", &empty, xhdr + "")
+        }
         if !r.ok { -> }
         doc := json.parse(&r.body)
         if !doc.ok() || !doc.is_dict(doc.root()) || !doc.has(doc.root(), "opk") { -> }
@@ -273,6 +296,94 @@ pub fn derive_blind_mailbox_keypair(sk_id_bytes &string, pk_id_bytes &string, da
         mbx_pk_b64: base64.encode_to_string(mbx_pk_raw),
         mbx_sk_b64: base64.encode_to_string(mbx_sc.encode()),
         day_slot: day_slot
+    }
+}
+
+pub fn derive_contact_mailbox_pub(contact_secret32 &string, pk_id_b64 string, day_slot int) BlindMailboxPub {
+    fail_m := BlindMailboxPub{ok: false, mbx_id: "", mbx_pk_b64: "", day_slot: day_slot}
+    if contact_secret32.len != 32 { << fail_m }
+    pk_raw := base64.decode_string(pk_id_b64 + "") >>> (err) { << fail_m }
+    pk_pt := ristretto255.decode_element(&pk_raw) >>> (err) { << fail_m }
+    tw_pre := "fatext-v4-mbx-contact-tweak\n" + (contact_secret32 + "") + pk_raw + u64_be_bytes(day_slot)
+    tw_wide := sha3.shake_sum256(&tw_pre, 64)
+    tw_sc := ristretto255.scalar_from_wide_bytes(&tw_wide) >>> (err) { << fail_m }
+    tw_pt := ristretto255.scalar_base_mult(&tw_sc) >>> (err) { << fail_m }
+    mbx_pt := ristretto255.element_add(&pk_pt, &tw_pt)
+    mbx_raw := mbx_pt.encode()
+    << BlindMailboxPub{
+        ok: true,
+        mbx_id: compute_mbx_id_from_pk_raw(&mbx_raw),
+        mbx_pk_b64: base64.encode_to_string(mbx_raw),
+        day_slot: day_slot
+    }
+}
+
+pub fn derive_contact_mailbox_keypair(contact_secret32 &string, sk_id_bytes &string, pk_id_bytes &string, day_slot int) BlindMailboxKeypair {
+    fail_k := BlindMailboxKeypair{ok: false, mbx_id: "", mbx_pk_b64: "", mbx_sk_b64: "", day_slot: day_slot}
+    if contact_secret32.len != 32 { << fail_k }
+    sk_sc := ristretto255.decode_scalar(sk_id_bytes) >>> (err) { << fail_k }
+    tw_pre := "fatext-v4-mbx-contact-tweak\n" + (contact_secret32 + "") + (pk_id_bytes + "") + u64_be_bytes(day_slot)
+    tw_wide := sha3.shake_sum256(&tw_pre, 64)
+    tw_sc := ristretto255.scalar_from_wide_bytes(&tw_wide) >>> (err) { << fail_k }
+    mbx_sc := ristretto255.scalar_add(&sk_sc, &tw_sc)
+    mbx_pt := ristretto255.scalar_base_mult(&mbx_sc) >>> (err) { << fail_k }
+    mbx_pk_raw := mbx_pt.encode()
+    << BlindMailboxKeypair{
+        ok: true,
+        mbx_id: compute_mbx_id_from_pk_raw(&mbx_pk_raw),
+        mbx_pk_b64: base64.encode_to_string(mbx_pk_raw),
+        mbx_sk_b64: base64.encode_to_string(mbx_sc.encode()),
+        day_slot: day_slot
+    }
+}
+
+pub fn save_contact_secret(home string, peer_id string, secret32 &string) {
+    if secret32.len != 32 || peer_id.len == 0 { << }
+    mkdir_all_quiet(home + "/contacts")
+    chmod_quiet(home + "/contacts", 448)
+    shx := hex.encode_to_string(secret32 + "")
+    body := "{\"paired_at\":" + strconv.itoa(time.now_time().unix()) +
+        ",\"peer_id\":" + json.quote(&peer_id) +
+        ",\"secret_hex\":" + json.quote(&shx) +
+        ",\"v\":4}\n"
+    p := home + "/contacts/" + peer_id + ".json"
+    write_quiet(p + "", body)
+    chmod_quiet(p + "", 384)
+}
+
+pub fn load_contact_secret(home string, peer_id string) string {
+    if peer_id.len == 0 { << "" }
+    raw := os.read(home + "/contacts/" + peer_id + ".json") >>> (err) { << "" }
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << "" }
+    shx := json_str_or(&doc, doc.get(doc.root(), "secret_hex"), "")
+    if shx.len != 64 { << "" }
+    sec := hex.decode_string(shx) >>> (err) { << "" }
+    if sec.len != 32 { << "" }
+    << sec
+}
+
+pub fn list_contact_ids(home string) []string {
+    $out := []string{}
+    ents := os.entries(home + "/contacts") >>> (err) { << out }
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        if ents[i].is_dir || !strings.has_suffix(&nm, ".json") { -> }
+        pid := nm[0:(nm.len - 5)]
+        if is_valid_self_agent_id(&pid) {
+            out.push(pid)
+        }
+    }
+    << out
+}
+
+pub fn clone_mbx_keypair(m &BlindMailboxKeypair) BlindMailboxKeypair {
+    << BlindMailboxKeypair{
+        ok: m.ok,
+        mbx_id: m.mbx_id + "",
+        mbx_pk_b64: m.mbx_pk_b64 + "",
+        mbx_sk_b64: m.mbx_sk_b64 + "",
+        day_slot: m.day_slot
     }
 }
 

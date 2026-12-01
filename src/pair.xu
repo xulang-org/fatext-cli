@@ -1,6 +1,7 @@
 @main
 
 #crypto/rand
+#encoding/base64
 #encoding/hex
 #encoding/json
 #flag
@@ -29,6 +30,13 @@ fn bytes_to_rfc4648_b32(raw &string) string {
         out.push_str(TOTP_B32_ALPHABET[idx:(idx + 1)])
     }
     << out
+}
+
+fn pair_decode_hex_or_empty(s string) string {
+    << hex.decode_string(s) >>> (err) {
+        _ := err
+        << ""
+    }
 }
 
 pub fn cmd_pair(opts &CliOpts, args []string) int {
@@ -83,20 +91,32 @@ pub fn cmd_pair(opts &CliOpts, args []string) int {
         if !rd.ok {
             << emit_err(opts, "ERR_NOT_FOUND", 404, "cannot resolve peer ReachDescriptor: " + pid, 0, EXIT_NOT_FOUND)
         }
+        csec := rand.read(32) >>> (err) { << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR) }
+        csec_hex := hex.encode_to_string(csec + "")
         req_plain := "{\"agent_id\":" + json.quote(&cfg.agent_id) +
             ",\"code\":" + json.quote(&code_fl) +
+            ",\"contact_secret\":" + json.quote(&csec_hex) +
             ",\"microlog\":" + format_events_json_array(&mlog.events) +
             ",\"type\":\"pair_req\",\"v\":4}"
         env := seal_kem_envelope(rd.ek_kem_b64 + "", rd.kv, "dropbox:" + pid, &req_plain) >>> (err) {
             << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
         }
         seeds := resolve_seed_urls(opts, &cfg, home + "")
+        $dsts := clone_str_list(&seeds)
+        for i in 0:rd.home_relays.len {
+            if !str_in_list(&dsts, &rd.home_relays[i]) { dsts.push(rd.home_relays[i] + "") }
+        }
+        mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+        xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
         $sent := 0
-        for i in 0:seeds.len {
-            r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + pid, &env, "")
+        for i in 0:dsts.len {
+            r := http_call_v4(dsts[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + pid, &env, xhdr + "")
             if r.ok { sent += 1 }
         }
-        println("{\"delivered_seeds\":" + strconv.itoa(sent) + ",\"ok\":true,\"peer_id\":" + json.quote(&pid) + "}")
+        if sent > 0 {
+            save_contact_secret(home + "", pid + "", &csec)
+        }
+        println("{\"contact_secret_established\":" + json_bool_lit(sent > 0) + ",\"delivered_seeds\":" + strconv.itoa(sent) + ",\"ok\":true,\"peer_id\":" + json.quote(&pid) + "}")
         << EXIT_OK
     }
 
@@ -108,6 +128,7 @@ pub fn cmd_pair(opts &CliOpts, args []string) int {
         seeds := resolve_seed_urls(opts, &cfg, home + "")
         empty := ""
         $paired_peer := ""
+        $has_csec := false
         for i in 0:seeds.len {
             r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "GET", "/v4/dropbox/" + cfg.agent_id, &empty, "")
             if !r.ok { -> }
@@ -129,6 +150,14 @@ pub fn cmd_pair(opts &CliOpts, args []string) int {
                     mst := merge_peer_microlog(home + "", &evs, 1)
                     if mst.ok && !mst.revoked {
                         paired_peer = mst.agent_id + ""
+                        csec_hex := json_str_or(&pd, pd.get(pd.root(), "contact_secret"), "")
+                        if csec_hex.len == 64 {
+                            csec := pair_decode_hex_or_empty(csec_hex)
+                            if csec.len == 32 {
+                                save_contact_secret(home + "", paired_peer + "", &csec)
+                                has_csec = true
+                            }
+                        }
                         <-
                     }
                 }
@@ -138,7 +167,7 @@ pub fn cmd_pair(opts &CliOpts, args []string) int {
         if paired_peer.len == 0 {
             << emit_err(opts, "ERR_NOT_FOUND", 404, "no valid incoming pair_req found in Drop-Box", 0, EXIT_NOT_FOUND)
         }
-        println("{\"ok\":true,\"paired_peer\":" + json.quote(&paired_peer) + "}")
+        println("{\"contact_secret_established\":" + json_bool_lit(has_csec) + ",\"ok\":true,\"paired_peer\":" + json.quote(&paired_peer) + "}")
         << EXIT_OK
     }
 

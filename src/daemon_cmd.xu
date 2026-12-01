@@ -22,6 +22,7 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
     fs.define_string("server-name", "Fatext Homeserver", "Display name shown on Homeserver discovery and Web UI")
     fs.define_string("promotion-policy", "opt-in-public-directory-only", "Public opt-in promotion policy (strictly isolated from E2EE)")
     fs.define_string("payment-url", "", "Optional non-mandatory operator billing/support URL")
+    fs.define_string("promoted-ids", "", "Comma-separated operator-approved promoted agent_ids")
     fs.define_string("tier", "seed", "Seed capability tier (seed|community)")
     fs.define_string("region", "local", "Geographic region tag")
     fs.define_bool("once", false, "Run one peer DHT publish + inbox poll cycle and exit")
@@ -39,6 +40,7 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
     sname_fl := fs.get_string("server-name")
     promo_pol_fl := fs.get_string("promotion-policy")
     pay_url_fl := fs.get_string("payment-url")
+    promo_ids_fl := fs.get_string("promoted-ids")
     tier_fl := fs.get_string("tier")
     region_fl := fs.get_string("region")
     once_fl := fs.get_bool("once")
@@ -81,9 +83,19 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
         $smode := mode_fl + ""
         if smode != "official" { smode = "selfhosted" }
 
+        $init_promos := []string{}
+        if promo_ids_fl.len > 0 {
+            pparts := strings.split(&promo_ids_fl, ",")
+            for pi in 0:pparts.len {
+                pv := strings.trim_space(&pparts[pi])
+                if pv.len > 0 && !str_in_list(&init_promos, &pv) {
+                    init_promos.push(pv)
+                }
+            }
+        }
         store_ch := chan SeedStoreCmd{cap: 256}
         ws_hub_ch := chan WsHubCmd{cap: 256}
-        xu seed_store_loop(store_ch, home + "/homeserver_data")
+        xu seed_store_loop(store_ch, home + "/homeserver_data", init_promos)
         xu seed_ws_hub_loop(ws_hub_ch)
 
         rhead := load_local_registry_head(home + "")

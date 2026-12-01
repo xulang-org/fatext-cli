@@ -45,7 +45,7 @@ def http_req(url, method="GET", data=None, headers=None):
         return e.code, dict(e.headers), e.read().decode("utf-8", errors="replace")
 
 
-def start_homeserver(home, port, mode="selfhosted", server_name="Homeserver", min_pow=10, allow_local=True, opk_limit=8):
+def start_homeserver(home, port, mode="selfhosted", server_name="Homeserver", min_pow=10, allow_local=True, opk_limit=8, promoted_ids=None):
     addr = f"127.0.0.1:{port}"
     url = f"{HTTP_PREF}{addr}"
     cmd = [
@@ -57,6 +57,8 @@ def start_homeserver(home, port, mode="selfhosted", server_name="Homeserver", mi
         "--min-pow-bits", str(min_pow),
         "--opk-claim-limit", str(opk_limit),
     ]
+    if promoted_ids:
+        cmd += ["--promoted-ids", ",".join(promoted_ids)]
     if allow_local:
         cmd.append("--allow-local-fed")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -135,14 +137,28 @@ def main():
         s_a3 = must_ok(["send", alice["agent_id"], "--text", "opk-3-fallback"], home=h_bob, seeds=[u_off])
         assert s_a3["forward_secret_opk"] is False
 
-        # Test SSRF block via onion on hardened server (no --allow-local-fed)
+        # Test SSRF block via onion on hardened server (no --allow-local-fed) & invalid onion decapsulation
         st_h_a = must_ok(["relay", "verify", "--url", u_hard], home=h_bob)
         assert st_h_a["ok"] is True
         onion_ssrf = run_cli(["send", alice["agent_id"], "--text", "ssrf-attempt", "--blind-quota", "--onion-via", u_hard, "--ring", f"{st_h_a['pk_id']},{alice['pk_id']}"], home=h_bob, seeds=[u_off])
         assert onion_ssrf.returncode != 0, "Expected hardened onion SSRF to 127.0.0.1 to fail"
-        print("  -> [2] PASS (SSRF block, min_pow_bits=22, OPK auth 401 & quota cap)")
+        st_bad_on, _, _ = http_req(f"{u_off}/v4/onion", method="POST", data="{}")
+        assert st_bad_on == 400
+        # Test unauthenticated S2S forged origin rejection
+        st_s2s_forged, _, _ = http_req(f"{u_self}/v4/federation/dm", method="POST", data="{}", headers={"X-Fed-Origin-Server": u_off, "X-Fed-Origin-Id": alice["agent_id"]})
+        assert st_s2s_forged == 401
+        print("  -> [2] PASS (SSRF block, min_pow_bits=22, OPK auth 401 & quota cap, forged S2S 401)")
 
-        print("[3] Testing Human Multi-Device authorization, Scoped AI Agent delegation & double-revoke CRDT...")
+        print("[3] Testing Human Multi-Device authorization, Scoped AI Agent server/local enforcement & double-revoke CRDT...")
+        # Fresh user Eve with NO prior dht publish must still succeed on device authorize -> revoke
+        h_eve = os.path.join(tmp, "eve")
+        must_ok(["init", "--pow-bits", "10", "--kind", "human", "--name", "Eve", "--homeserver", u_off], home=h_eve, seeds=[u_off])
+        eve_dev_home = os.path.join(tmp, "eve_phone")
+        eve_dres = must_ok(["device", "authorize", "--label", "phone", "--device-home", eve_dev_home], home=h_eve, seeds=[u_off])
+        assert eve_dres["device_id"].startswith("dev_") and eve_dres["published_seeds"] == 1
+        eve_drev = must_ok(["device", "revoke", eve_dres["device_id"]], home=h_eve, seeds=[u_off])
+        assert eve_drev["revoked"] is True
+
         h_dev = os.path.join(tmp, "alice_laptop")
         dres = must_ok(["device", "authorize", "--label", "laptop", "--device-home", h_dev], home=h_alice, seeds=[u_off])
         assert dres["device_id"].startswith("dev_") and dres["published_seeds"] == 1
@@ -164,6 +180,21 @@ def main():
         assert vdel["ok"] is True and vdel["owner_id"] == alice["agent_id"]
         room_denied = run_cli(["room", "create"], home=h_bot, seeds=[u_off])
         assert room_denied.returncode == 3 and "ERR_SCOPE_DENIED" in room_denied.stdout
+
+        # Rogue compromised agent deleting local agent_delegation.json fails closed locally,
+        # AND spoofing config.json as actor_kind="human" is STILL rejected server-side by u_off!
+        h_bot_rogue = os.path.join(tmp, "alice_bot_rogue")
+        shutil.copytree(h_bot, h_bot_rogue)
+        os.remove(os.path.join(h_bot_rogue, "agent_delegation.json"))
+        local_fail_closed = run_cli(["post", "federation", "--text", "no-del-file"], home=h_bot_rogue, seeds=[u_off])
+        assert local_fail_closed.returncode == 3 and "ERR_SCOPE_DENIED" in local_fail_closed.stdout
+        rcfg_p = os.path.join(h_bot_rogue, "config.json")
+        rcfg = json.loads(open(rcfg_p).read())
+        rcfg["actor_kind"] = "human"
+        rcfg["managed_by"] = ""
+        open(rcfg_p, "w").write(json.dumps(rcfg))
+        srv_scope_deny = run_cli(["room", "create", "--host-server", u_off], home=h_bot_rogue, seeds=[u_off])
+        assert srv_scope_deny.returncode != 0, "Expected server-side delegation enforcement to reject rogue agent"
 
         # Double-revoke commutativity check
         h_rk1 = os.path.join(tmp, "rev_test_1")
@@ -192,10 +223,23 @@ def main():
         print("[4] Testing Cross-Server S2S E2EE DM, Pairwise Contact-Secret Mailbox, Trust Tiers & Opt-In Promoted Directory...")
         must_ok(["profile", "set", "--name", "Alice", "--bio", "Human user", "--tags", "dev,human", "--discoverable"], home=h_alice, seeds=[u_off])
         must_ok(["profile", "set", "--name", "Bob", "--bio", "Self-hoster", "--tags", "selfhost", "--discoverable"], home=h_bob, seeds=[u_self])
-        # Promoted listing test
+        # Promoted listing test: ungranted --promoted must be rejected; grant via --promoted-ids enables it
         h_promo = os.path.join(tmp, "promo_shop")
-        must_ok(["init", "--pow-bits", "10", "--kind", "human", "--name", "Acme AI Shop", "--homeserver", u_off], home=h_promo, seeds=[u_off])
-        must_ok(["profile", "set", "--name", "Acme AI Shop", "--tags", "shop", "--discoverable", "--promoted", "--promo-label", "Sponsored"], home=h_promo, seeds=[u_off])
+        promo = must_ok(["init", "--pow-bits", "10", "--kind", "human", "--name", "Acme AI Shop", "--homeserver", u_off], home=h_promo, seeds=[u_off])
+        unauth_adm, _, _ = http_req(f"{u_off}/v4/admin/promote", method="POST", data=json.dumps({"agent_id": promo["agent_id"], "promoted": True}))
+        assert unauth_adm == 401
+        unauth_pr = must_ok(["profile", "set", "--name", "Acme AI Shop", "--tags", "shop", "--discoverable", "--promoted", "--promo-label", "Sponsored"], home=h_promo, seeds=[u_off])
+        assert unauth_pr["published_seeds"] == 0, "Expected unauthorized --promoted profile to be rejected by Homeserver"
+        unauth_post = run_cli(["post", "federation", "--text", "unauthorized promo", "--promoted"], home=h_promo, seeds=[u_off])
+        assert unauth_post.returncode != 0, "Expected unauthorized --promoted post to be rejected"
+
+        p_off.terminate()
+        p_off.wait(timeout=5)
+        procs.remove(p_off)
+        p_off, u_off = start_homeserver(h_off, 19641, mode="official", server_name="Fatext Official", min_pow=10, allow_local=True, opk_limit=2, promoted_ids=[promo["agent_id"]])
+        procs.append(p_off)
+        auth_pr = must_ok(["profile", "set", "--name", "Acme AI Shop", "--tags", "shop", "--discoverable", "--promoted", "--promo-label", "Sponsored"], home=h_promo, seeds=[u_off])
+        assert auth_pr["published_seeds"] == 1
 
         dir_all = must_ok(["profile", "directory"], home=h_alice, seeds=[u_off])
         assert any(x["agent_id"] == bot["worker_id"] and x["actor_kind"] == "agent" for x in dir_all["items"])
@@ -234,7 +278,7 @@ def main():
         assert tiers["external-untrusted-prompt"] == ("external", True)
 
         # Post public topic message (for restart persistence & feed test)
-        must_ok(["post", "federation", "--text", "hello-fed-world"], home=h_bob, seeds=[u_self])
+        must_ok(["post", "federation", "--text", "hello-fed-world"], home=h_bob, seeds=[u_self, u_off])
         print("  -> [4] PASS (Cross-server S2S DM, contact_secret mbx_, trust_tier, promoted directory separation)")
 
         print("[5] Testing Cross-Server Serialized PQ-TreeKEM Room & Homeserver Restart Persistence...")
@@ -267,18 +311,39 @@ def main():
         fed_feed = must_ok(["feed", "federation"], home=h_bob, seeds=[u_self2])
         assert any(it["text"] == "hello-fed-world" for it in fed_feed["items"])
 
-        # MCP directory search & inbox tools
+        # Onion-routed OPK claim + blind mailbox delivery across servers (exit u_off never sees Alice's direct IP on /claim or /dropbox)
+        must_ok(["dht", "publish"], home=h_alice, seeds=[u_off])
+        must_ok(["dht", "publish"], home=h_bob, seeds=[u_self])
+        onion_mbx = must_ok(
+            ["send", alice["agent_id"], "--text", "onion-opk-blind-dm", "--blind-mailbox", "--onion-via", u_self],
+            home=h_bob,
+            seeds=[u_off],
+        )
+        assert onion_mbx["onion_routed"] is True and onion_mbx["forward_secret_opk"] is True and onion_mbx["mailbox_id"].startswith("mbx_")
+
+        # MCP directory search, feed_read (signature-verified + untrusted_content), profile_get & send_dm (no stdout frame leak!)
         mcp_in = "\n".join([
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
             json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fatext_directory_search", "arguments": {"kind": "agent"}}}),
             json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fatext_feed_read", "arguments": {"topic": "federation"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "fatext_profile_get", "arguments": {"agent_id": alice["agent_id"], "homeserver": u_off}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "fatext_send_dm", "arguments": {"peer_id": alice["agent_id"], "text": "mcp-clean-dm"}}}),
         ]) + "\n"
         mcp_res = run_cli(["mcp"], home=h_bob, seeds=[u_off], stdin_data=mcp_in)
         assert mcp_res.returncode == 0
-        mlines = [json.loads(x) for x in mcp_res.stdout.strip().splitlines() if x.strip()]
+        raw_lines = [ln for ln in mcp_res.stdout.strip().splitlines() if ln.strip()]
+        assert len(raw_lines) == 5, f"Expected 5 clean JSON-RPC lines without stdout pollution, got {len(raw_lines)}: {raw_lines}"
+        mlines = [json.loads(x) for x in raw_lines]
+        assert all(m.get("jsonrpc") == "2.0" for m in mlines)
         dir_mcp = json.loads(mlines[1]["result"]["content"][0]["text"])
-        assert any(x["agent_id"] == bot["worker_id"] for x in dir_mcp["items"])
-        print("  -> [5] PASS (Cross-server room, full restart persistence, MCP social tools)")
+        assert dir_mcp["verified"] is True and any(x["agent_id"] == bot["worker_id"] and x["untrusted_content"] is True for x in dir_mcp["items"])
+        feed_mcp = json.loads(mlines[2]["result"]["content"][0]["text"])
+        assert feed_mcp["verified"] is True and any(it["text"] == "hello-fed-world" and it["untrusted_content"] is True for it in feed_mcp["items"])
+        prof_mcp = json.loads(mlines[3]["result"]["content"][0]["text"])
+        assert prof_mcp["verified"] is True and prof_mcp["profile"]["display_name"] == "Alice"
+        dm_mcp = json.loads(mlines[4]["result"]["content"][0]["text"])
+        assert dm_mcp["ok"] is True and dm_mcp["to"] == alice["agent_id"]
+        print("  -> [5] PASS (Cross-server room, full restart persistence, onion OPK blind DM, hardened MCP tools)")
 
         print("\nALL FATEXT v4.1 FEDERATED HOMESERVER & HARDENING E2E GATES PASSED!")
     finally:

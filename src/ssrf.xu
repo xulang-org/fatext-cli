@@ -19,6 +19,16 @@ fn ssrf_strip_host_port(host_port &string) string {
     << s
 }
 
+pub struct SsrfCheckRes {
+    pub ok bool
+    pub resolved_ip string
+    pub err_msg string
+}
+
+fn ssrf_fail(msg string) SsrfCheckRes {
+    << SsrfCheckRes{ok: false, resolved_ip: "", err_msg: msg}
+}
+
 pub fn is_ssrf_safe_ip_bytes(ip &string, allow_local bool) bool {
     if ip.len == 0 { << false }
     if net.ip_is_link_local_unicast(ip) || net.ip_is_multicast(ip) || net.ip_is_unspecified(ip) {
@@ -30,47 +40,57 @@ pub fn is_ssrf_safe_ip_bytes(ip &string, allow_local bool) bool {
     << cli_is_public_ip_bytes(ip)
 }
 
-pub fn is_ssrf_safe_url(raw_url &string, allow_local bool) bool {
+pub fn resolve_ssrf_safe_url(raw_url &string, allow_local bool) SsrfCheckRes {
     s := strings.trim_space(raw_url)
-    if s.len == 0 || s.len > 2048 { << false }
+    if s.len == 0 || s.len > 2048 { << ssrf_fail("empty or oversized url") }
+    for i in 0:s.len {
+        b := s[i] & 255
+        if b < 33 || b == 127 { << ssrf_fail("control or whitespace char in url") }
+    }
     $u := url.new_url()
     u.parse(s + "") >>> (err) {
-        _ := err
-        << false
+        << ssrf_fail("invalid url: " + err.msg())
     }
     sc := strings.to_lower(&u.scheme())
     if sc != "http" && sc != "https" {
-        << false
+        << ssrf_fail("unsupported scheme")
     }
     if u.username().len > 0 || u.has_password() || strings.contains(raw_url, "@") {
-        << false
+        << ssrf_fail("userinfo forbidden in url")
     }
     raw_host := u.host()
-    if raw_host.len == 0 { << false }
+    if raw_host.len == 0 { << ssrf_fail("missing host") }
     host_only := strings.to_lower(&ssrf_strip_host_port(&raw_host))
-    if host_only.len == 0 { << false }
+    if host_only.len == 0 { << ssrf_fail("missing host") }
     if cli_host_has_numeric_ip_obfuscation(&host_only) {
-        << false
+        << ssrf_fail("numeric ip obfuscation forbidden")
     }
     if host_only == "localhost" || strings.has_suffix(&host_only, ".localhost") {
-        << allow_local
+        if !allow_local { << ssrf_fail("localhost blocked") }
+        << SsrfCheckRes{ok: true, resolved_ip: "127.0.0.1", err_msg: ""}
     }
     if host_only == "metadata.google.internal" || strings.has_suffix(&host_only, ".internal") || strings.has_suffix(&host_only, ".local") {
-        << false
+        << ssrf_fail("internal domain blocked")
     }
     ip := net.parse_ip(&host_only)
     if ip.len > 0 {
-        << is_ssrf_safe_ip_bytes(&ip, allow_local)
+        if !is_ssrf_safe_ip_bytes(&ip, allow_local) {
+            << ssrf_fail("non-public literal ip blocked")
+        }
+        << SsrfCheckRes{ok: true, resolved_ip: net.ip_string(&ip), err_msg: ""}
     }
     ips := net.lookup_ip(host_only + "") >>> (err) {
-        _ := err
-        << false
+        << ssrf_fail("dns lookup failed: " + err.msg())
     }
-    if ips.len == 0 { << false }
+    if ips.len == 0 { << ssrf_fail("dns returned no ips") }
     for i in 0:ips.len {
         if !is_ssrf_safe_ip_bytes(&ips[i], allow_local) {
-            << false
+            << ssrf_fail("dns resolved to non-public ip")
         }
     }
-    << true
+    << SsrfCheckRes{ok: true, resolved_ip: net.ip_string(&ips[0]), err_msg: ""}
+}
+
+pub fn is_ssrf_safe_url(raw_url &string, allow_local bool) bool {
+    << resolve_ssrf_safe_url(raw_url, allow_local).ok
 }

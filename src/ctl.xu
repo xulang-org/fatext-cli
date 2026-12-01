@@ -194,7 +194,16 @@ pub fn verify_agent_delegation_json(raw &string, min_pow_bits int) DelegationVer
 
 pub fn check_local_agent_scope(home string, required_scope string) bool {
     raw := strings.trim_space(&read_file_or_empty(home + "/agent_delegation.json"))
-    if raw.len == 0 { << true }
+    if raw.len == 0 {
+        cfg := load_config(home + "") >>> (err) {
+            _ := err
+            << false
+        }
+        if cfg.actor_kind == "agent" || cfg.managed_by.len > 0 {
+            << false
+        }
+        << true
+    }
     dr := verify_agent_delegation_json(&raw, 1)
     if !dr.ok { << false }
     if str_in_list(&dr.scopes, &required_scope) { << true }
@@ -475,6 +484,11 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             empty_u := []string{}
             w_mlog := load_self_microlog(whome + "")
             _ := dht_publish_self_reach(opts, whome + "", &w_cfg, &w_mlog, &w_dk.sk_id_bytes, &empty_u)
+            mb64_c := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&ctrl_mlog.events) + "}")
+            xhdr_c := "X-Microlog-B64: " + mb64_c + "\r\n"
+            for wi in 0:w_seeds.len {
+                _ := http_call_v4(w_seeds[wi] + "", opts.timeout_sec, ctrl_cfg.agent_id + "", ctrl_dk.sk_id_b64 + "", "POST", "/v4/delegations/" + worker_id, &del_body, xhdr_c + "")
+            }
             if pub_del_fl {
                 def_tags := ["ai-agent"]
                 _ := publish_profile_to_seeds(opts, whome + "", &w_cfg, &w_mlog, &w_dk, &def_tags, true, false, "")

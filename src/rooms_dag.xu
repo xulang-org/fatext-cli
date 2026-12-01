@@ -162,9 +162,6 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
             prev_node_secrets_b64: []string{},
             head_hashes: []string{}
         }
-        _ := save_room_state(home + "", &rs) >>> (err) {
-            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
-        }
         if !opts.offline && host_srv.len > 0 {
             u_init := "{\"admins\":" + format_str_array_json(&rs.admins) +
                 ",\"creator_id\":" + json.quote(&cfg.agent_id) +
@@ -184,7 +181,13 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
                 ",\"room_id\":" + json.quote(&rid) +
                 ",\"sig\":" + json.quote(&sig_i) +
                 ",\"type\":\"init\",\"v\":4}"
-            _ := http_call_anon(host_srv + "", opts.timeout_sec, "POST", "/v4/rooms/" + rid, &init_ev, "")
+            ir := http_call_anon(host_srv + "", opts.timeout_sec, "POST", "/v4/rooms/" + rid, &init_ev, "")
+            if !ir.ok && ir.status == 403 {
+                << emit_err(opts, "ERR_SCOPE_DENIED", 403, "host server rejected room creation", 0, EXIT_AUTH)
+            }
+        }
+        _ := save_room_state(home + "", &rs) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
         }
         println("{\"admins\":" + format_str_array_json(&rs.admins) + ",\"epoch\":1,\"host_server\":" + json.quote(&host_srv) + ",\"ok\":true,\"room_id\":" + json.quote(&rid) + "}")
         << EXIT_OK

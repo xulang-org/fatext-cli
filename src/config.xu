@@ -79,17 +79,20 @@ pub fn join_ref(items &[]string, sep string) string {
     << strings.join(cp, sep)
 }
 
+pub fn format_err_json(code string, status int, msg string, retry_after int) string {
+    $j := "{\"ok\":false,\"code\":" + json.quote(&code) + ",\"error\":" + json.quote(&msg)
+    if status > 0 {
+        j = j + ",\"status\":" + strconv.itoa(status)
+    }
+    if retry_after > 0 {
+        j = j + ",\"retry_after\":" + strconv.itoa(retry_after)
+    }
+    << j + "}"
+}
+
 pub fn emit_err(opts &CliOpts, code string, status int, msg string, retry_after int, exit_code int) int {
     if opts.json_mode {
-        $j := "{\"ok\":false,\"code\":" + json.quote(&code) + ",\"error\":" + json.quote(&msg)
-        if status > 0 {
-            j = j + ",\"status\":" + strconv.itoa(status)
-        }
-        if retry_after > 0 {
-            j = j + ",\"retry_after\":" + strconv.itoa(retry_after)
-        }
-        j = j + "}"
-        println(j)
+        println(format_err_json(code, status, msg, retry_after))
     } else {
         eprintln("error [" + code + "]: " + msg)
     }

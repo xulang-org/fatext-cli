@@ -79,8 +79,74 @@ fn tls_deadline_q(c $&tls.Conn, dl int) {
     }
 }
 
-pub fn http_call_raw(
+fn http_has_crlf_or_ctl(s &string) bool {
+    for i in 0:s.len {
+        b := s[i] & 255
+        if b < 32 || b == 127 { << true }
+    }
+    << false
+}
+
+fn http_header_name_valid(name &string) bool {
+    if name.len == 0 { << false }
+    for i in 0:name.len {
+        b := name[i] & 255
+        is_al := (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        if !is_al { << false }
+    }
+    << true
+}
+
+fn http_headers_are_safe(hdrs &string) bool {
+    if hdrs.len == 0 { << true }
+    if strings.contains(hdrs, "\r\n\r\n") { << false }
+    lines := strings.split(hdrs, "\n")
+    for i in 0:lines.len {
+        $ln := lines[i] + ""
+        if strings.has_suffix(&ln, "\r") {
+            ln = ln[0:(ln.len - 1)]
+        }
+        if strings.contains(&ln, "\r") { << false }
+        if http_has_crlf_or_ctl(&ln) { << false }
+        if ln.len == 0 { -> }
+        col := strings.index_of(&ln, ":")
+        if col <= 0 { << false }
+        hname := ln[0:col]
+        if !http_header_name_valid(&hname) { << false }
+    }
+    << true
+}
+
+fn http_extract_port(host &string, is_tls bool) string {
+    $port := "80"
+    if is_tls { port = "443" }
+    if strings.has_prefix(host, "[") {
+        rb := strings.index_of(host, "]")
+        if rb > 0 && rb + 2 < host.len && (host[rb + 1] & 255) == 58 {
+            p := host[(rb + 2):host.len]
+            if p.len > 0 { << p }
+        }
+        << port
+    }
+    col := strings.last_index(host, ":")
+    if col > 0 && strings.index_of(host, ":") == col && col + 1 < host.len {
+        << host[(col + 1):host.len]
+    }
+    << port
+}
+
+fn http_pinned_dial_addr(host string, pinned_ip string, is_tls bool) string {
+    port := http_extract_port(&host, is_tls)
+    $ip_part := pinned_ip + ""
+    if strings.contains(&ip_part, ":") && !strings.has_prefix(&ip_part, "[") {
+        ip_part = "[" + ip_part + "]"
+    }
+    << ip_part + ":" + port
+}
+
+pub fn http_call_pinned(
     base_url string,
+    pinned_ip string,
     timeout_sec int,
     method string,
     path_and_query string,
@@ -89,6 +155,15 @@ pub fn http_call_raw(
 ) HttpResp {
     clean_base := strings.trim_right(&strings.trim_space(&base_url), "/")
     if clean_base.len == 0 { << http_fail("empty base url") }
+    if http_has_crlf_or_ctl(&method) || strings.contains(&method, " ") {
+        << http_fail("invalid http method")
+    }
+    if http_has_crlf_or_ctl(&path_and_query) || strings.contains(&path_and_query, " ") {
+        << http_fail("invalid request path")
+    }
+    if !http_headers_are_safe(&extra_hdrs) {
+        << http_fail("unsafe http headers")
+    }
     $u := url.new_url()
     u.parse(clean_base + "") >>> (err) { << http_fail("invalid url: " + err.msg()) }
     sc := strings.to_lower(&u.scheme())
@@ -97,8 +172,13 @@ pub fn http_call_raw(
     }
     is_tls := (sc == "https")
     host := u.host()
-    if host.len == 0 { << http_fail("empty url host") }
-    addr := relay_dial_port_addr(host + "", is_tls)
+    if host.len == 0 || http_has_crlf_or_ctl(&host) || strings.contains(&host, " ") {
+        << http_fail("invalid url host")
+    }
+    $addr := relay_dial_port_addr(host + "", is_tls)
+    if pinned_ip.len > 0 {
+        addr = http_pinned_dial_addr(host + "", pinned_ip + "", is_tls)
+    }
     sni := relay_strip_port(host + "")
 
     $pq := path_and_query + ""
@@ -187,6 +267,17 @@ pub fn http_call_raw(
         resp_body = http_decode_chunked(&resp_body)
     }
     << HttpResp{ok: code >= 200 && code < 300, status: code, body: resp_body, err_msg: ""}
+}
+
+pub fn http_call_raw(
+    base_url string,
+    timeout_sec int,
+    method string,
+    path_and_query string,
+    body &string,
+    extra_hdrs string
+) HttpResp {
+    << http_call_pinned(base_url, "", timeout_sec, method, path_and_query, body, extra_hdrs)
 }
 
 pub fn http_call_anon(base_url string, timeout_sec int, method string, path_and_query string, body &string, extra_hdrs string) HttpResp {

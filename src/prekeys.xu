@@ -167,7 +167,8 @@ pub fn claim_remote_peer_opk(
     self_pk_b64 string,
     self_mlog_events &[]string,
     use_blind bool,
-    ring_csv string
+    ring_csv string,
+    onion_via string
 ) ClaimedOpk {
     fail_opk := ClaimedOpk{ok: false, opk_id: "", ek_kem_b64: "", kv: 0}
     pk_raw := base64.decode_string(target_pk_b64 + "") >>> (err) { << fail_opk }
@@ -177,14 +178,18 @@ pub fn claim_remote_peer_opk(
     for i in 0:seeds.len {
         su := seeds[i] + ""
         $r := HttpResp{ok: false, status: 0, body: "", err_msg: ""}
-        if use_blind {
+        if use_blind || onion_via.len > 0 {
             $rid := ""
             live := verify_live_relay_handshake(su + "", "", "", timeout_sec)
             if live.ok { rid = live.relay_id + "" }
             if rid.len > 0 {
                 qhdr := build_blind_quota_headers(su + "", timeout_sec, home + "", sk_id_b64 + "", self_pk_b64 + "", self_mlog_events, rid, 600, -1, ring_csv + "", &empty)
                 if qhdr.len > 0 {
-                    r = http_call_anon(su + "", timeout_sec, "POST", "/v4/prekeys/" + target_id + "/claim", &empty, qhdr)
+                    if onion_via.len > 0 {
+                        r = send_via_kem_onion_hop(onion_via + "", timeout_sec, su + "", "/v4/prekeys/" + target_id + "/claim", qhdr, &empty)
+                    } else {
+                        r = http_call_anon(su + "", timeout_sec, "POST", "/v4/prekeys/" + target_id + "/claim", &empty, qhdr)
+                    }
                 }
             }
         } else {
@@ -192,8 +197,17 @@ pub fn claim_remote_peer_opk(
         }
         if !r.ok { -> }
         doc := json.parse(&r.body)
-        if !doc.ok() || !doc.is_dict(doc.root()) || !doc.has(doc.root(), "opk") { -> }
-        on := doc.get(doc.root(), "opk")
+        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
+        $on := -1
+        if doc.has(doc.root(), "opk") {
+            on = doc.get(doc.root(), "opk")
+        } else if doc.has(doc.root(), "body") {
+            bn := doc.get(doc.root(), "body")
+            if doc.is_dict(bn) && doc.has(bn, "opk") {
+                on = doc.get(bn, "opk")
+            }
+        }
+        if on < 0 || !doc.valid_node(on) { -> }
         oid := json_str_or(&doc, doc.get(on, "opk_id"), "")
         ek_b64 := json_str_or(&doc, doc.get(on, "ek_kem"), "")
         kv := json_int_or(&doc, doc.get(on, "kv"), 1)

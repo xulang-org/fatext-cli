@@ -81,6 +81,12 @@ pub fn verify_device_cert_json(raw &string, min_pow_bits int) DeviceVerifyRes {
     if !is_valid_self_agent_id(&owner_id) || !strings.has_prefix(&did, "dev_") || did.len != 20 {
         << dev_fail("ERR_DEVICE_ID", "invalid owner_id or device_id")
     }
+    did_dig := sha3.sum256_bytes("fatext-v4-device-id\n" + dpk)
+    did_sub := did_dig[0:10]
+    exp_did := "dev_" + crockford_encode_20(&did_sub)[0:16]
+    if did != exp_did {
+        << dev_fail("ERR_DEVICE_ID", "device_id hash does not bind to device_pk")
+    }
     now := time.now_time().unix()
     if exp <= iss || exp < now {
         << dev_fail("ERR_DEVICE_EXPIRED", "device_cert is expired or invalid timestamp")

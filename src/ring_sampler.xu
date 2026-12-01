@@ -1,0 +1,280 @@
+@main
+
+#crypto/rand
+#crypto/ristretto255
+#encoding/base64
+#encoding/json
+#flag
+#os
+#strconv
+#strings
+
+pub fn is_valid_ristretto_pk_b64(pk_b64 &string) bool {
+    raw := base64.decode_string(pk_b64 + "") >>> (err) { << false }
+    if raw.len != 32 { << false }
+    pt := ristretto255.decode_element(&raw) >>> (err) { << false }
+    << !pt.equal(&ristretto255.identity())
+}
+
+pub fn sort_unique_pks_b64(pks &[]string) []string {
+    $uniq := []string{}
+    for i in 0:pks.len {
+        s := strings.trim_space(&pks[i])
+        if !is_valid_ristretto_pk_b64(&s) { -> }
+        if !str_in_list(&uniq, &s) {
+            uniq.push(s)
+        }
+    }
+    // Insertion sort in canonical Base64/byte order
+    for i in 1:uniq.len {
+        cur := uniq[i] + ""
+        $j := i - 1
+        while j >= 0 && strings.compare(&uniq[j], &cur) > 0 {
+            uniq[j + 1] = uniq[j] + ""
+            j = j - 1
+        }
+        uniq[j + 1] = cur
+    }
+    << uniq
+}
+
+pub fn collect_verified_decoy_pks(home string, min_pow_bits int) []string {
+    $pool := []string{}
+    rels := load_active_relays(home + "")
+    for i in 0:rels.len {
+        if rels[i].pow_bits >= min_pow_bits && is_valid_ristretto_pk_b64(&rels[i].pk_id_b64) {
+            if !str_in_list(&pool, &rels[i].pk_id_b64) {
+                pool.push(rels[i].pk_id_b64 + "")
+            }
+        }
+    }
+    ents := os.entries(home + "/peers") >>> (err) { << pool }
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        if ents[i].is_dir || !strings.has_suffix(&nm, ".json") || strings.has_suffix(&nm, ".equivocation.json") { -> }
+        aid := nm[0:(nm.len - 5)]
+        st := load_peer_state(home + "", aid)
+        if st.ok && !st.revoked && !st.frozen_equivocation && st.pow_bits >= min_pow_bits {
+            if !str_in_list(&pool, &st.pk_id_b64) {
+                pool.push(st.pk_id_b64 + "")
+            }
+        }
+    }
+    << pool
+}
+
+pub fn sample_decoy_ring_b64(home string, self_pk_b64 string, target_n int, min_pow_bits int) []string {
+    $n := target_n
+    if n < 2 { n = 2 }
+    if n > 256 { n = 256 }
+    pool := collect_verified_decoy_pks(home + "", min_pow_bits)
+    $cands := []string{}
+    for i in 0:pool.len {
+        if pool[i] != self_pk_b64 {
+            cands.push(pool[i] + "")
+        }
+    }
+    // CSPRNG Fisher-Yates shuffle on cands
+    if cands.len > 1 {
+        rnd := rand.read(cands.len * 2) >>> (err) { << sort_unique_pks_b64(&[self_pk_b64]) }
+        $ri := cands.len - 1
+        while ri > 0 {
+            rv := ((rnd[ri * 2] & 255) << 8) | (rnd[ri * 2 + 1] & 255)
+            $mod_n := ri + 1
+            if mod_n < 1 { mod_n = 1 }
+            pick := rv % mod_n
+            tmp := cands[ri] + ""
+            cands[ri] = cands[pick] + ""
+            cands[pick] = tmp
+            ri = ri - 1
+        }
+    }
+    $chosen := [self_pk_b64 + ""]
+    for i in 0:cands.len {
+        if chosen.len >= n { <- }
+        chosen.push(cands[i] + "")
+    }
+    << sort_unique_pks_b64(&chosen)
+}
+
+pub fn admit_self_to_seed_ring_pools(seeds &[]string, timeout_sec int, self_mlog_events &[]string) {
+    if self_mlog_events.len == 0 { << }
+    body := "{\"microlog\":" + format_events_json_array(self_mlog_events) + ",\"v\":4}"
+    for i in 0:seeds.len {
+        _ := http_call_anon(seeds[i] + "", timeout_sec, "POST", "/v4/ring-pool/admit", &body, "")
+    }
+}
+
+pub fn sample_seed_canonical_ring_b64(
+    seeds &[]string,
+    timeout_sec int,
+    home string,
+    self_pk_b64 string,
+    self_mlog_events &[]string,
+    target_n int
+) []string {
+    $n := target_n
+    if n < 2 { n = 2 }
+    if n > 256 { n = 256 }
+    if seeds.len == 0 {
+        << sample_decoy_ring_b64(home + "", self_pk_b64 + "", n, 1)
+    }
+    admit_self_to_seed_ring_pools(seeds, timeout_sec, self_mlog_events)
+    empty := ""
+    r := http_call_anon(seeds[0] + "", timeout_sec, "GET", "/v4/ring-pool", &empty, "")
+    if !r.ok {
+        << sample_decoy_ring_b64(home + "", self_pk_b64 + "", n, 1)
+    }
+    doc := json.parse(&r.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << sample_decoy_ring_b64(home + "", self_pk_b64 + "", n, 1)
+    }
+    pool := json_str_list(&doc, doc.get(doc.root(), "pks"))
+    $cands := []string{}
+    for i in 0:pool.len {
+        if pool[i] != self_pk_b64 && is_valid_ristretto_pk_b64(&pool[i]) {
+            cands.push(pool[i] + "")
+        }
+    }
+    if cands.len > 1 {
+        rnd := rand.read(cands.len * 2) >>> (err) { << sort_unique_pks_b64(&[self_pk_b64]) }
+        $ri := cands.len - 1
+        while ri > 0 {
+            rv := ((rnd[ri * 2] & 255) << 8) | (rnd[ri * 2 + 1] & 255)
+            $mod_n := ri + 1
+            if mod_n < 1 { mod_n = 1 }
+            pick := rv % mod_n
+            tmp := cands[ri] + ""
+            cands[ri] = cands[pick] + ""
+            cands[pick] = tmp
+            ri = ri - 1
+        }
+    }
+    $chosen := [self_pk_b64 + ""]
+    for i in 0:cands.len {
+        if chosen.len >= n { <- }
+        chosen.push(cands[i] + "")
+    }
+    << sort_unique_pks_b64(&chosen)
+}
+
+pub fn scope_relay_quota(relay_id string, ts int, window_sec int) string {
+    $w := window_sec
+    if w <= 0 { w = 600 }
+    << "fatext-relay-quota-v4\n" + relay_id + "\n" + strconv.itoa(ts / w)
+}
+
+pub fn scope_room_anon(room_id string, epoch int, rate_slot string) string {
+    << "fatext-room-v4\n" + room_id + "\n" + strconv.itoa(epoch) + "\n" + rate_slot
+}
+
+pub fn scope_topic_action(target_id string) string {
+    << "fatext-topic-act-v4\n" + target_id
+}
+
+pub fn scope_fleet_domain(controller_id string, domain string) string {
+    << "fatext-fleet-v4\n" + controller_id + "\n" + domain
+}
+
+pub fn cmd_ring(opts &CliOpts, args []string) int {
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ring <sign|verify>", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    rest := slice_args(&args, 1)
+    home := resolve_home_dir(opts)
+
+    if sub == "sign" {
+        $fs := flag.new_set("ring sign")
+        fs.define_string("mode", "lsag", "Ring mode: sag or lsag")
+        fs.define_string("scope", "default", "Linkability scope string (for lsag)")
+        fs.define_string("ring", "", "Comma-separated ring member pk_id Base64 list")
+        fs.define_int("ring-size", 4, "Decoy ring size when --ring is omitted")
+        fs.define_string("msg", "", "Message payload to sign")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext ring sign --msg <text> [--mode lsag|sag] [--scope <s>] [--ring <pks>]")
+        mode_fl := fs.get_string("mode")
+        scope_fl := fs.get_string("scope")
+        ring_fl := fs.get_string("ring")
+        size_fl := fs.get_int("ring-size")
+        msg_fl := fs.get_string("msg")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+
+        mlog := load_self_microlog(home + "")
+        if !mlog.ok || mlog.revoked {
+            << emit_err(opts, "ERR_AUTH", 0, "self identity not initialized or revoked", 0, EXIT_AUTH)
+        }
+        ms := load_master_seed(home + "") >>> (err) {
+            << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+        }
+        dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        $ring_pks := []string{}
+        if ring_fl.len > 0 {
+            $parts := strings.split(&ring_fl, ",")
+            parts.push(dk.pk_id_b64 + "")
+            ring_pks = sort_unique_pks_b64(&parts)
+        } else {
+            ring_pks = sample_decoy_ring_b64(home + "", dk.pk_id_b64 + "", size_fl, 1)
+        }
+        if ring_pks.len < 2 {
+            << emit_err(opts, "ERR_RING_TOO_SMALL", 0, "ring requires at least 2 distinct verified members", 0, EXIT_CRYPTO)
+        }
+        m := msg_fl + ""
+        if mode_fl == "sag" {
+            sig := ring_sign_sag_b64(dk.sk_id_b64 + "", &ring_pks, &m) >>> (err) {
+                << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+            }
+            println("{\"mode\":\"sag\",\"ok\":true,\"ring\":" + format_str_array_json(&ring_pks) + ",\"sig\":" + json.quote(&sig) + "}")
+            << EXIT_OK
+        }
+        sc := scope_fl + ""
+        ls := ring_sign_lsag_b64(dk.sk_id_b64 + "", &ring_pks, sc + "", &m) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        println("{\"key_image\":" + json.quote(&ls.key_image_b64) + ",\"mode\":\"lsag\",\"ok\":true,\"ring\":" + format_str_array_json(&ring_pks) + ",\"scope\":" + json.quote(&sc) + ",\"sig\":" + json.quote(&ls.sig_b64) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "verify" {
+        $fs := flag.new_set("ring verify")
+        fs.define_string("mode", "lsag", "Ring mode: sag or lsag")
+        fs.define_string("scope", "default", "Linkability scope string (for lsag)")
+        fs.define_string("ring", "", "Comma-separated ring member pk_id Base64 list")
+        fs.define_string("sig", "", "Ring signature Base64")
+        fs.define_string("msg", "", "Signed message payload")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext ring verify --ring <pks> --sig <b64> --msg <text>")
+        mode_fl := fs.get_string("mode")
+        scope_fl := fs.get_string("scope")
+        ring_fl := fs.get_string("ring")
+        sig_fl := fs.get_string("sig")
+        msg_fl := fs.get_string("msg")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+
+        $parts := strings.split(&ring_fl, ",")
+        $ring_pks := []string{}
+        for i in 0:parts.len {
+            s := strings.trim_space(&parts[i])
+            if s.len > 0 { ring_pks.push(s) }
+        }
+        m := msg_fl + ""
+        if mode_fl == "sag" {
+            ok := ring_verify_sag_b64(&ring_pks, &m, sig_fl + "")
+            if !ok {
+                << emit_err(opts, "ERR_RING_SIG", 0, "SAG ring signature verification failed", 0, EXIT_CRYPTO)
+            }
+            println("{\"mode\":\"sag\",\"ok\":true,\"ring_size\":" + strconv.itoa(ring_pks.len) + "}")
+            << EXIT_OK
+        }
+        ki := ring_verify_lsag_b64(&ring_pks, scope_fl + "", &m, sig_fl + "")
+        if ki.len == 0 {
+            << emit_err(opts, "ERR_RING_SIG", 0, "Scoped bLSAG verification failed", 0, EXIT_CRYPTO)
+        }
+        println("{\"key_image\":" + json.quote(&ki) + ",\"mode\":\"lsag\",\"ok\":true,\"ring_size\":" + strconv.itoa(ring_pks.len) + "}")
+        << EXIT_OK
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "unknown ring subcommand: " + sub, 0, EXIT_USAGE)
+}

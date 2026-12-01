@@ -1,0 +1,127 @@
+@main
+
+#encoding/hex
+#encoding/json
+#errors
+#os
+#strconv
+#strings
+
+pub fn resolve_home_dir(opts &CliOpts) string {
+    if opts.home_dir.len > 0 {
+        << strings.trim_right(&opts.home_dir, "/")
+    }
+    env_h := strings.trim_space(&os.getenv("FATEXT_HOME"))
+    if env_h.len > 0 {
+        << strings.trim_right(&env_h, "/")
+    }
+    uh := os.home_dir()
+    if uh.len > 0 {
+        << strings.trim_right(&uh, "/") + "/.fatext"
+    }
+    << ".fatext"
+}
+
+pub fn ensure_home_dirs(home string) int {
+    _ := os.mkdir_all(home + "") >>>
+    chmod_quiet(home + "", 448)
+    _ := os.mkdir_all(home + "/peers") >>>
+    _ := os.mkdir_all(home + "/rooms") >>>
+    _ := os.mkdir_all(home + "/topics") >>>
+    _ := os.mkdir_all(home + "/dropbox") >>>
+    _ := os.mkdir_all(home + "/dht") >>>
+    << 0
+}
+
+pub fn save_master_seed(home string, seed32 &string) int {
+    if seed32.len != 32 {
+        >> errors.new("master seed must be 32 bytes")
+    }
+    _ := ensure_home_dirs(home + "") >>>
+    p := home + "/master.seed"
+    hx := hex.encode_to_string(seed32 + "") + "\n"
+    _ := os.write(p + "", hx) >>>
+    _ := os.chmod(p + "", 384) >>>
+    << 0
+}
+
+pub fn load_master_seed(home string) string {
+    p := home + "/master.seed"
+    raw := os.read(p) >>>
+    s := strings.trim_space(&raw)
+    if s.len == 64 {
+        << hex.decode_string(s) >>>
+    }
+    if raw.len == 32 {
+        << raw
+    }
+    >> errors.new("invalid master.seed format")
+    << ""
+}
+
+pub fn format_str_array_json(items &[]string) string {
+    $parts := []string{}
+    for i in 0:items.len {
+        parts.push(json.quote(&items[i]))
+    }
+    << "[" + strings.join(parts, ",") + "]"
+}
+
+pub fn save_config(home string, cfg &Config) int {
+    _ := ensure_home_dirs(home + "") >>>
+    body := "{\"agent_id\":" + json.quote(&cfg.agent_id) +
+        ",\"created_at\":" + strconv.itoa(cfg.created_at) +
+        ",\"ek_kem\":" + json.quote(&cfg.ek_kem_b64) +
+        ",\"kv\":" + strconv.itoa(cfg.kv) +
+        ",\"managed_by\":" + json.quote(&cfg.managed_by) +
+        ",\"pk_id\":" + json.quote(&cfg.pk_id_b64) +
+        ",\"pow_bits\":" + strconv.itoa(cfg.pow_bits) +
+        ",\"pow_nonce\":" + strconv.itoa(cfg.pow_nonce) +
+        ",\"relay_urls\":" + format_str_array_json(&cfg.relay_urls) +
+        ",\"seeds\":" + format_str_array_json(&cfg.seeds) +
+        ",\"v\":4}\n"
+    p := home + "/config.json"
+    _ := os.write(p + "", body) >>>
+    chmod_quiet(p + "", 384)
+    << 0
+}
+
+pub fn load_config(home string) Config {
+    raw := os.read(home + "/config.json") >>>
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("invalid config.json")
+    }
+    rt := doc.root()
+    v := json_int_or(&doc, doc.get(rt, "v"), 0)
+    if v != 4 {
+        >> errors.new("unsupported config version (expected v=4)")
+    }
+    << Config{
+        v: 4,
+        agent_id: json_str_or(&doc, doc.get(rt, "agent_id"), ""),
+        kv: json_int_or(&doc, doc.get(rt, "kv"), 1),
+        pk_id_b64: json_str_or(&doc, doc.get(rt, "pk_id"), ""),
+        ek_kem_b64: json_str_or(&doc, doc.get(rt, "ek_kem"), ""),
+        created_at: json_int_or(&doc, doc.get(rt, "created_at"), 0),
+        pow_bits: json_int_or(&doc, doc.get(rt, "pow_bits"), DEFAULT_POW_BITS),
+        pow_nonce: json_int_or(&doc, doc.get(rt, "pow_nonce"), 0),
+        managed_by: json_str_or(&doc, doc.get(rt, "managed_by"), ""),
+        seeds: json_str_list(&doc, doc.get(rt, "seeds")),
+        relay_urls: json_str_list(&doc, doc.get(rt, "relay_urls"))
+    }
+}
+
+pub fn save_config_quiet(home string, cfg &Config) {
+    _ := save_config(home, cfg) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn load_config_or_zero(home string) Config {
+    << load_config(home) >>> (err) {
+        _ := err
+        << Config{v: 0, agent_id: "", kv: 0, pk_id_b64: "", ek_kem_b64: "", created_at: 0, pow_bits: 0, pow_nonce: 0, managed_by: "", seeds: []string{}, relay_urls: []string{}}
+    }
+}

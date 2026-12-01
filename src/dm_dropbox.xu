@@ -1,0 +1,212 @@
+@main
+
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#flag
+#os
+#strconv
+#strings
+#time
+
+pub fn build_blind_quota_headers(
+    seed_url string,
+    timeout_sec int,
+    home string,
+    sk_id_b64 string,
+    self_pk_b64 string,
+    self_mlog_events &[]string,
+    relay_id string,
+    window_sec int,
+    slot_override int,
+    ring_csv string,
+    body &string
+) string {
+    $ring_pks := []string{}
+    s_list := [seed_url + ""]
+    if ring_csv.len > 0 {
+        admit_self_to_seed_ring_pools(&s_list, timeout_sec, self_mlog_events)
+        $parts := strings.split(&ring_csv, ",")
+        parts.push(self_pk_b64 + "")
+        ring_pks = sort_unique_pks_b64(&parts)
+    } else {
+        ring_pks = sample_seed_canonical_ring_b64(&s_list, timeout_sec, home + "", self_pk_b64 + "", self_mlog_events, 16)
+    }
+    if ring_pks.len < 2 { << "" }
+    $w := window_sec
+    if w <= 0 { w = 600 }
+    $slot := time.now_time().unix() / w
+    if slot_override >= 0 { slot = slot_override }
+    sc := "fatext-relay-quota-v4\n" + relay_id + "\n" + strconv.itoa(slot)
+    body_h := hex.encode_to_string(sha3.sum256_bytes(body + ""))
+    ls := ring_sign_lsag_b64(sk_id_b64 + "", &ring_pks, sc + "", &body_h) >>> (err) { << "" }
+    << "X-Ring-Sig: " + ls.sig_b64 + "\r\n" +
+        "X-Ring-Pks: " + join_ref(&ring_pks, ",") + "\r\n" +
+        "X-Ring-Slot: " + strconv.itoa(slot) + "\r\n"
+}
+
+pub fn cmd_send(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("send")
+    fs.define_string("text", "", "Plaintext DM message")
+    fs.define_bool("blind-quota", false, "Authenticate to relay using Scoped bLSAG blind ring quota")
+    fs.define_bool("blind-mailbox", false, "Deliver to recipient ristretto255-blinded daily mailbox (mbx_)")
+    fs.define_string("onion-via", "", "Entry Seed HTTP URL for 2-hop X25519+ML-KEM-768 onion forwarding")
+    fs.define_string("relay-id", "", "Target seed relay_id for blind quota scope")
+    fs.define_int("slot", -1, "Optional time window slot override for blind quota")
+    fs.define_string("ring", "", "Optional decoy ring pk_id CSV")
+    rc := parse_flags(opts, $&fs, args, true, "usage: fatext send <peer_id> --text <msg> [--blind-quota] [--blind-mailbox] [--onion-via <url>]")
+    txt_fl := fs.get_string("text")
+    blind_fl := fs.get_bool("blind-quota")
+    bmbx_fl := fs.get_bool("blind-mailbox")
+    onion_fl := strings.trim_right(&strings.trim_space(&fs.get_string("onion-via")), "/")
+    relay_id_fl := fs.get_string("relay-id")
+    slot_fl := fs.get_int("slot")
+    ring_fl := fs.get_string("ring")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
+    if fs.narg() < 1 {
+        << emit_err(opts, "ERR_USAGE", 0, "missing <peer_id>", 0, EXIT_USAGE)
+    }
+    pid := fs.arg(0)
+    txt := txt_fl + ""
+    if txt.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "--text cannot be empty", 0, EXIT_USAGE)
+    }
+
+    home := resolve_home_dir(opts)
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self identity invalid or revoked", 0, EXIT_AUTH)
+    }
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+
+    rd := dht_resolve_peer(opts, home + "", &cfg, pid + "")
+    pst := load_peer_state(home + "", pid + "")
+    if pst.frozen_equivocation {
+        << emit_err(opts, "ERR_EQUIVOCATION_FROZEN", 0, pst.err_msg + "", 0, EXIT_EQUIVOCATION)
+    }
+    if pst.revoked {
+        << emit_err(opts, "ERR_IDENTITY_REVOKED", 0, "recipient identity is revoked", 0, EXIT_AUTH)
+    }
+    $to_ek := rd.ek_kem_b64 + ""
+    $to_pk := rd.pk_id_b64 + ""
+    $to_kv := rd.kv
+    if !rd.ok {
+        if !pst.ok {
+            << emit_err(opts, "ERR_NOT_FOUND", 404, "recipient not found in DHT or local peer cache: " + pid, 0, EXIT_NOT_FOUND)
+        }
+        to_ek = pst.ek_kem_b64 + ""
+        to_pk = pst.pk_id_b64 + ""
+        to_kv = pst.kv
+    }
+
+    $seeds := []string{}
+    if opts.seed_urls.len > 0 {
+        seeds = clone_str_list(&opts.seed_urls)
+    } else {
+        seeds = clone_str_list(&rd.home_relays)
+    }
+    if seeds.len == 0 {
+        seeds = resolve_seed_urls(opts, &cfg, home + "")
+    }
+
+    // PQXDH One-Time Hybrid Prekey claim (falls back cleanly to static ek_kem if exhausted)
+    $used_opk_id := ""
+    if !opts.offline && seeds.len > 0 && to_pk.len > 0 {
+        claimed := claim_remote_peer_opk(&seeds, opts.timeout_sec, pid + "", to_pk + "")
+        if claimed.ok {
+            to_ek = claimed.ek_kem_b64 + ""
+            to_kv = claimed.kv
+            used_opk_id = claimed.opk_id + ""
+        }
+    }
+
+    now := time.now_time().unix()
+    inner_sig_pre := "fatext-v4-dm\n" + cfg.agent_id + "\n" + pid + "\n" + strconv.itoa(now) + "\n" + txt
+    inner_sig := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &inner_sig_pre) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    })
+    dm_plain := "{\"from\":" + json.quote(&cfg.agent_id) +
+        ",\"microlog\":" + format_events_json_array(&mlog.events) +
+        ",\"sig\":" + json.quote(&inner_sig) +
+        ",\"text\":" + json.quote(&txt) +
+        ",\"to\":" + json.quote(&pid) +
+        ",\"ts\":" + strconv.itoa(now) +
+        ",\"type\":\"dm\",\"v\":4}"
+    env := seal_kem_envelope_with_opk(to_ek, to_kv, used_opk_id + "", "dropbox:" + pid, &dm_plain) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+
+    $dbox_target := pid + ""
+    if bmbx_fl || onion_fl.len > 0 {
+        // Default to blinded mailbox whenever --blind-mailbox or --onion-via is requested!
+        if bmbx_fl {
+            mbp := derive_blind_mailbox_pub(to_pk + "", now / 86400)
+            if mbp.ok { dbox_target = mbp.mbx_id + "" }
+        }
+    }
+
+    $sent := 0
+    $rate_limited := false
+    $ring_rejected := false
+    for i in 0:seeds.len {
+        su := seeds[i] + ""
+        tpath := "/v4/dropbox/" + dbox_target
+        if blind_fl || onion_fl.len > 0 {
+            $rid := relay_id_fl + ""
+            if rid.len == 0 {
+                live := verify_live_relay_handshake(su + "", "", "", opts.timeout_sec)
+                if live.ok { rid = live.relay_id + "" }
+            }
+            qhdr := build_blind_quota_headers(su + "", opts.timeout_sec, home + "", dk.sk_id_b64 + "", mlog.pk_id_b64 + "", &mlog.events, rid, 600, slot_fl, ring_fl + "", &env)
+            if qhdr.len == 0 {
+                << emit_err(opts, "ERR_RING_TOO_SMALL", 0, "blind quota requires >= 2 verified ring keys", 0, EXIT_CRYPTO)
+            }
+            $r := HttpResp{ok: false, status: 0, body: "", err_msg: ""}
+            if onion_fl.len > 0 {
+                r = send_via_kem_onion_hop(onion_fl + "", opts.timeout_sec, su + "", tpath + "", qhdr + "", &env)
+            } else {
+                r = http_call_anon(su + "", opts.timeout_sec, "POST", tpath + "", &env, qhdr)
+            }
+            if r.ok {
+                sent += 1
+            } else if r.status == 429 {
+                rate_limited = true
+            } else if r.status == 403 || r.status == 400 {
+                ring_rejected = true
+            }
+        } else {
+            mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+            r := http_call_v4(su + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", tpath + "", &env, "X-Microlog-B64: " + mb64 + "\r\n")
+            if r.ok { sent += 1 }
+        }
+    }
+    if sent == 0 && rate_limited {
+        << emit_err(opts, "ERR_RATE_LIMITED", 429, "Scoped bLSAG blind quota exceeded for relay window", 0, EXIT_RATE_LIMITED)
+    }
+    if sent == 0 && ring_rejected {
+        << emit_err(opts, "ERR_UNVERIFIED_RING_MEMBER", 403, "Seed rejected blind ring (unverified/non-PoW or revoked ring member)", 0, EXIT_CRYPTO)
+    }
+    if sent == 0 {
+        << emit_err(opts, "ERR_NETWORK", 502, "failed to deliver DM envelope to any Drop-Box relay", 0, EXIT_NETWORK)
+    }
+    println("{\"blind_mailbox\":" + json_bool_lit(bmbx_fl) +
+        ",\"blind_quota\":" + json_bool_lit(blind_fl || onion_fl.len > 0) +
+        ",\"delivered_relays\":" + strconv.itoa(sent) +
+        ",\"forward_secret_opk\":" + json_bool_lit(used_opk_id.len > 0) +
+        ",\"mailbox_id\":" + json.quote(&dbox_target) +
+        ",\"ok\":true" +
+        ",\"onion_routed\":" + json_bool_lit(onion_fl.len > 0) +
+        ",\"opk_id\":" + json.quote(&used_opk_id) +
+        ",\"to\":" + json.quote(&pid) + "}")
+    << EXIT_OK
+}

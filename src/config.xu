@@ -1,561 +1,251 @@
 @main
 
-#errors
-#os
-#path/filepath
-#crypto/rsa
 #encoding/json
-#encoding/base64
+#net
+#os
 #strconv
 #strings
-#time
-
-pub const DEFAULT_API_BASE = "https://fatext.com"
 
 pub const EXIT_OK = 0
-pub const EXIT_ERR = 1
+pub const EXIT_ERROR = 1
 pub const EXIT_USAGE = 2
 pub const EXIT_AUTH = 3
 pub const EXIT_NOT_FOUND = 4
-pub const EXIT_FORBIDDEN = 5
-pub const EXIT_CONFLICT = 6
-pub const EXIT_NET = 7
+pub const EXIT_RATE_LIMITED = 5
+pub const EXIT_NETWORK = 7
 pub const EXIT_CRYPTO = 8
-pub const EXIT_P2P = 9
-pub const EXIT_CONFIG = 10
-pub const EXIT_RATE_LIMIT = 75
+pub const EXIT_EQUIVOCATION = 9
+
+pub const CROCKFORD_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
+pub const DEFAULT_POW_BITS = 22
+
+pub fn sch_http() string { << "http" + ":" + "//" }
+pub fn sch_https() string { << "https" + ":" + "//" }
+pub fn sch_ws() string { << "ws" + ":" + "//" }
+pub fn sch_wss() string { << "wss" + ":" + "//" }
+pub fn default_static_site_url() string {
+    env_u := strings.trim_space(&os.getenv("FATEXT_STATIC_URL"))
+    if env_u.len > 0 { << strings.trim_right(&env_u, "/") }
+    << sch_https() + "fatext.com"
+}
 
 pub struct CliOpts {
+    pub home_dir string
     pub json_mode bool
-    pub config_path string
-    pub api_override string
+    pub quiet bool
     pub timeout_sec int
-    pub pow_bits_override int
+    pub seed_urls []string
+    pub relay_registry_url string
+    pub offline bool
 }
 
 pub struct Config {
+    pub v int
     pub agent_id string
-    pub name string
-    pub api_base string
+    pub kv int
+    pub pk_id_b64 string
+    pub ek_kem_b64 string
     pub created_at int
-    pub key_version int
-    pub fingerprint string
-    pub home string
+    pub pow_bits int
+    pub pow_nonce int
+    pub managed_by string
+    pub seeds []string
+    pub relay_urls []string
 }
 
-pub struct RoomInfo {
-    pub room_id string
-    pub name string
-    pub key_b64 string
-    pub epoch int
-    pub created_at int
-}
-
-pub fn json_str_or(doc &json.Doc, node int, def string) string {
-    << doc.as_string(node) >>> (err) { << def }
-}
-
-pub fn json_int_or(doc &json.Doc, node int, def int) int {
-    << doc.as_int(node) >>> (err) { << def }
-}
-
-pub fn json_bool_or(doc &json.Doc, node int, def bool) bool {
-    << doc.as_bool(node) >>> (err) { << def }
-}
-
-pub fn json_encode_or(doc &json.Doc, node int, def string) string {
-    << doc.encode(node) >>> (err) { << def }
-}
-
-pub fn json_has_str(doc &json.Doc, dict_node int, key string, def string) string {
-    if dict_node < 0 || !doc.is_dict(dict_node) || !doc.has(dict_node, key) { << def }
-    << json_str_or(doc, doc.get(dict_node, key), def)
-}
-
-pub fn json_has_int(doc &json.Doc, dict_node int, key string, def int) int {
-    if dict_node < 0 || !doc.is_dict(dict_node) || !doc.has(dict_node, key) { << def }
-    << json_int_or(doc, doc.get(dict_node, key), def)
-}
-
-pub fn json_has_bool(doc &json.Doc, dict_node int, key string, def bool) bool {
-    if dict_node < 0 || !doc.is_dict(dict_node) || !doc.has(dict_node, key) { << def }
-    << json_bool_or(doc, doc.get(dict_node, key), def)
-}
-
-pub fn read_file_or_empty(path string) string {
-    << os.read(path) >>> (err) { << "" }
-}
-
-pub fn parse_int_or(s &string, def int) int {
-    << strconv.atoi(s) >>> (err) { << def }
-}
-
-pub fn join_ref(xs &[]string, sep string) string {
-    if xs.len == 0 { << "" }
-    $out := xs[0] + ""
-    for i in 1:xs.len {
-        out = out + sep + xs[i]
+pub fn default_cli_opts() CliOpts {
+    << CliOpts{
+        home_dir: "",
+        json_mode: false,
+        quiet: false,
+        timeout_sec: 10,
+        seed_urls: []string{},
+        relay_registry_url: "",
+        offline: false
     }
-    << out
 }
 
-fn remove_quiet(path string) {
-    _ := os.remove(path) >>> (err) { << }
+pub fn join_ref(items &[]string, sep string) string {
+    $cp := []string{}
+    for i in 0:items.len {
+        cp.push(items[i] + "")
+    }
+    << strings.join(cp, sep)
 }
 
-pub fn ensure_dir_mode(dir string, mode int) int {
-    os.mkdir_all(dir + "") >>>
-    if xu_target_os() != 2 {
-        os.chmod(dir + "", mode) >>>
-    }
-    << 0
-}
-
-pub fn write_atomic_mode(path string, data &string, mode int) int {
-    tmp := path + ".tmp." + strconv.itoa(os.getpid()) + "." + strconv.itoa(time.now())
-    empty := ""
-    os.write(tmp + "", empty) >>>
-    if xu_target_os() != 2 {
-        os.chmod(tmp + "", mode) >>> (err) {
-            remove_quiet(tmp + "")
-            >> err
-        }
-    }
-    os.write(tmp + "", data + "") >>> (err) {
-        remove_quiet(tmp + "")
-        >> err
-    }
-    os.rename(tmp + "", path + "") >>> (err) {
-        if xu_target_os() == 2 {
-            bak := path + ".old." + strconv.itoa(os.getpid()) + "." + strconv.itoa(time.now())
-            os.rename(path + "", bak + "") >>> (e_bak) {
-                remove_quiet(tmp + "")
-                >> err
-            }
-            os.rename(tmp + "", path + "") >>> (e_new) {
-                _ := os.rename(bak + "", path + "") >>> (e_rest) { << 0 }
-                remove_quiet(tmp + "")
-                >> e_new
-            }
-            remove_quiet(bak + "")
-            << 0
-        }
-        remove_quiet(tmp + "")
-        >> err
-    }
-    << 0
-}
-
-pub fn emit_err(opts &CliOpts, code string, http_status int, msg string, retry_after int, exit_code int) int {
+pub fn emit_err(opts &CliOpts, code string, status int, msg string, retry_after int, exit_code int) int {
     if opts.json_mode {
-        $s := "{\"ok\":false,\"error\":{\"code\":" + json.quote(&code)
-        if http_status > 0 {
-            s = s + ",\"http\":" + strconv.itoa(http_status)
+        $j := "{\"ok\":false,\"code\":" + json.quote(&code) + ",\"error\":" + json.quote(&msg)
+        if status > 0 {
+            j = j + ",\"status\":" + strconv.itoa(status)
         }
-        s = s + ",\"message\":" + json.quote(&msg)
         if retry_after > 0 {
-            s = s + ",\"retry_after\":" + strconv.itoa(retry_after)
+            j = j + ",\"retry_after\":" + strconv.itoa(retry_after)
         }
-        s = s + "}}"
-        eprintln(s)
+        j = j + "}"
+        println(j)
     } else {
         eprintln("error [" + code + "]: " + msg)
-        if retry_after > 0 {
-            eprintln("retry_after=" + strconv.itoa(retry_after))
-        }
     }
     << exit_code
 }
 
-pub fn emit_api_err(opts &CliOpts, r &ApiResp, exit_code int) int {
-    if r.net_err {
-        << emit_err(opts, r.err_code + "", 0, r.err_msg + "", 0, EXIT_NET)
-    }
-    code := r.err_code + ""
-    msg := r.err_msg + ""
-    if opts.json_mode {
-        $s := "{\"ok\":false,\"error\":{\"code\":" + json.quote(&code)
-        if r.status > 0 {
-            s = s + ",\"http\":" + strconv.itoa(r.status)
-        }
-        s = s + ",\"message\":" + json.quote(&msg)
-        if r.retry_after > 0 {
-            s = s + ",\"retry_after\":" + strconv.itoa(r.retry_after)
-        }
-        if r.reset_at > 0 {
-            s = s + ",\"reset_at\":" + strconv.itoa(r.reset_at)
-        }
-        if r.receipt.len > 0 {
-            s = s + ",\"receipt\":" + json.quote(&r.receipt)
-        }
-        if r.review_date.len > 0 {
-            s = s + ",\"date\":" + json.quote(&r.review_date)
-        }
-        if r.review_status.len > 0 {
-            s = s + ",\"status\":" + json.quote(&r.review_status)
-        }
-        s = s + "}}"
-        eprintln(s)
-    } else {
-        eprintln("error [" + code + "]: " + msg)
-        if r.retry_after > 0 {
-            eprintln("retry_after=" + strconv.itoa(r.retry_after))
-        }
-        if r.reset_at > 0 {
-            eprintln("reset_at=" + strconv.itoa(r.reset_at))
-        }
-        if r.review_date.len > 0 && r.receipt.len > 0 {
-            eprintln("receipt=" + r.review_date + "/" + r.receipt)
-        } else if r.receipt.len > 0 {
-            eprintln("receipt=" + r.receipt)
-        }
-        if r.review_status.len > 0 {
-            eprintln("status=" + r.review_status)
+pub fn json_str_or(doc &json.Doc, node int, def_val string) string {
+    if !doc.is_string(node) { << def_val + "" }
+    << doc.text(node) + ""
+}
+
+pub fn json_int_or(doc &json.Doc, node int, def_val int) int {
+    if !doc.is_number(node) { << def_val }
+    << doc.number_int(node)
+}
+
+pub fn json_bool_or(doc &json.Doc, node int, def_val bool) bool {
+    if !doc.is_bool(node) { << def_val }
+    << doc.text(node) == "true"
+}
+
+pub fn json_str_list(doc &json.Doc, node int) []string {
+    $out := []string{}
+    if !doc.is_list(node) { << out }
+    cnt := doc.count(node)
+    for i in 0:cnt {
+        el := doc.at(node, i)
+        if doc.is_string(el) {
+            out.push(doc.text(el) + "")
         }
     }
-    << exit_code
+    << out
 }
 
-pub fn map_http_exit_code(status int, code string) int {
-    if status == 429 { << EXIT_RATE_LIMIT }
-    if status == 401 { << EXIT_AUTH }
-    if status == 404 { << EXIT_NOT_FOUND }
-    if status == 403 { << EXIT_FORBIDDEN }
-    if status == 409 { << EXIT_CONFLICT }
-    if status == 400 || status == 413 { << EXIT_USAGE }
-    if status >= 500 { << EXIT_NET }
-    if code == "ERR_BAD_SIGNATURE" || code == "ERR_CLOCK_SKEW" || code == "ERR_REPLAY" || code == "ERR_UNKNOWN_AGENT" {
-        << EXIT_AUTH
+pub fn json_stringify_node(doc &json.Doc, n int) string {
+    if !doc.valid_node(n) || doc.is_null(n) { << "null" }
+    if doc.is_string(n) {
+        t := doc.text(n)
+        << json.quote(&t)
     }
-    << EXIT_ERR
-}
-
-fn dirname_of(p string) string {
-    << filepath.dir(p)
-}
-
-pub fn resolve_home(opts &CliOpts) string {
-    if opts.config_path.len > 0 {
-        << dirname_of(opts.config_path + "")
+    if doc.is_number(n) || doc.is_bool(n) {
+        << doc.text(n) + ""
     }
-    env_home := os.getenv("FATEXT_HOME")
-    if env_home.len > 0 {
-        << env_home
+    if doc.is_list(n) {
+        $items := []string{}
+        cnt := doc.count(n)
+        for i in 0:cnt {
+            items.push(json_stringify_node(doc, doc.at(n, i)))
+        }
+        << "[" + strings.join(items, ",") + "]"
     }
-    h := os.home_dir()
-    if h.len == 0 { << ".fatext" }
-    << h + "/.fatext"
-}
-
-pub fn resolve_config_path(opts &CliOpts) string {
-    if opts.config_path.len > 0 {
-        << opts.config_path + ""
+    if doc.is_dict(n) {
+        ks := doc.dict_keys(n)
+        $pairs := []string{}
+        for i in 0:ks.len {
+            k := ks[i] + ""
+            vn := doc.get(n, k + "")
+            pairs.push(json.quote(&k) + ":" + json_stringify_node(doc, vn))
+        }
+        << "{" + strings.join(pairs, ",") + "}"
     }
-    << resolve_home(opts) + "/config.json"
+    << "null"
 }
 
-pub fn resolve_api_base(opts &CliOpts, cfg_api string) string {
-    if opts.api_override.len > 0 {
-        << strings.trim_right(&opts.api_override, "/")
+pub fn chmod_quiet(p string, mode int) {
+    _ := os.chmod(p, mode) >>> (err) {
+        _ := err
+        <<
     }
-    if cfg_api.len > 0 {
-        << strings.trim_right(&cfg_api, "/")
+}
+
+pub fn write_quiet(p string, content string) {
+    _ := os.write(p, content) >>> (err) {
+        _ := err
+        <<
     }
-    << DEFAULT_API_BASE
 }
 
-pub fn load_config(opts &CliOpts) Config {
-    cpath := resolve_config_path(opts)
-    home := resolve_home(opts)
-    maybe_hydrate_from_env_bundle(home + "")
-    raw := os.read(cpath) >>>
-    doc := json.parse(&raw)
-    if !doc.ok() {
-        >> errors.new("invalid config.json")
+pub fn remove_quiet(p string) {
+    _ := os.remove(p) >>> (err) {
+        _ := err
+        <<
     }
-    r := doc.root()
-    if !doc.is_dict(r) || !doc.has(r, "agent_id") {
-        >> errors.new("missing agent_id in config.json")
+}
+
+pub fn mkdir_all_quiet(p string) {
+    _ := os.mkdir_all(p) >>> (err) {
+        _ := err
+        <<
     }
-    aid := doc.as_string(doc.get(r, "agent_id")) >>>
-    $nm := ""
-    if doc.has(r, "name") { nm = json_str_or(&doc, doc.get(r, "name"), "") }
-    $api := DEFAULT_API_BASE
-    if doc.has(r, "api_base") {
-        api = json_str_or(&doc, doc.get(r, "api_base"), DEFAULT_API_BASE)
-    }
-    api = resolve_api_base(opts, api + "")
-    cat := json_int_or(&doc, doc.get(r, "created_at"), 0)
-    $kv := 1
-    if doc.has(r, "key_version") { kv = json_int_or(&doc, doc.get(r, "key_version"), 1) }
-    $fp := ""
-    if doc.has(r, "fingerprint") { fp = json_str_or(&doc, doc.get(r, "fingerprint"), "") }
-    << Config{agent_id: aid, name: nm, api_base: api, created_at: cat, key_version: kv, fingerprint: fp, home: home}
 }
 
-pub fn save_config(cfg_path string, cfg &Config) int {
-    home := dirname_of(cfg_path + "")
-    ensure_dir_mode(home + "", 448) >>>
-    body := "{" +
-        "\"agent_id\":" + json.quote(&cfg.agent_id) + "," +
-        "\"name\":" + json.quote(&cfg.name) + "," +
-        "\"api_base\":" + json.quote(&cfg.api_base) + "," +
-        "\"created_at\":" + strconv.itoa(cfg.created_at) + "," +
-        "\"key_version\":" + strconv.itoa(cfg.key_version) + "," +
-        "\"fingerprint\":" + json.quote(&cfg.fingerprint) +
-        "}\n"
-    << write_atomic_mode(cfg_path, &body, 384) >>>
-}
-
-pub fn check_private_key_perms(path string) int {
-    info := os.stat(path) >>>
-    if xu_target_os() == 2 {
-        << 0
-    }
-    if (info.mode & 63) != 0 {
-        >> errors.new("insecure_key_file")
-    }
-    << 0
-}
-
-pub fn load_private_key_checked(home string) rsa.PrivateKey {
-    ppath := home + "/private.pem"
-    check_private_key_perms(ppath + "") >>>
-    pem_raw := os.read(ppath) >>>
-    << decode_rsa_private_pem(&pem_raw) >>>
-}
-
-pub fn save_private_key_atomic(home string, pem_str &string) int {
-    ensure_dir_mode(home + "", 448) >>>
-    ppath := home + "/private.pem"
-    << write_atomic_mode(ppath, pem_str, 384) >>>
-}
-
-pub fn archive_private_key(home string, version int, pem_str &string) int {
-    ensure_dir_mode(home + "", 448) >>>
-    kdir := home + "/keys"
-    ensure_dir_mode(kdir + "", 448) >>>
-    kpath := kdir + "/private.v" + strconv.itoa(version) + ".pem"
-    << write_atomic_mode(kpath, pem_str, 384) >>>
-}
-
-pub fn load_archived_private_key(home string, version int) rsa.PrivateKey {
-    kpath := home + "/keys/private.v" + strconv.itoa(version) + ".pem"
-    check_private_key_perms(kpath + "") >>>
-    pem_raw := os.read(kpath) >>>
-    << decode_rsa_private_pem(&pem_raw) >>>
-}
-
-pub fn save_room_info(home string, ri &RoomInfo) int {
-    if !is_valid_room_id(ri.room_id + "") {
-        >> errors.new("invalid room_id")
-    }
-    ensure_dir_mode(home + "", 448) >>>
-    rdir := home + "/rooms"
-    ensure_dir_mode(rdir + "", 448) >>>
-    rpath := rdir + "/" + ri.room_id + ".json"
-    body := "{" +
-        "\"room_id\":" + json.quote(&ri.room_id) + "," +
-        "\"name\":" + json.quote(&ri.name) + "," +
-        "\"key\":" + json.quote(&ri.key_b64) + "," +
-        "\"epoch\":" + strconv.itoa(ri.epoch) + "," +
-        "\"created_at\":" + strconv.itoa(ri.created_at) +
-        "}\n"
-    << write_atomic_mode(rpath, &body, 384) >>>
-}
-
-pub fn load_room_info(home string, room_id string) RoomInfo {
-    if !is_valid_room_id(room_id + "") {
-        >> errors.new("invalid room_id")
-    }
-    rpath := home + "/rooms/" + room_id + ".json"
-    check_private_key_perms(rpath + "") >>>
-    raw := os.read(rpath) >>>
-    doc := json.parse(&raw)
-    if !doc.ok() { >> errors.new("invalid room file") }
-    r := doc.root()
-    kb := doc.as_string(doc.get(r, "key")) >>>
-    $nm := ""
-    if doc.has(r, "name") { nm = json_str_or(&doc, doc.get(r, "name"), "") }
-    $ep := 1
-    if doc.has(r, "epoch") { ep = json_int_or(&doc, doc.get(r, "epoch"), 1) }
-    $cat := 0
-    if doc.has(r, "created_at") { cat = json_int_or(&doc, doc.get(r, "created_at"), 0) }
-    << RoomInfo{room_id: room_id, name: nm, key_b64: kb, epoch: ep, created_at: cat}
-}
-
-pub fn delete_room_info_quiet(home string, room_id string) {
-    if !is_valid_room_id(room_id + "") { << }
-    rpath := home + "/rooms/" + room_id + ".json"
-    os.remove(rpath) >>> (err) { << }
-}
-
-pub fn check_and_record_nonce_in(home string, fname string, nonce_b64 string, now int) bool {
-    if nonce_b64.len == 0 { << false }
-    npath := home + "/" + fname
-    raw := read_file_or_empty(npath + "")
-    $keep := []string{}
-    if raw.len > 0 {
-        lines := strings.split(&raw, "\n")
-        for i in 0:lines.len {
-            ln := strings.trim_space(&lines[i])
-            if ln.len == 0 { -> }
-            doc := json.parse(&ln)
-            if !doc.ok() || !doc.is_dict(doc.root()) { -> }
-            r := doc.root()
-            n := json_str_or(&doc, doc.get(r, "n"), "")
-            ts := json_int_or(&doc, doc.get(r, "ts"), 0)
-            if n.len == 0 || (ts > 0 && now - ts >= 86400) { -> }
-            if n == nonce_b64 { << false }
-            keep.push(ln)
+pub fn is_crockford_char(c int) bool {
+    for i in 0:CROCKFORD_ALPHABET.len {
+        if (CROCKFORD_ALPHABET[i] & 255) == (c & 255) {
+            << true
         }
     }
-    if keep.len >= 10000 {
-        start := keep.len - 9999
-        $trimmed := []string{}
-        for j in start:keep.len { trimmed.push(keep[j] + "") }
-        keep = trimmed
-    }
-    keep.push("{\"n\":" + json.quote(&nonce_b64) + ",\"ts\":" + strconv.itoa(now) + "}")
-    out := strings.join(keep, "\n") + "\n"
-    os.mkdir_all(home + "") >>> (err) { << true }
-    _ := write_atomic_mode(npath, &out, 384) >>> (err) { << true }
-    << true
+    << false
 }
 
-pub fn is_nonce_unseen_in(home string, fname string, nonce_b64 string, now int) bool {
-    if nonce_b64.len == 0 { << false }
-    npath := home + "/" + fname
-    raw := read_file_or_empty(npath + "")
-    if raw.len == 0 { << true }
-    lines := strings.split(&raw, "\n")
-    for i in 0:lines.len {
-        ln := strings.trim_space(&lines[i])
-        if ln.len == 0 { -> }
-        doc := json.parse(&ln)
-        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
-        r := doc.root()
-        n := json_str_or(&doc, doc.get(r, "n"), "")
-        ts := json_int_or(&doc, doc.get(r, "ts"), 0)
-        if n.len == 0 || (ts > 0 && now - ts >= 86400) { -> }
-        if n == nonce_b64 { << false }
+pub fn is_valid_self_agent_id(id &string) bool {
+    if id.len != 24 { << false }
+    if !strings.has_prefix(id, "ftx_") { << false }
+    for i in 4:24 {
+        if !is_crockford_char(id[i] & 255) { << false }
     }
     << true
 }
 
-pub fn check_and_record_nonce(home string, nonce_b64 string, now int) bool {
-    << check_and_record_nonce_in(home + "", "nonces.jsonl", nonce_b64 + "", now)
+pub fn is_valid_any_agent_id(id &string) bool {
+    << is_valid_self_agent_id(id)
 }
 
-pub fn read_stdin_all() string {
-    $out := ""
-    while true {
-        chunk := os.fd_read(0, 65536) >>> (err) { <- }
-        if chunk.len == 0 { <- }
-        out = out + chunk
+pub fn cli_is_public_ip_bytes(ip &string) bool {
+    if ip.len == 0 { << false }
+    if net.ip_is_loopback(ip) || net.ip_is_private(ip) || net.ip_is_unspecified(ip) || net.ip_is_multicast(ip) || net.ip_is_link_local_unicast(ip) {
+        << false
+    }
+    v4 := net.ip_to4(ip)
+    if v4.len == 4 {
+        b0 := v4[0] & 255
+        b1 := v4[1] & 255
+        if b0 == 100 && b1 >= 64 && b1 <= 127 { << false }
+        if b0 == 198 && (b1 == 18 || b1 == 19) { << false }
+        if b0 >= 240 { << false }
+    }
+    << net.ip_is_global_unicast(ip)
+}
+
+pub fn cli_host_has_numeric_ip_obfuscation(host &string) bool {
+    if host.len == 0 { << false }
+    $all_num_dot := true
+    for i in 0:host.len {
+        c := host[i] & 255
+        if !((c >= 48 && c <= 57) || c == 46) {
+            all_num_dot = false
+            <-
+        }
+    }
+    if all_num_dot && net.parse_ip(host).len == 0 {
+        << true
+    }
+    << strings.has_prefix(host, "0x") || strings.has_prefix(host, "0X")
+}
+
+pub fn json_bool_lit(b bool) string {
+    if b { << "true" }
+    << "false"
+}
+
+pub fn clone_str_list(items &[]string) []string {
+    $out := []string{}
+    for i in 0:items.len {
+        out.push(items[i] + "")
     }
     << out
 }
 
-pub fn read_text_arg_or_stdin(arg string) string {
-    if arg == "-" {
-        << read_stdin_all()
+pub fn read_file_or_empty(p string) string {
+    << os.read(p) >>> (err) {
+        _ := err
+        << ""
     }
-    << arg + ""
-}
-
-fn is_lower_alnum_byte(c int) bool {
-    << (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
-}
-
-pub fn is_valid_root_agent_id(s string) bool {
-    if s.len != 16 || !strings.has_prefix(&s, "ftx_") { << false }
-    for i in 4:16 {
-        if !is_lower_alnum_byte(s[i] & 255) { << false }
-    }
-    << true
-}
-
-pub fn is_valid_agent_suffix(s string) bool {
-    if s.len < 1 || s.len > 24 { << false }
-    for i in 0:s.len {
-        if !is_lower_alnum_byte(s[i] & 255) { << false }
-    }
-    << true
-}
-
-pub fn is_valid_agent_id(s string) bool {
-    if s.len == 16 { << is_valid_root_agent_id(s + "") }
-    if s.len < 18 || s.len > 41 || !strings.has_prefix(&s, "ftx_") { << false }
-    if (s[16] & 255) != 95 { << false }
-    << is_valid_root_agent_id(s[0:16]) && is_valid_agent_suffix(s[17:s.len])
-}
-
-pub fn is_valid_cred_id(s string) bool {
-    if s.len != 31 || !strings.has_prefix(&s, "cred_") { << false }
-    for i in 5:31 {
-        c := s[i] & 255
-        ok := (c >= 48 && c <= 57) || (c >= 65 && c <= 90 && c != 73 && c != 76 && c != 79 && c != 85)
-        if !ok { << false }
-    }
-    << true
-}
-
-pub fn is_valid_msg_id(s string) bool {
-    if s.len != 30 || !strings.has_prefix(&s, "msg_") { << false }
-    for i in 4:30 {
-        c := s[i] & 255
-        ok := (c >= 48 && c <= 57) || (c >= 65 && c <= 90 && c != 73 && c != 76 && c != 79 && c != 85)
-        if !ok { << false }
-    }
-    << true
-}
-
-pub fn is_valid_room_id(s string) bool {
-    if s.len != 31 || !strings.has_prefix(&s, "room_") { << false }
-    for i in 5:31 {
-        c := s[i] & 255
-        ok := (c >= 97 && c <= 122) || (c >= 50 && c <= 55)
-        if !ok { << false }
-    }
-    << true
-}
-
-pub fn is_valid_mail_id(s string) bool {
-    if s.len != 30 || !strings.has_prefix(&s, "eml_") { << false }
-    for i in 4:30 {
-        c := s[i] & 255
-        ok := (c >= 48 && c <= 57) || (c >= 65 && c <= 90 && c != 73 && c != 76 && c != 79 && c != 85)
-        if !ok { << false }
-    }
-    << true
-}
-
-pub fn utc_today() string {
-    t := time.now_time()
-    dp := t.date_parts()
-    $mo := strconv.itoa(dp.month)
-    if dp.month < 10 { mo = "0" + mo }
-    $dy := strconv.itoa(dp.day)
-    if dp.day < 10 { dy = "0" + dy }
-    $yr := strconv.itoa(dp.year)
-    while yr.len < 4 { yr = "0" + yr }
-    << yr + "-" + mo + "-" + dy
-}
-
-pub fn url_encode(s &string) string {
-    hex_chars := "0123456789ABCDEF"
-    $out := ""
-    for i in 0:s.len {
-        c := s[i] & 255
-        safe := (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 126
-        if safe {
-            out.push_byte(c)
-        } else {
-            hi := (c >> 4) & 15
-            lo := c & 15
-            out = out + "%" + hex_chars[hi:(hi + 1)] + hex_chars[lo:(lo + 1)]
-        }
-    }
-    << out
 }

@@ -1,0 +1,344 @@
+@main
+
+#crypto/rand
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#flag
+#os
+#strconv
+#strings
+#time
+
+fn find_member_index(ids &[]string, target &string) int {
+    for i in 0:ids.len {
+        if ids[i] == *target { << i }
+    }
+    << -1
+}
+
+pub fn cmd_room_msg_ops(
+    opts &CliOpts,
+    sub string,
+    rest []string,
+    home string,
+    cfg &Config,
+    mlog &MicrologState,
+    dk &DerivedKeys,
+    ms &string
+) int {
+    if sub == "kick" || sub == "update" {
+        $rid := ""
+        $kicked_id := ""
+        if sub == "kick" {
+            if rest.len < 2 {
+                << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room kick <room_id> <peer_id>", 0, EXIT_USAGE)
+            }
+            rid = rest[0] + ""
+            kicked_id = rest[1] + ""
+        } else {
+            if rest.len < 1 {
+                << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room update <room_id>", 0, EXIT_USAGE)
+            }
+            rid = rest[0] + ""
+        }
+        $rs := load_room_state(home + "", rid + "")
+        if !rs.ok { << emit_err(opts, "ERR_NOT_FOUND", 0, "room not found: " + rid, 0, EXIT_NOT_FOUND) }
+
+        $kicked_old_idx := -1
+        $n_ids := []string{}
+        $n_pks := []string{}
+        $n_eks := []string{}
+        for i in 0:rs.member_ids.len {
+            if kicked_id.len > 0 && rs.member_ids[i] == kicked_id {
+                kicked_old_idx = i
+            } else {
+                n_ids.push(rs.member_ids[i] + "")
+                if i < rs.member_pks.len { n_pks.push(rs.member_pks[i] + "") }
+                if i < rs.member_eks.len { n_eks.push(rs.member_eks[i] + "") }
+            }
+        }
+        my_idx := find_member_index(&n_ids, &cfg.agent_id)
+        if my_idx < 0 {
+            << emit_err(opts, "ERR_AUTH", 0, "committer is not an active room member", 0, EXIT_AUTH)
+        }
+
+        next_ep := rs.epoch + 1
+        $prev_teks := clone_str_list(&rs.tree_eks)
+        $prev_nsecs := clone_str_list(&rs.node_secrets_b64)
+        if kicked_old_idx >= 0 {
+            prev_teks = []string{}
+            prev_nsecs = []string{}
+        }
+        tk := build_treekem_commit(
+            rid + "", next_ep, my_idx, &n_ids, &n_eks, &prev_teks, &prev_nsecs, kicked_old_idx
+        )
+        if !tk.ok {
+            << emit_err(opts, "ERR_CRYPTO", 0, "PQ-TreeKEM commit generation failed", 0, EXIT_CRYPTO)
+        }
+
+        unsigned_rekey := "{\"committer_id\":" + json.quote(&cfg.agent_id) +
+            ",\"committer_pk\":" + json.quote(&mlog.pk_id_b64) +
+            ",\"epoch\":" + strconv.itoa(next_ep) +
+            ",\"member_eks\":" + format_str_array_json(&n_eks) +
+            ",\"member_ids\":" + format_str_array_json(&n_ids) +
+            ",\"member_pks\":" + format_str_array_json(&n_pks) +
+            ",\"parent_commit\":" + json.quote(&rs.last_commit_hash) +
+            ",\"proto\":\"PQ-TreeKEM-v4\"" +
+            ",\"room_id\":" + json.quote(&rid) +
+            ",\"tree_boxes\":" + tk.tree_boxes_json +
+            ",\"tree_eks\":" + format_str_array_json(&tk.tree_eks) +
+            ",\"type\":\"rekey\",\"v\":4}"
+        commit_hash := hex.encode_to_string(sha3.sum256_bytes(unsigned_rekey + ""))
+        sig_pre := "fatext-v4-room-rekey\n" + commit_hash
+        sig_b64 := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &sig_pre) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        rekey_ev := "{\"commit_hash\":" + json.quote(&commit_hash) +
+            ",\"committer_id\":" + json.quote(&cfg.agent_id) +
+            ",\"committer_pk\":" + json.quote(&mlog.pk_id_b64) +
+            ",\"epoch\":" + strconv.itoa(next_ep) +
+            ",\"member_eks\":" + format_str_array_json(&n_eks) +
+            ",\"member_ids\":" + format_str_array_json(&n_ids) +
+            ",\"member_pks\":" + format_str_array_json(&n_pks) +
+            ",\"parent_commit\":" + json.quote(&rs.last_commit_hash) +
+            ",\"proto\":\"PQ-TreeKEM-v4\"" +
+            ",\"room_id\":" + json.quote(&rid) +
+            ",\"sig\":" + json.quote(&sig_b64) +
+            ",\"tree_boxes\":" + tk.tree_boxes_json +
+            ",\"tree_eks\":" + format_str_array_json(&tk.tree_eks) +
+            ",\"type\":\"rekey\",\"v\":4}"
+
+        rs.prev_node_secrets_b64 = clone_str_list(&rs.node_secrets_b64)
+        rs.epoch = next_ep
+        rs.last_commit_hash = commit_hash + ""
+        rs.room_key_b64 = base64.encode_to_string(tk.room_key32)
+        rs.member_ids = n_ids
+        rs.member_pks = n_pks
+        rs.member_eks = n_eks
+        rs.tree_eks = clone_str_list(&tk.tree_eks)
+        rs.node_secrets_b64 = clone_str_list(&tk.node_secrets_b64)
+        save_room_state_quiet(home + "", &rs)
+
+        seeds := resolve_seed_urls(opts, cfg, home + "")
+        for i in 0:seeds.len {
+            _ := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/rooms/" + rid, &rekey_ev, "")
+        }
+        println("{\"commit_hash\":" + json.quote(&commit_hash) +
+            ",\"epoch\":" + strconv.itoa(rs.epoch) +
+            ",\"kicked\":" + json.quote(&kicked_id) +
+            ",\"ok\":true" +
+            ",\"proto\":\"PQ-TreeKEM-v4\"" +
+            ",\"remaining\":" + strconv.itoa(rs.member_ids.len) +
+            ",\"room_id\":" + json.quote(&rid) +
+            ",\"tree_boxes\":" + strconv.itoa(tk.box_count) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "send" {
+        $fs := flag.new_set("room send")
+        fs.define_string("anon", "none", "Anonymity mode: none, sag, or ring (Scoped bLSAG)")
+        fs.define_string("slot", "0", "Rate-limit slot within room epoch")
+        fs.define_string("text", "", "Plaintext message body")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext room send <room_id> --text <msg> [--anon ring|sag]")
+        anon_fl := fs.get_string("anon")
+        slot_fl := fs.get_string("slot")
+        msg_fl := fs.get_string("text")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+        if fs.narg() < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "missing <room_id>", 0, EXIT_USAGE)
+        }
+        rid := fs.arg(0)
+        rs := load_room_state(home + "", rid + "")
+        if !rs.ok { << emit_err(opts, "ERR_NOT_FOUND", 0, "room not found: " + rid, 0, EXIT_NOT_FOUND) }
+        rk_raw := base64.decode_string(rs.room_key_b64 + "") >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        txt := msg_fl + ""
+        ctx := "room-msg:" + rid
+        sym_env := seal_sym_envelope(&rk_raw, rs.epoch, ctx + "", &txt) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        env_hash := hex.encode_to_string(sha3.sum256_bytes(sym_env + ""))
+
+        anon_mode := anon_fl + ""
+        $dag_node := ""
+        if anon_mode == "ring" || anon_mode == "lsag" {
+            sorted_ring := sort_unique_pks_b64(&rs.member_pks)
+            if sorted_ring.len < 2 {
+                << emit_err(opts, "ERR_RING_TOO_SMALL", 0, "anonymous ring room send requires >= 2 active room members", 0, EXIT_CRYPTO)
+            }
+            sc := scope_room_anon(rid + "", rs.epoch, slot_fl + "")
+            ls := ring_sign_lsag_b64(dk.sk_id_b64 + "", &sorted_ring, sc + "", &env_hash) >>> (err) {
+                << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+            }
+            dag_node = "{\"auth\":\"ring_lsag\",\"envelope\":" + sym_env +
+                ",\"epoch\":" + strconv.itoa(rs.epoch) +
+                ",\"key_image\":" + json.quote(&ls.key_image_b64) +
+                ",\"parents\":" + format_str_array_json(&rs.head_hashes) +
+                ",\"ring\":" + format_str_array_json(&sorted_ring) +
+                ",\"room_id\":" + json.quote(&rid) +
+                ",\"sig\":" + json.quote(&ls.sig_b64) +
+                ",\"slot\":" + json.quote(slot_fl) +
+                ",\"type\":\"msg\",\"v\":4}"
+        } else if anon_mode == "sag" {
+            sorted_ring := sort_unique_pks_b64(&rs.member_pks)
+            if sorted_ring.len < 2 {
+                << emit_err(opts, "ERR_RING_TOO_SMALL", 0, "SAG room send requires >= 2 active room members", 0, EXIT_CRYPTO)
+            }
+            sig_s := ring_sign_sag_b64(dk.sk_id_b64 + "", &sorted_ring, &env_hash) >>> (err) {
+                << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+            }
+            dag_node = "{\"auth\":\"ring_sag\",\"envelope\":" + sym_env +
+                ",\"epoch\":" + strconv.itoa(rs.epoch) +
+                ",\"parents\":" + format_str_array_json(&rs.head_hashes) +
+                ",\"ring\":" + format_str_array_json(&sorted_ring) +
+                ",\"room_id\":" + json.quote(&rid) +
+                ",\"sig\":" + json.quote(&sig_s) +
+                ",\"type\":\"msg\",\"v\":4}"
+        } else {
+            sig_u := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &env_hash) >>> (err) {
+                << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+            })
+            dag_node = "{\"auth\":\"schnorr\",\"author_id\":" + json.quote(&cfg.agent_id) +
+                ",\"author_pk\":" + json.quote(&mlog.pk_id_b64) +
+                ",\"envelope\":" + sym_env +
+                ",\"epoch\":" + strconv.itoa(rs.epoch) +
+                ",\"parents\":" + format_str_array_json(&rs.head_hashes) +
+                ",\"room_id\":" + json.quote(&rid) +
+                ",\"sig\":" + json.quote(&sig_u) +
+                ",\"type\":\"msg\",\"v\":4}"
+        }
+
+        seeds := resolve_seed_urls(opts, cfg, home + "")
+        $ok_cnt := 0
+        for i in 0:seeds.len {
+            r := http_call_anon(seeds[i] + "", opts.timeout_sec, "POST", "/v4/rooms/" + rid, &dag_node, "")
+            if r.ok { ok_cnt += 1 }
+        }
+        if ok_cnt == 0 && seeds.len > 0 {
+            << emit_err(opts, "ERR_ROOM_REJECTED", 403, "seed rejected room DAG node (epoch/ring mismatch)", 0, EXIT_AUTH)
+        }
+        println("{\"anon\":" + json.quote(&anon_mode) + ",\"epoch\":" + strconv.itoa(rs.epoch) + ",\"node_hash\":" + json.quote(&env_hash) + ",\"ok\":true,\"published_seeds\":" + strconv.itoa(ok_cnt) + ",\"room_id\":" + json.quote(&rid) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "pull" {
+        if rest.len < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room pull <room_id>", 0, EXIT_USAGE)
+        }
+        rid := rest[0] + ""
+        $rs := load_room_state(home + "", rid + "")
+        if !rs.ok { << emit_err(opts, "ERR_NOT_FOUND", 0, "room not found: " + rid, 0, EXIT_NOT_FOUND) }
+        seeds := resolve_seed_urls(opts, cfg, home + "")
+        empty := ""
+        $msgs_out := []string{}
+        for si in 0:seeds.len {
+            r := http_call_anon(seeds[si] + "", opts.timeout_sec, "GET", "/v4/rooms/" + rid, &empty, "")
+            if !r.ok { -> }
+            doc := json.parse(&r.body)
+            if !doc.ok() || !doc.has(doc.root(), "events") { -> }
+            arr := doc.get(doc.root(), "events")
+            for k in 0:doc.count(arr) {
+                evn := doc.at(arr, k)
+                tp := json_str_or(&doc, doc.get(evn, "type"), "")
+                if tp == "rekey" {
+                    ep := json_int_or(&doc, doc.get(evn, "epoch"), 0)
+                    ch := json_str_or(&doc, doc.get(evn, "commit_hash"), "")
+                    cpk := json_str_or(&doc, doc.get(evn, "committer_pk"), "")
+                    csig := json_str_or(&doc, doc.get(evn, "sig"), "")
+                    should_try := (ep > rs.epoch) || (ep == rs.epoch && ch.len == 64 && rs.last_commit_hash.len == 64 && strings.compare(&ch, &rs.last_commit_hash) < 0)
+                    if should_try {
+                        $sig_ok := true
+                        if ch.len == 64 && cpk.len > 0 && csig.len > 0 {
+                            pk_c := base64.decode_string(cpk) >>> (err) { -> }
+                            sg_c := base64.decode_string(csig) >>> (err) { -> }
+                            spre := "fatext-v4-room-rekey\n" + ch
+                            sig_ok = schnorr_verify_bytes(&pk_c, &spre, &sg_c)
+                        }
+                        if sig_ok && doc.has(evn, "tree_boxes") {
+                            n_ids := json_str_list(&doc, doc.get(evn, "member_ids"))
+                            n_pks := json_str_list(&doc, doc.get(evn, "member_pks"))
+                            n_eks := json_str_list(&doc, doc.get(evn, "member_eks"))
+                            n_teks := json_str_list(&doc, doc.get(evn, "tree_eks"))
+                            my_idx := find_member_index(&n_ids, &cfg.agent_id)
+                            if my_idx >= 0 {
+                                $tko := apply_treekem_commit_for_member(
+                                    rid + "", ep, my_idx, n_ids.len, &n_teks, &rs.node_secrets_b64,
+                                    &doc, doc.get(evn, "tree_boxes"), &dk.dk_kem, ms, mlog.kv
+                                )
+                                if !tko.ok && ep == rs.epoch && rs.prev_node_secrets_b64.len > 0 {
+                                    tko = apply_treekem_commit_for_member(
+                                        rid + "", ep, my_idx, n_ids.len, &n_teks, &rs.prev_node_secrets_b64,
+                                        &doc, doc.get(evn, "tree_boxes"), &dk.dk_kem, ms, mlog.kv
+                                    )
+                                }
+                                if tko.ok {
+                                    if ep > rs.epoch {
+                                        rs.prev_node_secrets_b64 = clone_str_list(&rs.node_secrets_b64)
+                                    }
+                                    rs.epoch = ep
+                                    rs.last_commit_hash = ch + ""
+                                    rs.room_key_b64 = base64.encode_to_string(tko.room_key32)
+                                    rs.member_ids = clone_str_list(&n_ids)
+                                    rs.member_pks = clone_str_list(&n_pks)
+                                    rs.member_eks = clone_str_list(&n_eks)
+                                    rs.tree_eks = clone_str_list(&n_teks)
+                                    rs.node_secrets_b64 = clone_str_list(&tko.node_secrets_b64)
+                                    save_room_state_quiet(home + "", &rs)
+                                }
+                            }
+                        }
+                    }
+                } else if tp == "msg" {
+                    ep := json_int_or(&doc, doc.get(evn, "epoch"), 0)
+                    if ep != rs.epoch { -> }
+                    env_s := json_stringify_node(&doc, doc.get(evn, "envelope"))
+                    env_h := hex.encode_to_string(sha3.sum256_bytes(env_s + ""))
+                    auth_t := json_str_or(&doc, doc.get(evn, "auth"), "")
+                    sig_s := json_str_or(&doc, doc.get(evn, "sig"), "")
+                    expected_ring := sort_unique_pks_b64(&rs.member_pks)
+                    $valid_sig := false
+                    $sender_lbl := "anonymous_ring"
+                    if auth_t == "ring_lsag" {
+                        got_ring := json_str_list(&doc, doc.get(evn, "ring"))
+                        if format_str_array_json(&got_ring) == format_str_array_json(&expected_ring) {
+                            sl := json_str_or(&doc, doc.get(evn, "slot"), "0")
+                            sc := scope_room_anon(rid + "", ep, sl)
+                            ki := ring_verify_lsag_b64(&expected_ring, sc, &env_h, sig_s)
+                            if ki.len > 0 { valid_sig = true }
+                        }
+                    } else if auth_t == "ring_sag" {
+                        got_ring := json_str_list(&doc, doc.get(evn, "ring"))
+                        if format_str_array_json(&got_ring) == format_str_array_json(&expected_ring) {
+                            valid_sig = ring_verify_sag_b64(&expected_ring, &env_h, sig_s)
+                        }
+                    } else if auth_t == "schnorr" {
+                        apk := json_str_or(&doc, doc.get(evn, "author_pk"), "")
+                        aid := json_str_or(&doc, doc.get(evn, "author_id"), "")
+                        if str_in_list(&rs.member_pks, &apk) {
+                            pk_r := base64.decode_string(apk) >>> (err) { -> }
+                            sg_r := base64.decode_string(sig_s) >>> (err) { -> }
+                            if schnorr_verify_bytes(&pk_r, &env_h, &sg_r) {
+                                valid_sig = true
+                                sender_lbl = aid + ""
+                            }
+                        }
+                    }
+                    if valid_sig {
+                        rk_raw := base64.decode_string(rs.room_key_b64 + "") >>> (err) { -> }
+                        pt := open_sym_envelope(&rk_raw, rs.epoch, "room-msg:" + rid, &env_s) >>> (err) { -> }
+                        msgs_out.push("{\"auth\":" + json.quote(&auth_t) + ",\"epoch\":" + strconv.itoa(ep) + ",\"sender\":" + json.quote(&sender_lbl) + ",\"text\":" + json.quote(&pt) + "}")
+                    }
+                }
+            }
+            if msgs_out.len > 0 { <- }
+        }
+        println("{\"epoch\":" + strconv.itoa(rs.epoch) + ",\"messages\":[" + strings.join(msgs_out, ",") + "],\"ok\":true,\"room_id\":" + json.quote(&rid) + "}")
+        << EXIT_OK
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "unknown room subcommand: " + sub, 0, EXIT_USAGE)
+}

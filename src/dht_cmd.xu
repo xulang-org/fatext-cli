@@ -1,0 +1,227 @@
+@main
+
+#encoding/base64
+#encoding/json
+#flag
+#os
+#strconv
+#strings
+#time
+
+pub fn resolve_seed_urls(opts &CliOpts, cfg &Config, home string) []string {
+    $out := []string{}
+    for i in 0:opts.seed_urls.len {
+        u := strings.trim_right(&strings.trim_space(&opts.seed_urls[i]), "/")
+        if u.len > 0 && !str_in_list(&out, &u) { out.push(u) }
+    }
+    env_s := strings.trim_space(&os.getenv("FATEXT_SEEDS"))
+    if env_s.len > 0 {
+        parts := strings.split(&env_s, ",")
+        for i in 0:parts.len {
+            u := strings.trim_right(&strings.trim_space(&parts[i]), "/")
+            if u.len > 0 && !str_in_list(&out, &u) { out.push(u) }
+        }
+    }
+    for i in 0:cfg.seeds.len {
+        u := strings.trim_right(&strings.trim_space(&cfg.seeds[i]), "/")
+        if u.len > 0 && !str_in_list(&out, &u) { out.push(u) }
+    }
+    if out.len == 0 && !opts.offline {
+        rels := load_active_relays(home + "")
+        for i in 0:rels.len {
+            u := strings.trim_right(&strings.trim_space(&rels[i].http_url), "/")
+            if u.len > 0 && !str_in_list(&out, &u) { out.push(u) }
+        }
+    }
+    << out
+}
+
+pub fn dht_put_record_to_seeds(seeds &[]string, timeout_sec int, key_hex string, kind string, record_json &string) int {
+    body := "{\"key\":" + json.quote(&key_hex) + ",\"kind\":" + json.quote(&kind) + ",\"record\":" + (record_json + "") + ",\"v\":4}"
+    $ok_cnt := 0
+    for i in 0:seeds.len {
+        r := http_call_anon(seeds[i] + "", timeout_sec, "POST", "/v4/dht/put", &body, "")
+        if r.ok { ok_cnt += 1 }
+    }
+    << ok_cnt
+}
+
+pub fn dht_publish_self_reach(opts &CliOpts, home string, cfg &Config, mlog &MicrologState, sk_bytes &string, udp_eps &[]string) int {
+    seeds := resolve_seed_urls(opts, cfg, home + "")
+    $home_rels := []string{}
+    for i in 0:seeds.len {
+        if home_rels.len < 3 { home_rels.push(seeds[i] + "") }
+    }
+    rec := build_reach_descriptor_json(cfg, mlog, sk_bytes, udp_eps, &home_rels, 1800) >>> (err) { << 0 }
+    write_quiet(home + "/dht/self_reach.json", rec + "\n")
+    if seeds.len == 0 { << 0 }
+    << dht_put_record_to_seeds(&seeds, opts.timeout_sec, dht_reach_key_hex(cfg.agent_id + ""), "reach", &rec)
+}
+
+pub fn dht_publish_raw_tombstone(opts &CliOpts, home string, cfg &Config, target_id string, rev_events &[]string) int {
+    seeds := resolve_seed_urls(opts, cfg, home + "")
+    rec := "{\"agent_id\":" + json.quote(&target_id) + ",\"microlog\":" + format_events_json_array(rev_events) + ",\"type\":\"tomb\",\"v\":4}"
+    write_quiet(home + "/dht/tomb_" + target_id + ".json", rec + "\n")
+    if seeds.len == 0 { << 0 }
+    << dht_put_record_to_seeds(&seeds, opts.timeout_sec, dht_tomb_key_hex(target_id + ""), "tomb", &rec)
+}
+
+pub fn dht_publish_tombstone(opts &CliOpts, home string, cfg &Config, mlog &MicrologState) int {
+    << dht_publish_raw_tombstone(opts, home, cfg, cfg.agent_id + "", &mlog.events)
+}
+
+fn make_fail_rd(target_id string) ReachDescriptor {
+    << ReachDescriptor{
+        ok: false, agent_id: target_id + "", kv: 0, pk_id_b64: "", ek_kem_b64: "",
+        udp_endpoints: []string{}, home_relays: []string{},
+        issued_at: 0, expires_at: 0, microlog: []string{}, raw_json: ""
+    }
+}
+
+pub fn dht_resolve_peer(opts &CliOpts, home string, cfg &Config, target_id string) ReachDescriptor {
+    seeds := resolve_seed_urls(opts, cfg, home + "")
+    tomb_k := dht_tomb_key_hex(target_id + "")
+    reach_k := dht_reach_key_hex(target_id + "")
+    empty := ""
+
+    // 1. Check Tombstone-Wins across disjoint seeds first
+    for i in 0:seeds.len {
+        rt := http_call_anon(seeds[i] + "", opts.timeout_sec, "GET", "/v4/dht/get?key=" + tomb_k, &empty, "")
+        if rt.ok {
+            dt := json.parse(&rt.body)
+            if dt.ok() && dt.is_dict(dt.root()) && dt.has(dt.root(), "record") {
+                rec_s := json_stringify_node(&dt, dt.get(dt.root(), "record"))
+                evs := parse_events_json_array(&rec_s)
+                mst := merge_peer_microlog(home + "", &evs, 1)
+                if mst.revoked || mst.frozen_equivocation {
+                    << make_fail_rd(target_id + "")
+                }
+            }
+        }
+    }
+
+    // 2. Query ReachDescriptor across seeds and take highest valid seq/issued_at
+    $best := make_fail_rd(target_id + "")
+    for i in 0:seeds.len {
+        rr := http_call_anon(seeds[i] + "", opts.timeout_sec, "GET", "/v4/dht/get?key=" + reach_k, &empty, "")
+        if !rr.ok { -> }
+        dr := json.parse(&rr.body)
+        if !dr.ok() || !dr.is_dict(dr.root()) || !dr.has(dr.root(), "record") { -> }
+        rec_s := json_stringify_node(&dr, dr.get(dr.root(), "record"))
+        cand := verify_reach_descriptor(&rec_s, 1)
+        if !cand.ok || cand.agent_id != target_id { -> }
+        mst := merge_peer_microlog(home + "", &cand.microlog, 1)
+        if !mst.ok || mst.revoked || mst.frozen_equivocation {
+            << make_fail_rd(target_id + "")
+        }
+        if !best.ok || cand.kv > best.kv || cand.issued_at > best.issued_at {
+            best = clone_reach_descriptor(&cand)
+        }
+    }
+    if best.ok {
+        write_quiet(home + "/dht/reach_" + target_id + ".json", best.raw_json + "\n")
+        << best
+    }
+    cached := os.read(home + "/dht/reach_" + target_id + ".json") >>> (err) { << make_fail_rd(target_id + "") }
+    << verify_reach_descriptor(&cached, 1)
+}
+
+pub fn cmd_dht(opts &CliOpts, args []string) int {
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext dht <publish|resolve|routing>", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    rest := slice_args(&args, 1)
+    home := resolve_home_dir(opts)
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+
+    if sub == "publish" {
+        $fs := flag.new_set("dht publish")
+        fs.define_string("udp", "", "Comma-separated direct UDP host:port endpoints")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext dht publish [--udp <host:port>]")
+        udp_fl := fs.get_string("udp")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+        mlog := load_self_microlog(home + "")
+        if !mlog.ok || mlog.revoked {
+            << emit_err(opts, "ERR_AUTH", 0, "self microlog invalid or revoked", 0, EXIT_AUTH)
+        }
+        ms := load_master_seed(home + "") >>> (err) {
+            << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+        }
+        dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        $udps := []string{}
+        if udp_fl.len > 0 {
+            parts := strings.split(&udp_fl, ",")
+            for i in 0:parts.len {
+                s := strings.trim_space(&parts[i])
+                if s.len > 0 { udps.push(s) }
+            }
+        }
+        cnt := dht_publish_self_reach(opts, home + "", &cfg, &mlog, &dk.sk_id_bytes, &udps)
+        if !opts.offline && cnt > 0 {
+            _ := generate_and_publish_prekeys(opts, home + "", &cfg, &mlog, &dk.sk_id_bytes, dk.sk_id_b64 + "", 6)
+        }
+        if opts.json_mode {
+            println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"ok\":true,\"published_seeds\":" + strconv.itoa(cnt) + "}")
+        } else {
+            println("published ReachDescriptor for " + cfg.agent_id + " to " + strconv.itoa(cnt) + " seed(s)")
+        }
+        << EXIT_OK
+    }
+
+    if sub == "resolve" {
+        if rest.len == 0 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext dht resolve <agent_id>", 0, EXIT_USAGE)
+        }
+        tid := rest[0] + ""
+        rd := dht_resolve_peer(opts, home + "", &cfg, tid + "")
+        pst := load_peer_state(home + "", tid + "")
+        if pst.frozen_equivocation {
+            << emit_err(opts, "ERR_EQUIVOCATION_FROZEN", 0, pst.err_msg + "", 0, EXIT_EQUIVOCATION)
+        }
+        if pst.revoked {
+            << emit_err(opts, "ERR_IDENTITY_REVOKED", 0, "peer identity is permanently revoked", 0, EXIT_AUTH)
+        }
+        if !rd.ok {
+            << emit_err(opts, "ERR_NOT_FOUND", 404, "peer ReachDescriptor not found: " + tid, 0, EXIT_NOT_FOUND)
+        }
+        println(rd.raw_json)
+        << EXIT_OK
+    }
+
+    if sub == "routing" {
+        my_k := dht_node_key_hex(cfg.agent_id + "")
+        rels := load_active_relays(home + "")
+        $items := []string{}
+        for i in 0:rels.len {
+            rk := dht_node_key_hex(rels[i].relay_id + "")
+            dist := dht_xor_distance_hex(&my_k, &rk)
+            sk := dht_subnet_bucket_key(rels[i].http_url + "")
+            items.push("{\"pinned\":true,\"relay_id\":" + json.quote(&rels[i].relay_id) + ",\"subnet_key\":" + json.quote(&sk) + ",\"xor_distance\":" + json.quote(&dist) + "}")
+        }
+        println("{\"node_key\":" + json.quote(&my_k) + ",\"ok\":true,\"peers\":[" + strings.join(items, ",") + "]}")
+        << EXIT_OK
+    }
+
+    if sub == "filter-eclipse" {
+        $fs := flag.new_set("dht filter-eclipse")
+        fs.define_string("endpoints", "", "Comma-separated candidate endpoints to filter by /24 and /48 subnet diversity")
+        fs.define_int("max-per-subnet", 1, "Maximum candidates admitted per /24 IPv4 or /48 IPv6 prefix")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext dht filter-eclipse --endpoints <csv> [--max-per-subnet 1]")
+        ep_fl := fs.get_string("endpoints")
+        max_fl := fs.get_int("max-per-subnet")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+        parts := strings.split(&ep_fl, ",")
+        admitted := filter_subnet_diverse_endpoints(&parts, max_fl)
+        println("{\"admitted\":" + format_str_array_json(&admitted) + ",\"admitted_count\":" + strconv.itoa(admitted.len) + ",\"input_count\":" + strconv.itoa(parts.len) + ",\"ok\":true}")
+        << EXIT_OK
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "unknown dht subcommand: " + sub, 0, EXIT_USAGE)
+}

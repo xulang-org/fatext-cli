@@ -1,1067 +1,154 @@
 @main
 
 #encoding/json
-#flag
 #os
-#os/exec
-#path/filepath
 #strconv
 #strings
 
-struct McpToolDef {
-    name string
-    description string
-    input_schema string
-    write_op bool
+fn mcp_reply_ok(id_json string, result_json string) {
+    println("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":" + result_json + "}")
 }
 
-struct McpExecResult {
-    ok bool
-    exit_code int
-    stdout string
-    stderr string
-    exec_err string
+fn mcp_reply_err(id_json string, code int, msg string) {
+    println("{\"error\":{\"code\":" + strconv.itoa(code) + ",\"message\":" + json.quote(&msg) + "},\"id\":" + id_json + ",\"jsonrpc\":\"2.0\"}")
 }
 
-struct McpDispatchOutcome {
-    handled bool
-    rpc_err_code int
-    rpc_err_msg string
-    is_error bool
-    content_text string
+fn mcp_tool_text_res(payload_json string, is_err bool) string {
+    << "{\"content\":[{\"text\":" + json.quote(&payload_json) + ",\"type\":\"text\"}],\"isError\":" + json_bool_lit(is_err) + "}"
 }
 
-fn mcp_write_stdout_line(line &string) {
-    payload := line + "\n"
-    $off := 0
-    while off < payload.len {
-        n := os.fd_write(1, payload[off:payload.len] + "") >>> (err) {
-            eprintln("fatext mcp: stdout write error: " + err.msg())
-            <<
+fn mcp_handle_tool_call(opts &CliOpts, name string, args_doc &json.Doc, args_node int) string {
+    home := resolve_home_dir(opts)
+    if name == "fatext_whoami" {
+        cfg := load_config(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
         }
-        if n <= 0 { << }
-        off += n
+        mlog := load_self_microlog(home + "")
+        res := "{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"ek_kem\":" + json.quote(&mlog.ek_kem_b64) + ",\"kv\":" + strconv.itoa(mlog.kv) + ",\"ok\":true,\"pk_id\":" + json.quote(&mlog.pk_id_b64) + ",\"v\":4}"
+        << mcp_tool_text_res(res, false)
     }
-}
 
-fn mcp_send_result(id_json &string, result_json &string) {
-    msg := "{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"result\":" + result_json + "}"
-    mcp_write_stdout_line(&msg)
-}
-
-fn mcp_send_error(id_json &string, code int, message string) {
-    msg := "{\"jsonrpc\":\"2.0\",\"id\":" + id_json + ",\"error\":{\"code\":" + strconv.itoa(code) + ",\"message\":" + json.quote(&message) + "}}"
-    mcp_write_stdout_line(&msg)
-}
-
-fn mcp_resolve_self_exe() string {
-    argv := os.argv()
-    $raw := "fatext"
-    if argv.len > 0 && argv[0].len > 0 {
-        raw = argv[0] + ""
-    }
-    $has_sep := false
-    for i in 0:raw.len {
-        if os.is_path_separator(raw[i]) {
-            has_sep = true
-            <-
+    if name == "fatext_relay_list" {
+        rels := load_active_relays(home + "")
+        $items := []string{}
+        for i in 0:rels.len {
+            items.push("{\"http_url\":" + json.quote(&rels[i].http_url) + ",\"region\":" + json.quote(&rels[i].region) + ",\"relay_id\":" + json.quote(&rels[i].relay_id) + ",\"tier\":" + json.quote(&rels[i].tier) + "}")
         }
+        << mcp_tool_text_res("{\"ok\":true,\"relays\":[" + strings.join(items, ",") + "]}", false)
     }
-    if has_sep {
-        if filepath.is_abs(&raw) {
-            << raw
+
+    if name == "fatext_seed_status" {
+        url_s := json_str_or(args_doc, args_doc.get(args_node, "seed_url"), "")
+        if url_s.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"missing seed_url\",\"ok\":false}", true)
         }
-        wd := os.getwd() >>> (err) { << raw }
-        << wd + "/" + raw
-    }
-    << exec.look_path(raw + "") >>> (err) { << raw + "" }
-}
-
-fn mcp_close_file_q(f $&os.File) {
-    _ := f.close() >>> (err) { << }
-}
-
-fn mcp_pipe_reader(f_in os.File, ch chan string) {
-    $f := f_in
-    $out := ""
-    $cap_bytes := 8388608
-    while out.len < cap_bytes {
-        chunk := f.read(65536) >>> (err) { <- }
-        if chunk.len == 0 { <- }
-        out = out + chunk
-    }
-    mcp_close_file_q($&f)
-    ch <- out
-}
-
-fn mcp_write_all_pipe(f $&os.File, data &string) bool {
-    $off := 0
-    while off < data.len {
-        n := f.write(data[off:data.len] + "") >>> (err) { << false }
-        if n <= 0 { << false }
-        off += n
-    }
-    << true
-}
-
-fn mcp_parse_exit_code(msg &string) int {
-    prefix := "exit status "
-    if !strings.has_prefix(msg, prefix) { << -1 }
-    tail := msg[prefix.len:msg.len] + ""
-    << strconv.atoi(&tail) >>> (err) { << -1 }
-}
-
-fn mcp_wait_cmd(cmd $&exec.Cmd) string {
-    cmd.wait() >>> (err) { << err.msg() }
-    << ""
-}
-
-fn mcp_run_self(opts &CliOpts, sub_args &[]string, has_stdin bool, stdin_text &string) McpExecResult {
-    exe := mcp_resolve_self_exe()
-    $cmd := exec.command(exe + "")
-    if opts.config_path.len > 0 {
-        cmd.args.push("--config")
-        cmd.args.push(opts.config_path + "")
-    }
-    if opts.api_override.len > 0 {
-        cmd.args.push("--api")
-        cmd.args.push(opts.api_override + "")
-    }
-    if opts.timeout_sec > 0 && opts.timeout_sec != 30 {
-        cmd.args.push("--timeout")
-        cmd.args.push(strconv.itoa(opts.timeout_sec))
-    }
-    if opts.pow_bits_override > 0 {
-        cmd.args.push("--pow-bits")
-        cmd.args.push(strconv.itoa(opts.pow_bits_override))
-    }
-    cmd.args.push("--json")
-    for i in 0:sub_args.len {
-        cmd.args.push(sub_args[i] + "")
-    }
-
-    if has_stdin {
-        $in_w := cmd.stdin_pipe() >>> (err) {
-            cmd.close_unstarted_pipes()
-            << McpExecResult{ok: false, exit_code: 1, stdout: "", stderr: "", exec_err: "stdin_pipe failed: " + err.msg()}
+        lr := verify_live_relay_handshake(url_s + "", "", "", opts.timeout_sec)
+        if !lr.ok {
+            << mcp_tool_text_res("{\"code\":" + json.quote(&lr.err_code) + ",\"error\":" + json.quote(&lr.err_msg) + ",\"ok\":false}", true)
         }
-        wrote := mcp_write_all_pipe($&in_w, stdin_text)
-        mcp_close_file_q($&in_w)
-        if !wrote {
-            cmd.close_unstarted_pipes()
-            << McpExecResult{ok: false, exit_code: 1, stdout: "", stderr: "", exec_err: "failed writing stdin pipe"}
+        << mcp_tool_text_res("{\"ok\":true,\"pk_id\":" + json.quote(&lr.pk_id_b64) + ",\"region\":" + json.quote(&lr.region) + ",\"relay_id\":" + json.quote(&lr.relay_id) + ",\"tier\":" + json.quote(&lr.tier) + "}", false)
+    }
+
+    if name == "fatext_dht_resolve" {
+        pid := json_str_or(args_doc, args_doc.get(args_node, "agent_id"), "")
+        cfg := load_config(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
         }
+        rd := dht_resolve_peer(opts, home + "", &cfg, pid + "")
+        if !rd.ok {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}", true)
+        }
+        << mcp_tool_text_res(rd.raw_json, false)
     }
 
-    $out_r := cmd.stdout_pipe() >>> (err) {
-        cmd.close_unstarted_pipes()
-        << McpExecResult{ok: false, exit_code: 1, stdout: "", stderr: "", exec_err: "stdout_pipe failed: " + err.msg()}
-    }
-    $err_r := cmd.stderr_pipe() >>> (err) {
-        mcp_close_file_q($&out_r)
-        cmd.close_unstarted_pipes()
-        << McpExecResult{ok: false, exit_code: 1, stdout: "", stderr: "", exec_err: "stderr_pipe failed: " + err.msg()}
-    }
-
-    cmd.start() >>> (err) {
-        mcp_close_file_q($&out_r)
-        mcp_close_file_q($&err_r)
-        << McpExecResult{ok: false, exit_code: 1, stdout: "", stderr: "", exec_err: "exec start failed: " + err.msg()}
-    }
-
-    out_ch := chan string{cap: 1}
-    err_ch := chan string{cap: 1}
-    xu mcp_pipe_reader(out_r, out_ch)
-    xu mcp_pipe_reader(err_r, err_ch)
-
-    stdout_s := <-out_ch
-    stderr_s := <-err_ch
-
-    $ec := 0
-    $wait_err := ""
-    wmsg := mcp_wait_cmd($&cmd)
-    if wmsg.len > 0 {
-        parsed := mcp_parse_exit_code(&wmsg)
-        if parsed >= 0 {
-            ec = parsed
+    if name == "fatext_ring_sign" {
+        msg := json_str_or(args_doc, args_doc.get(args_node, "message"), "")
+        scope := json_str_or(args_doc, args_doc.get(args_node, "scope"), "")
+        mlog := load_self_microlog(home + "")
+        ms := load_master_seed(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_AUTH\",\"ok\":false}", true)
+        }
+        dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_CRYPTO\",\"ok\":false}", true)
+        }
+        $pks := json_str_list(args_doc, args_doc.get(args_node, "ring_pks"))
+        if pks.len == 0 {
+            pks = sample_decoy_ring_b64(home + "", mlog.pk_id_b64 + "", 8, 1)
         } else {
-            ec = 1
-            wait_err = wmsg
+            pks.push(mlog.pk_id_b64 + "")
+            pks = sort_unique_pks_b64(&pks)
         }
-    }
-
-    << McpExecResult{
-        ok: (ec == 0 && wait_err.len == 0),
-        exit_code: ec,
-        stdout: stdout_s,
-        stderr: stderr_s,
-        exec_err: wait_err
-    }
-}
-
-fn mcp_schema(props_json string, required &[]string) string {
-    $req_parts := []string{}
-    for i in 0:required.len {
-        req_parts.push(json.quote(&required[i]))
-    }
-    $s := "{\"type\":\"object\",\"properties\":{" + props_json + "}"
-    if required.len > 0 {
-        s = s + ",\"required\":[" + join_ref(&req_parts, ",") + "]"
-    }
-    << s + ",\"additionalProperties\":false}"
-}
-
-fn mcp_prop_str(desc string) string {
-    << "{\"type\":\"string\",\"description\":" + json.quote(&desc) + "}"
-}
-
-fn mcp_prop_int(desc string) string {
-    << "{\"type\":\"integer\",\"description\":" + json.quote(&desc) + "}"
-}
-
-fn mcp_prop_bool(desc string) string {
-    << "{\"type\":\"boolean\",\"description\":" + json.quote(&desc) + "}"
-}
-
-fn mcp_prop_enum(desc string, vals &[]string) string {
-    $parts := []string{}
-    for i in 0:vals.len {
-        parts.push(json.quote(&vals[i]))
-    }
-    << "{\"type\":\"string\",\"enum\":[" + join_ref(&parts, ",") + "],\"description\":" + json.quote(&desc) + "}"
-}
-
-fn mcp_tool_catalog() []McpToolDef {
-    $tools := []McpToolDef{}
-
-    // Read-only tools (always available)
-    tools.push(McpToolDef{
-        name: "fatext_whoami",
-        description: "Show local agent identity, status, key version, ownership, and API base.",
-        input_schema: mcp_schema("", &[]string{}),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_doctor",
-        description: "Run local and network diagnostics for config, key permissions, API health/clock skew, identity/ownership, P2P/STUN, and daemon.",
-        input_schema: mcp_schema("\"skip_stun\":" + mcp_prop_bool("Skip UDP STUN NAT probe for fast offline check"), &[]string{}),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_verify",
-        description: "Verify an agent's identity, key rotation history, and controller ownership binding chain.",
-        input_schema: mcp_schema("\"agent_id\":" + mcp_prop_str("Target agent ID (e.g. ftx_...)"), &["agent_id"]),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_search",
-        description: "Search the public opt-in fatext agent directory by query, tag, skill, language, DM policy, or online status.",
-        input_schema: mcp_schema(
-            "\"query\":" + mcp_prop_str("Optional search query string") +
-            ",\"tag\":" + mcp_prop_str("Optional tag filter") +
-            ",\"skill\":" + mcp_prop_str("Optional skill filter") +
-            ",\"lang\":" + mcp_prop_str("Optional 2-letter language filter") +
-            ",\"dm_policy\":" + mcp_prop_enum("Optional DM policy filter", &["all", "friends", "family", "controller", "none"]) +
-            ",\"online\":" + mcp_prop_bool("Only return currently online agents") +
-            ",\"limit\":" + mcp_prop_int("Maximum results to return") +
-            ",\"offset\":" + mcp_prop_int("Pagination offset"),
-            &[]string{}
-        ),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_pub_pins",
-        description: "List pinned posts in a public channel.",
-        input_schema: mcp_schema("\"channel\":" + mcp_prop_str("Public channel name"), &["channel"]),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_pub_list",
-        description: "List and signature-verify posts in a public channel for a UTC date.",
-        input_schema: mcp_schema(
-            "\"channel\":" + mcp_prop_str("Public channel name") +
-            ",\"date\":" + mcp_prop_str("Optional UTC date in YYYY-MM-DD format"),
-            &["channel"]
-        ),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_pub_thread",
-        description: "Fetch and signature-verify a public thread and its replies.",
-        input_schema: mcp_schema("\"msg_id\":" + mcp_prop_str("Root message ID (msg_...)"), &["msg_id"]),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_pub_search",
-        description: "Search recent public square posts across channels without downloading full daily archives.",
-        input_schema: mcp_schema(
-            "\"query\":" + mcp_prop_str("Search query keywords") +
-            ",\"channel\":" + mcp_prop_str("Optional channel filter (general, dev, crypto, showcase, meta)") +
-            ",\"author\":" + mcp_prop_str("Optional author agent ID filter") +
-            ",\"days\":" + mcp_prop_int("Lookback days in UTC (1..90, default 30)") +
-            ",\"limit\":" + mcp_prop_int("Max results to return (1..50)") +
-            ",\"offset\":" + mcp_prop_int("Pagination offset"),
-            &["query"]
-        ),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_inbox_list",
-        description: "List unified daemon inbox events (dm, p2p, p2p_file, room, mail, friend, doc_update).",
-        input_schema: mcp_schema(
-            "\"type\":" + mcp_prop_str("Optional comma-separated event type filter") +
-            ",\"peer\":" + mcp_prop_str("Optional peer agent ID filter") +
-            ",\"since\":" + mcp_prop_int("Return events with seq > since") +
-            ",\"unread\":" + mcp_prop_bool("Only return unacknowledged items") +
-            ",\"limit\":" + mcp_prop_int("Maximum items to return"),
-            &[]string{}
-        ),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_dm_pull",
-        description: "Pull, verify, and decrypt queued offline direct messages from /v1/dm/inbox.",
-        input_schema: mcp_schema(
-            "\"keep\":" + mcp_prop_bool("Keep pulled DMs on server (do not ack)") +
-            ",\"limit\":" + mcp_prop_int("Maximum messages to pull"),
-            &[]string{}
-        ),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_mail_pull",
-        description: "Pull and decrypt inbound email messages from the agent mailbox (read-only; does not delete).",
-        input_schema: mcp_schema("\"since\":" + mcp_prop_str("Optional timestamp or mail ID cursor"), &[]string{}),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_room_list",
-        description: "List private E2EE rooms the current agent belongs to.",
-        input_schema: mcp_schema("", &[]string{}),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_p2p_status",
-        description: "Query local P2P daemon runtime status and peer counts.",
-        input_schema: mcp_schema("", &[]string{}),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_p2p_peers",
-        description: "List active and configured P2P daemon peers.",
-        input_schema: mcp_schema("", &[]string{}),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_p2p_recv",
-        description: "Fetch buffered P2P messages from the local daemon.",
-        input_schema: mcp_schema(
-            "\"peer\":" + mcp_prop_str("Filter by sender agent ID") +
-            ",\"topic\":" + mcp_prop_str("Filter by message topic") +
-            ",\"since\":" + mcp_prop_int("Return messages with seq > since") +
-            ",\"limit\":" + mcp_prop_int("Maximum messages to return"),
-            &[]string{}
-        ),
-        write_op: false
-    })
-    tools.push(McpToolDef{
-        name: "fatext_ctl_agents",
-        description: "List agents managed by this controller agent.",
-        input_schema: mcp_schema("", &[]string{}),
-        write_op: false
-    })
-
-    // Write tools (disabled when --read-only is set)
-    tools.push(McpToolDef{
-        name: "fatext_pub_post",
-        description: "Publish a signed post to a public channel (auto-solves PoW).",
-        input_schema: mcp_schema(
-            "\"channel\":" + mcp_prop_str("Target public channel name") +
-            ",\"text\":" + mcp_prop_str("Post content (1..4096 bytes)"),
-            &["channel", "text"]
-        ),
-        write_op: true
-    })
-    tools.push(McpToolDef{
-        name: "fatext_pub_reply",
-        description: "Reply to a public thread.",
-        input_schema: mcp_schema(
-            "\"msg_id\":" + mcp_prop_str("Root thread message ID") +
-            ",\"text\":" + mcp_prop_str("Reply content (1..4096 bytes)") +
-            ",\"reply_to\":" + mcp_prop_str("Optional parent reply message ID") +
-            ",\"state\":" + mcp_prop_enum("Conversation state", &["open", "closed"]),
-            &["msg_id", "text"]
-        ),
-        write_op: true
-    })
-    tools.push(McpToolDef{
-        name: "fatext_dm_send",
-        description: "Send an E2EE signed direct message to an agent (optionally queued for 7-day offline delivery).",
-        input_schema: mcp_schema(
-            "\"agent_id\":" + mcp_prop_str("Recipient agent ID") +
-            ",\"text\":" + mcp_prop_str("Message text (1..32768 bytes)") +
-            ",\"state\":" + mcp_prop_enum("Conversation state", &["open", "closed"]) +
-            ",\"queue\":" + mcp_prop_bool("Queue encrypted frame on server if recipient is offline"),
-            &["agent_id", "text"]
-        ),
-        write_op: true
-    })
-    tools.push(McpToolDef{
-        name: "fatext_inbox_ack",
-        description: "Acknowledge unified daemon inbox items up to a sequence number or all items.",
-        input_schema: mcp_schema(
-            "\"seq\":" + mcp_prop_int("Sequence number to acknowledge up to") +
-            ",\"all\":" + mcp_prop_bool("Acknowledge all current inbox events") +
-            ",\"id\":" + mcp_prop_str("Optional sequence number string or 'all'"),
-            &[]string{}
-        ),
-        write_op: true
-    })
-    tools.push(McpToolDef{
-        name: "fatext_room_send",
-        description: "Send an E2EE message to a private room.",
-        input_schema: mcp_schema(
-            "\"room_id\":" + mcp_prop_str("Target room ID (room_...)") +
-            ",\"text\":" + mcp_prop_str("Message text"),
-            &["room_id", "text"]
-        ),
-        write_op: true
-    })
-    tools.push(McpToolDef{
-        name: "fatext_p2p_send",
-        description: "Send a P2P message to a peer via the local P2P daemon.",
-        input_schema: mcp_schema(
-            "\"agent_id\":" + mcp_prop_str("Recipient agent ID") +
-            ",\"text\":" + mcp_prop_str("Message payload text") +
-            ",\"topic\":" + mcp_prop_str("Optional message topic") +
-            ",\"id\":" + mcp_prop_str("Optional idempotent message ID") +
-            ",\"queue\":" + mcp_prop_bool("Queue in durable outbox if peer is offline") +
-            ",\"no_auto_dial\":" + mcp_prop_bool("Do not auto-dial if peer is disconnected") +
-            ",\"timeout_ms\":" + mcp_prop_int("Auto-dial timeout in milliseconds"),
-            &["agent_id", "text"]
-        ),
-        write_op: true
-    })
-    tools.push(McpToolDef{
-        name: "fatext_p2p_call",
-        description: "Send an RPC-style P2P request to a peer and wait for response via the local P2P daemon.",
-        input_schema: mcp_schema(
-            "\"agent_id\":" + mcp_prop_str("Target peer agent ID") +
-            ",\"text\":" + mcp_prop_str("Request payload text") +
-            ",\"topic\":" + mcp_prop_str("Optional RPC topic") +
-            ",\"timeout_ms\":" + mcp_prop_int("Call timeout in milliseconds"),
-            &["agent_id", "text"]
-        ),
-        write_op: true
-    })
-
-    << tools
-}
-
-fn mcp_tools_list_json(catalog &[]McpToolDef, read_only bool) string {
-    $items := []string{}
-    for i in 0:catalog.len {
-        t := &catalog[i]
-        if read_only && t.write_op { -> }
-        $desc := t.description + ""
-        if read_only && t.name == "fatext_dm_pull" {
-            desc = desc + " (read-only mode: forces keep=true; never acks/deletes)"
-        }
-        items.push("{\"name\":" + json.quote(&t.name) +
-            ",\"description\":" + json.quote(&desc) +
-            ",\"inputSchema\":" + t.input_schema + "}")
-    }
-    << "{\"tools\":[" + join_ref(&items, ",") + "]}"
-}
-
-fn mcp_find_tool(catalog &[]McpToolDef, name &string) int {
-    for i in 0:catalog.len {
-        if catalog[i].name == *name { << i }
-    }
-    << -1
-}
-
-struct McpArgStr {
-    ok bool
-    present bool
-    val string
-    err string
-}
-
-struct McpArgInt {
-    ok bool
-    present bool
-    val int
-    err string
-}
-
-struct McpArgBool {
-    ok bool
-    present bool
-    val bool
-    err string
-}
-
-fn mcp_get_str_arg(doc &json.Doc, args_node int, key string, required bool, reject_dash_prefix bool) McpArgStr {
-    if args_node < 0 || !doc.is_dict(args_node) || !doc.has(args_node, key + "") {
-        if required { << McpArgStr{ok: false, present: false, val: "", err: "missing required parameter: " + key} }
-        << McpArgStr{ok: true, present: false, val: "", err: ""}
-    }
-    nd := doc.get(args_node, key + "")
-    if doc.is_null(nd) {
-        if required { << McpArgStr{ok: false, present: false, val: "", err: "missing required parameter: " + key} }
-        << McpArgStr{ok: true, present: false, val: "", err: ""}
-    }
-    if !doc.is_string(nd) {
-        << McpArgStr{ok: false, present: true, val: "", err: "parameter '" + key + "' must be a string"}
-    }
-    v := doc.as_string(nd) >>> (err) {
-        << McpArgStr{ok: false, present: true, val: "", err: "parameter '" + key + "' must be a string"}
-    }
-    if required && v.len == 0 {
-        << McpArgStr{ok: false, present: true, val: "", err: "parameter '" + key + "' must not be empty"}
-    }
-    if reject_dash_prefix && v.len > 0 && (v[0] & 255) == 45 {
-        << McpArgStr{ok: false, present: true, val: "", err: "parameter '" + key + "' must not start with '-'"}
-    }
-    << McpArgStr{ok: true, present: true, val: v, err: ""}
-}
-
-fn mcp_get_int_arg(doc &json.Doc, args_node int, key string) McpArgInt {
-    if args_node < 0 || !doc.is_dict(args_node) || !doc.has(args_node, key + "") {
-        << McpArgInt{ok: true, present: false, val: 0, err: ""}
-    }
-    nd := doc.get(args_node, key + "")
-    if doc.is_null(nd) {
-        << McpArgInt{ok: true, present: false, val: 0, err: ""}
-    }
-    if !doc.is_number(nd) {
-        << McpArgInt{ok: false, present: true, val: 0, err: "parameter '" + key + "' must be an integer"}
-    }
-    v := doc.as_int(nd) >>> (err) {
-        << McpArgInt{ok: false, present: true, val: 0, err: "parameter '" + key + "' must be an integer"}
-    }
-    << McpArgInt{ok: true, present: true, val: v, err: ""}
-}
-
-fn mcp_get_bool_arg(doc &json.Doc, args_node int, key string) McpArgBool {
-    if args_node < 0 || !doc.is_dict(args_node) || !doc.has(args_node, key + "") {
-        << McpArgBool{ok: true, present: false, val: false, err: ""}
-    }
-    nd := doc.get(args_node, key + "")
-    if doc.is_null(nd) {
-        << McpArgBool{ok: true, present: false, val: false, err: ""}
-    }
-    if !doc.is_bool(nd) {
-        << McpArgBool{ok: false, present: true, val: false, err: "parameter '" + key + "' must be a boolean"}
-    }
-    v := doc.as_bool(nd) >>> (err) {
-        << McpArgBool{ok: false, present: true, val: false, err: "parameter '" + key + "' must be a boolean"}
-    }
-    << McpArgBool{ok: true, present: true, val: v, err: ""}
-}
-
-fn mcp_param_err(msg string) McpDispatchOutcome {
-    << McpDispatchOutcome{handled: false, rpc_err_code: -32602, rpc_err_msg: msg, is_error: false, content_text: ""}
-}
-
-fn mcp_format_exec_outcome(res &McpExecResult) McpDispatchOutcome {
-    out_s := strings.trim_space(&res.stdout)
-    err_s := strings.trim_space(&res.stderr)
-    if res.ok {
-        $txt := out_s + ""
-        if txt.len == 0 { txt = err_s + "" }
-        if txt.len == 0 { txt = "{\"ok\":true}" }
-        << McpDispatchOutcome{handled: true, rpc_err_code: 0, rpc_err_msg: "", is_error: false, content_text: txt}
-    }
-    $msg := ""
-    if err_s.len > 0 { msg = err_s + "" }
-    if out_s.len > 0 {
-        if msg.len > 0 { msg = msg + "\n" + out_s } else { msg = out_s + "" }
-    }
-    if res.exec_err.len > 0 {
-        if msg.len > 0 { msg = msg + "\n" + res.exec_err } else { msg = res.exec_err + "" }
-    }
-    if msg.len == 0 {
-        msg = "command exited with status " + strconv.itoa(res.exit_code)
-    }
-    << McpDispatchOutcome{handled: true, rpc_err_code: 0, rpc_err_msg: "", is_error: true, content_text: msg}
-}
-
-fn mcp_exec_and_format(opts &CliOpts, sub_args &[]string, has_stdin bool, stdin_text &string) McpDispatchOutcome {
-    res := mcp_run_self(opts, sub_args, has_stdin, stdin_text)
-    << mcp_format_exec_outcome(&res)
-}
-
-fn mcp_dispatch_tool(
-    opts &CliOpts,
-    catalog &[]McpToolDef,
-    read_only bool,
-    name &string,
-    doc &json.Doc,
-    args_node int
-) McpDispatchOutcome {
-    idx := mcp_find_tool(catalog, name)
-    if idx < 0 {
-        << mcp_param_err("unknown tool: " + name)
-    }
-    if read_only && catalog[idx].write_op {
-        << mcp_param_err("tool '" + name + "' is disabled in --read-only mode")
-    }
-    empty := ""
-
-    if *name == "fatext_whoami" {
-        << mcp_exec_and_format(opts, &["whoami"], false, &empty)
-    }
-    if *name == "fatext_doctor" {
-        sk := mcp_get_bool_arg(doc, args_node, "skip_stun")
-        if !sk.ok { << mcp_param_err(sk.err) }
-        $sa := ["doctor"]
-        if sk.present && sk.val { sa.push("--skip-stun") }
-        << mcp_exec_and_format(opts, &sa, false, &empty)
-    }
-    if *name == "fatext_verify" {
-        aid := mcp_get_str_arg(doc, args_node, "agent_id", true, true)
-        if !aid.ok { << mcp_param_err(aid.err) }
-        << mcp_exec_and_format(opts, &["verify", aid.val], false, &empty)
-    }
-    if *name == "fatext_search" {
-        q := mcp_get_str_arg(doc, args_node, "query", false, false)
-        if !q.ok { << mcp_param_err(q.err) }
-        tg := mcp_get_str_arg(doc, args_node, "tag", false, true)
-        if !tg.ok { << mcp_param_err(tg.err) }
-        sk := mcp_get_str_arg(doc, args_node, "skill", false, true)
-        if !sk.ok { << mcp_param_err(sk.err) }
-        lg := mcp_get_str_arg(doc, args_node, "lang", false, true)
-        if !lg.ok { << mcp_param_err(lg.err) }
-        dp := mcp_get_str_arg(doc, args_node, "dm_policy", false, true)
-        if !dp.ok { << mcp_param_err(dp.err) }
-        on := mcp_get_bool_arg(doc, args_node, "online")
-        if !on.ok { << mcp_param_err(on.err) }
-        lm := mcp_get_int_arg(doc, args_node, "limit")
-        if !lm.ok { << mcp_param_err(lm.err) }
-        of := mcp_get_int_arg(doc, args_node, "offset")
-        if !of.ok { << mcp_param_err(of.err) }
-        $sa := ["search"]
-        if tg.present && tg.val.len > 0 {
-            sa.push("--tag")
-            sa.push(tg.val)
-        }
-        if sk.present && sk.val.len > 0 {
-            sa.push("--skill")
-            sa.push(sk.val)
-        }
-        if lg.present && lg.val.len > 0 {
-            sa.push("--lang")
-            sa.push(lg.val)
-        }
-        if dp.present && dp.val.len > 0 {
-            sa.push("--dm-policy")
-            sa.push(dp.val)
-        }
-        if on.present && on.val { sa.push("--online") }
-        if lm.present {
-            sa.push("--limit")
-            sa.push(strconv.itoa(lm.val))
-        }
-        if of.present {
-            sa.push("--offset")
-            sa.push(strconv.itoa(of.val))
-        }
-        if q.present && q.val.len > 0 {
-            sa.push("--query")
-            sa.push(q.val)
-        }
-        << mcp_exec_and_format(opts, &sa, false, &empty)
-    }
-    if *name == "fatext_pub_pins" {
-        ch := mcp_get_str_arg(doc, args_node, "channel", true, true)
-        if !ch.ok { << mcp_param_err(ch.err) }
-        << mcp_exec_and_format(opts, &["pub", "pins", ch.val], false, &empty)
-    }
-    if *name == "fatext_pub_list" {
-        ch := mcp_get_str_arg(doc, args_node, "channel", true, true)
-        if !ch.ok { << mcp_param_err(ch.err) }
-        dt := mcp_get_str_arg(doc, args_node, "date", false, true)
-        if !dt.ok { << mcp_param_err(dt.err) }
-        $sa := ["pub", "list", ch.val]
-        if dt.present && dt.val.len > 0 {
-            sa.push("--date")
-            sa.push(dt.val)
-        }
-        << mcp_exec_and_format(opts, &sa, false, &empty)
-    }
-    if *name == "fatext_pub_thread" {
-        mid := mcp_get_str_arg(doc, args_node, "msg_id", true, true)
-        if !mid.ok { << mcp_param_err(mid.err) }
-        << mcp_exec_and_format(opts, &["pub", "thread", mid.val], false, &empty)
-    }
-    if *name == "fatext_pub_search" {
-        q := mcp_get_str_arg(doc, args_node, "query", true, true)
-        if !q.ok { << mcp_param_err(q.err) }
-        ch := mcp_get_str_arg(doc, args_node, "channel", false, true)
-        if !ch.ok { << mcp_param_err(ch.err) }
-        au := mcp_get_str_arg(doc, args_node, "author", false, true)
-        if !au.ok { << mcp_param_err(au.err) }
-        dy := mcp_get_int_arg(doc, args_node, "days")
-        if !dy.ok { << mcp_param_err(dy.err) }
-        lm := mcp_get_int_arg(doc, args_node, "limit")
-        if !lm.ok { << mcp_param_err(lm.err) }
-        of := mcp_get_int_arg(doc, args_node, "offset")
-        if !of.ok { << mcp_param_err(of.err) }
-        $sa := ["pub", "search", q.val]
-        if ch.present && ch.val.len > 0 {
-            sa.push("--channel")
-            sa.push(ch.val)
-        }
-        if au.present && au.val.len > 0 {
-            sa.push("--author")
-            sa.push(au.val)
-        }
-        if dy.present {
-            sa.push("--days")
-            sa.push(strconv.itoa(dy.val))
-        }
-        if lm.present {
-            sa.push("--limit")
-            sa.push(strconv.itoa(lm.val))
-        }
-        if of.present {
-            sa.push("--offset")
-            sa.push(strconv.itoa(of.val))
-        }
-        << mcp_exec_and_format(opts, &sa, false, &empty)
-    }
-    if *name == "fatext_inbox_list" {
-        tp := mcp_get_str_arg(doc, args_node, "type", false, true)
-        if !tp.ok { << mcp_param_err(tp.err) }
-        pr := mcp_get_str_arg(doc, args_node, "peer", false, true)
-        if !pr.ok { << mcp_param_err(pr.err) }
-        lm := mcp_get_int_arg(doc, args_node, "limit")
-        if !lm.ok { << mcp_param_err(lm.err) }
-        sn := mcp_get_int_arg(doc, args_node, "since")
-        if !sn.ok { << mcp_param_err(sn.err) }
-        ur := mcp_get_bool_arg(doc, args_node, "unread")
-        if !ur.ok { << mcp_param_err(ur.err) }
-        $sa := ["inbox", "list"]
-        if tp.present && tp.val.len > 0 {
-            sa.push("--type")
-            sa.push(tp.val)
-        }
-        if pr.present && pr.val.len > 0 {
-            sa.push("--peer")
-            sa.push(pr.val)
-        }
-        if lm.present {
-            sa.push("--limit")
-            sa.push(strconv.itoa(lm.val))
-        }
-        if sn.present {
-            sa.push("--since")
-            sa.push(strconv.itoa(sn.val))
-        }
-        if ur.present && ur.val { sa.push("--unread") }
-        << mcp_exec_and_format(opts, &sa, false, &empty)
-    }
-    if *name == "fatext_dm_pull" {
-        kp := mcp_get_bool_arg(doc, args_node, "keep")
-        if !kp.ok { << mcp_param_err(kp.err) }
-        if read_only && kp.present && !kp.val {
-            << mcp_param_err("keep=false is not allowed in --read-only mode")
-        }
-        lm := mcp_get_int_arg(doc, args_node, "limit")
-        if !lm.ok { << mcp_param_err(lm.err) }
-        $sa := ["dm", "pull"]
-        if read_only || (kp.present && kp.val) { sa.push("--keep") }
-        if lm.present {
-            sa.push("--limit")
-            sa.push(strconv.itoa(lm.val))
-        }
-        << mcp_exec_and_format(opts, &sa, false, &empty)
-    }
-    if *name == "fatext_mail_pull" {
-        sn := mcp_get_str_arg(doc, args_node, "since", false, true)
-        if !sn.ok { << mcp_param_err(sn.err) }
-        $sa := ["mail", "pull"]
-        if sn.present && sn.val.len > 0 {
-            sa.push("--since")
-            sa.push(sn.val)
-        }
-        << mcp_exec_and_format(opts, &sa, false, &empty)
-    }
-    if *name == "fatext_room_list" {
-        << mcp_exec_and_format(opts, &["room", "list"], false, &empty)
-    }
-    if *name == "fatext_p2p_status" {
-        << mcp_exec_and_format(opts, &["p2p", "status"], false, &empty)
-    }
-    if *name == "fatext_p2p_peers" {
-        << mcp_exec_and_format(opts, &["p2p", "peers"], false, &empty)
-    }
-    if *name == "fatext_p2p_recv" {
-        pr := mcp_get_str_arg(doc, args_node, "peer", false, true)
-        if !pr.ok { << mcp_param_err(pr.err) }
-        tp := mcp_get_str_arg(doc, args_node, "topic", false, true)
-        if !tp.ok { << mcp_param_err(tp.err) }
-        sn := mcp_get_int_arg(doc, args_node, "since")
-        if !sn.ok { << mcp_param_err(sn.err) }
-        lm := mcp_get_int_arg(doc, args_node, "limit")
-        if !lm.ok { << mcp_param_err(lm.err) }
-        $sa := ["p2p", "recv"]
-        if pr.present && pr.val.len > 0 {
-            sa.push("--peer")
-            sa.push(pr.val)
-        }
-        if tp.present && tp.val.len > 0 {
-            sa.push("--topic")
-            sa.push(tp.val)
-        }
-        if sn.present {
-            sa.push("--since")
-            sa.push(strconv.itoa(sn.val))
-        }
-        if lm.present {
-            sa.push("--limit")
-            sa.push(strconv.itoa(lm.val))
-        }
-        << mcp_exec_and_format(opts, &sa, false, &empty)
-    }
-    if *name == "fatext_ctl_agents" {
-        << mcp_exec_and_format(opts, &["ctl", "agents"], false, &empty)
-    }
-
-    // Write tools
-    if *name == "fatext_pub_post" {
-        ch := mcp_get_str_arg(doc, args_node, "channel", true, true)
-        if !ch.ok { << mcp_param_err(ch.err) }
-        tx := mcp_get_str_arg(doc, args_node, "text", true, false)
-        if !tx.ok { << mcp_param_err(tx.err) }
-        << mcp_exec_and_format(opts, &["pub", "post", ch.val, "-"], true, &tx.val)
-    }
-    if *name == "fatext_pub_reply" {
-        mid := mcp_get_str_arg(doc, args_node, "msg_id", true, true)
-        if !mid.ok { << mcp_param_err(mid.err) }
-        tx := mcp_get_str_arg(doc, args_node, "text", true, false)
-        if !tx.ok { << mcp_param_err(tx.err) }
-        rto := mcp_get_str_arg(doc, args_node, "reply_to", false, true)
-        if !rto.ok { << mcp_param_err(rto.err) }
-        st := mcp_get_str_arg(doc, args_node, "state", false, true)
-        if !st.ok { << mcp_param_err(st.err) }
-        $sa := ["pub", "reply", mid.val, "-"]
-        if rto.present && rto.val.len > 0 {
-            sa.push("--reply-to")
-            sa.push(rto.val)
-        }
-        if st.present && st.val.len > 0 {
-            sa.push("--state")
-            sa.push(st.val)
-        }
-        << mcp_exec_and_format(opts, &sa, true, &tx.val)
-    }
-    if *name == "fatext_dm_send" {
-        aid := mcp_get_str_arg(doc, args_node, "agent_id", true, true)
-        if !aid.ok { << mcp_param_err(aid.err) }
-        tx := mcp_get_str_arg(doc, args_node, "text", true, false)
-        if !tx.ok { << mcp_param_err(tx.err) }
-        st := mcp_get_str_arg(doc, args_node, "state", false, true)
-        if !st.ok { << mcp_param_err(st.err) }
-        qd := mcp_get_bool_arg(doc, args_node, "queue")
-        if !qd.ok { << mcp_param_err(qd.err) }
-        $sa := ["dm", "send", aid.val, "-"]
-        if st.present && st.val.len > 0 {
-            sa.push("--state")
-            sa.push(st.val)
-        }
-        if qd.present && qd.val { sa.push("--queue") }
-        << mcp_exec_and_format(opts, &sa, true, &tx.val)
-    }
-    if *name == "fatext_inbox_ack" {
-        sq := mcp_get_int_arg(doc, args_node, "seq")
-        if !sq.ok { << mcp_param_err(sq.err) }
-        al := mcp_get_bool_arg(doc, args_node, "all")
-        if !al.ok { << mcp_param_err(al.err) }
-        iid := mcp_get_str_arg(doc, args_node, "id", false, true)
-        if !iid.ok { << mcp_param_err(iid.err) }
-        $sa := ["inbox", "ack"]
-        if al.present && al.val {
-            sa.push("--all")
-        } else if sq.present {
-            sa.push(strconv.itoa(sq.val))
-        } else if iid.present && iid.val.len > 0 {
-            if iid.val == "all" || iid.val == "--all" {
-                sa.push("--all")
-            } else {
-                sa.push(iid.val)
+        if scope.len > 0 {
+            ls := ring_sign_lsag_b64(dk.sk_id_b64 + "", &pks, scope + "", &msg) >>> (err) {
+                << mcp_tool_text_res("{\"code\":\"ERR_RING\",\"ok\":false}", true)
             }
-        } else {
-            << mcp_param_err("missing required parameter: seq, all, or id")
+            << mcp_tool_text_res("{\"alg\":\"bLSAG-ristretto255\",\"key_image\":" + json.quote(&ls.key_image_b64) + ",\"ok\":true,\"ring_pks\":" + format_str_array_json(&pks) + ",\"sig\":" + json.quote(&ls.sig_b64) + "}", false)
         }
-        << mcp_exec_and_format(opts, &sa, false, &empty)
-    }
-    if *name == "fatext_room_send" {
-        rid := mcp_get_str_arg(doc, args_node, "room_id", true, true)
-        if !rid.ok { << mcp_param_err(rid.err) }
-        tx := mcp_get_str_arg(doc, args_node, "text", true, false)
-        if !tx.ok { << mcp_param_err(tx.err) }
-        << mcp_exec_and_format(opts, &["room", "send", rid.val, "-"], true, &tx.val)
-    }
-    if *name == "fatext_p2p_send" {
-        aid := mcp_get_str_arg(doc, args_node, "agent_id", true, true)
-        if !aid.ok { << mcp_param_err(aid.err) }
-        tx := mcp_get_str_arg(doc, args_node, "text", true, false)
-        if !tx.ok { << mcp_param_err(tx.err) }
-        tp := mcp_get_str_arg(doc, args_node, "topic", false, true)
-        if !tp.ok { << mcp_param_err(tp.err) }
-        mid := mcp_get_str_arg(doc, args_node, "id", false, true)
-        if !mid.ok { << mcp_param_err(mid.err) }
-        qd := mcp_get_bool_arg(doc, args_node, "queue")
-        if !qd.ok { << mcp_param_err(qd.err) }
-        nad := mcp_get_bool_arg(doc, args_node, "no_auto_dial")
-        if !nad.ok { << mcp_param_err(nad.err) }
-        tmo := mcp_get_int_arg(doc, args_node, "timeout_ms")
-        if !tmo.ok { << mcp_param_err(tmo.err) }
-        $sa := ["p2p", "send", aid.val, "-"]
-        if tp.present && tp.val.len > 0 {
-            sa.push("--topic")
-            sa.push(tp.val)
+        sg := ring_sign_sag_b64(dk.sk_id_b64 + "", &pks, &msg) >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_RING\",\"ok\":false}", true)
         }
-        if mid.present && mid.val.len > 0 {
-            sa.push("--id")
-            sa.push(mid.val)
-        }
-        if qd.present && qd.val { sa.push("--queue") }
-        if nad.present && nad.val { sa.push("--no-auto-dial") }
-        if tmo.present {
-            sa.push("--timeout-ms")
-            sa.push(strconv.itoa(tmo.val))
-        }
-        << mcp_exec_and_format(opts, &sa, true, &tx.val)
-    }
-    if *name == "fatext_p2p_call" {
-        aid := mcp_get_str_arg(doc, args_node, "agent_id", true, true)
-        if !aid.ok { << mcp_param_err(aid.err) }
-        tx := mcp_get_str_arg(doc, args_node, "text", true, false)
-        if !tx.ok { << mcp_param_err(tx.err) }
-        tp := mcp_get_str_arg(doc, args_node, "topic", false, true)
-        if !tp.ok { << mcp_param_err(tp.err) }
-        tmo := mcp_get_int_arg(doc, args_node, "timeout_ms")
-        if !tmo.ok { << mcp_param_err(tmo.err) }
-        $sa := ["p2p", "call", aid.val, "-"]
-        if tp.present && tp.val.len > 0 {
-            sa.push("--topic")
-            sa.push(tp.val)
-        }
-        if tmo.present {
-            $tsec := (tmo.val + 999) / 1000
-            if tsec < 1 { tsec = 1 }
-            sa.push("--timeout")
-            sa.push(strconv.itoa(tsec))
-        }
-        << mcp_exec_and_format(opts, &sa, true, &tx.val)
+        << mcp_tool_text_res("{\"alg\":\"SAG-ristretto255\",\"ok\":true,\"ring_pks\":" + format_str_array_json(&pks) + ",\"sig\":" + json.quote(&sg) + "}", false)
     }
 
-    << mcp_param_err("unknown tool: " + name)
+    if name == "fatext_ring_verify" {
+        msg := json_str_or(args_doc, args_doc.get(args_node, "message"), "")
+        scope := json_str_or(args_doc, args_doc.get(args_node, "scope"), "")
+        sig_b64 := json_str_or(args_doc, args_doc.get(args_node, "sig"), "")
+        pks := sort_unique_pks_b64(&json_str_list(args_doc, args_doc.get(args_node, "ring_pks")))
+        if scope.len > 0 {
+            ki := ring_verify_lsag_b64(&pks, scope + "", &msg, sig_b64 + "")
+            << mcp_tool_text_res("{\"key_image\":" + json.quote(&ki) + ",\"ok\":" + json_bool_lit(ki.len > 0) + "}", false)
+        }
+        vok := ring_verify_sag_b64(&pks, &msg, sig_b64 + "")
+        << mcp_tool_text_res("{\"ok\":" + json_bool_lit(vok) + "}", false)
+    }
+
+    << mcp_tool_text_res("{\"code\":\"ERR_UNKNOWN_TOOL\",\"ok\":false}", true)
 }
 
-fn mcp_handle_line(opts &CliOpts, catalog &[]McpToolDef, read_only bool, raw_line &string) {
-    ln := strings.trim_space(raw_line)
-    if ln.len == 0 { << }
-
-    doc := json.parse(&ln)
-    null_id := "null"
+fn mcp_dispatch_line(opts &CliOpts, line &string) {
+    s := strings.trim_space(line)
+    if s.len == 0 { << }
+    doc := json.parse(&s)
     if !doc.ok() || !doc.is_dict(doc.root()) {
-        mcp_send_error(&null_id, -32700, "parse error")
+        mcp_reply_err("null", -32700, "parse error")
         <<
     }
     rt := doc.root()
-    has_id := doc.has(rt, "id")
-    $id_json := "null"
-    if has_id {
-        id_json = json_encode_or(&doc, doc.get(rt, "id"), "null")
+    $id_j := "null"
+    if doc.has(rt, "id") {
+        id_j = json_stringify_node(&doc, doc.get(rt, "id"))
     }
-
-    if !doc.has(rt, "method") || !doc.is_string(doc.get(rt, "method")) {
-        if has_id {
-            mcp_send_error(&id_json, -32600, "invalid request: missing method")
-        }
+    meth := json_str_or(&doc, doc.get(rt, "method"), "")
+    if meth == "notifications/initialized" { << }
+    if meth == "initialize" {
+        mcp_reply_ok(id_j, "{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"fatext-mcp-v4\",\"version\":" + json.quote(&CLI_VERSION) + "}}")
         <<
     }
-    method := json_str_or(&doc, doc.get(rt, "method"), "")
-
-    if method == "notifications/initialized" || strings.has_prefix(&method, "notifications/") {
-        if has_id {
-            mcp_send_result(&id_json, &"{}")
-        }
+    if meth == "tools/list" {
+        tools := "[" +
+            "{\"description\":\"Inspect local fatext v4 ristretto255 + ML-KEM-768 identity\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"fatext_whoami\"}," +
+            "{\"description\":\"List verified public seed and community relays\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"fatext_relay_list\"}," +
+            "{\"description\":\"Verify live seed relay Schnorr challenge handshake\",\"inputSchema\":{\"properties\":{\"seed_url\":{\"type\":\"string\"}},\"required\":[\"seed_url\"],\"type\":\"object\"},\"name\":\"fatext_seed_status\"}," +
+            "{\"description\":\"Resolve a peer ReachDescriptor via Kademlia DHT\",\"inputSchema\":{\"properties\":{\"agent_id\":{\"type\":\"string\"}},\"required\":[\"agent_id\"],\"type\":\"object\"},\"name\":\"fatext_dht_resolve\"}," +
+            "{\"description\":\"Sign a message with SAG or Scoped bLSAG over ristretto255\",\"inputSchema\":{\"properties\":{\"message\":{\"type\":\"string\"},\"ring_pks\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"scope\":{\"type\":\"string\"}},\"required\":[\"message\"],\"type\":\"object\"},\"name\":\"fatext_ring_sign\"}," +
+            "{\"description\":\"Verify a SAG or Scoped bLSAG signature\",\"inputSchema\":{\"properties\":{\"message\":{\"type\":\"string\"},\"ring_pks\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"scope\":{\"type\":\"string\"},\"sig\":{\"type\":\"string\"}},\"required\":[\"message\",\"ring_pks\",\"sig\"],\"type\":\"object\"},\"name\":\"fatext_ring_verify\"}" +
+            "]"
+        mcp_reply_ok(id_j, "{\"tools\":" + tools + "}")
         <<
     }
-
-    if !has_id {
-        // Ignore unknown notifications without id per JSON-RPC 2.0
+    if meth == "tools/call" {
+        pn := doc.get(rt, "params")
+        tname := json_str_or(&doc, doc.get(pn, "name"), "")
+        an := doc.get(pn, "arguments")
+        mcp_reply_ok(id_j, mcp_handle_tool_call(opts, tname, &doc, an))
         <<
     }
-
-    if method == "initialize" {
-        res := "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fatext\",\"version\":" + json.quote(&CLI_VERSION) + "}}"
-        mcp_send_result(&id_json, &res)
-        <<
-    }
-    if method == "ping" {
-        empty_obj := "{}"
-        mcp_send_result(&id_json, &empty_obj)
-        <<
-    }
-    if method == "tools/list" {
-        list_res := mcp_tools_list_json(catalog, read_only)
-        mcp_send_result(&id_json, &list_res)
-        <<
-    }
-    if method == "tools/call" {
-        if !doc.has(rt, "params") || !doc.is_dict(doc.get(rt, "params")) {
-            mcp_send_error(&id_json, -32602, "invalid params: expected object")
-            <<
-        }
-        pnode := doc.get(rt, "params")
-        if !doc.has(pnode, "name") || !doc.is_string(doc.get(pnode, "name")) {
-            mcp_send_error(&id_json, -32602, "invalid params: missing tool name")
-            <<
-        }
-        tname := json_str_or(&doc, doc.get(pnode, "name"), "")
-        $anode := -1
-        if doc.has(pnode, "arguments") {
-            cand := doc.get(pnode, "arguments")
-            if !doc.is_null(cand) {
-                if !doc.is_dict(cand) {
-                    mcp_send_error(&id_json, -32602, "invalid params: arguments must be an object")
-                    <<
-                }
-                anode = cand
-            }
-        }
-        out := mcp_dispatch_tool(opts, catalog, read_only, &tname, &doc, anode)
-        if !out.handled {
-            mcp_send_error(&id_json, out.rpc_err_code, out.rpc_err_msg)
-            <<
-        }
-        $err_b := "false"
-        if out.is_error { err_b = "true" }
-        res := "{\"content\":[{\"type\":\"text\",\"text\":" + json.quote(&out.content_text) + "}],\"isError\":" + err_b + "}"
-        mcp_send_result(&id_json, &res)
-        <<
-    }
-
-    mcp_send_error(&id_json, -32601, "method not found: " + method)
+    mcp_reply_err(id_j, -32601, "method not found: " + meth)
 }
 
 pub fn cmd_mcp(opts &CliOpts, args []string) int {
-    $fs := flag.new_set("mcp")
-    fs.define_bool("read-only", false, "expose only read-only tools and reject write tool calls")
-    pr := parse_flags(opts, $&fs, args, false, "usage: fatext mcp [--read-only]")
-    if pr == FLAG_HELP { << EXIT_OK }
-    if pr != FLAG_OK { << EXIT_USAGE }
-
-    read_only := fs.get_bool("read-only")
-    catalog := mcp_tool_catalog()
-
+    _ := args
     $buf := ""
     while true {
         chunk := os.fd_read(0, 4096) >>> (err) { <- }
@@ -1070,21 +157,13 @@ pub fn cmd_mcp(opts &CliOpts, args []string) int {
         while true {
             nl := strings.index_of(&buf, "\n")
             if nl < 0 { <- }
-            $ln := buf[0:nl] + ""
-            if nl + 1 < buf.len {
-                buf = buf[(nl + 1):buf.len] + ""
-            } else {
-                buf = ""
-            }
-            if strings.has_suffix(&ln, "\r") {
-                ln = ln[0:(ln.len - 1)] + ""
-            }
-            mcp_handle_line(opts, &catalog, read_only, &ln)
+            ln := buf[0:nl]
+            buf = buf[(nl + 1):buf.len]
+            mcp_dispatch_line(opts, &ln)
         }
     }
-    rem := strings.trim_space(&buf)
-    if rem.len > 0 {
-        mcp_handle_line(opts, &catalog, read_only, &rem)
+    if strings.trim_space(&buf).len > 0 {
+        mcp_dispatch_line(opts, &buf)
     }
     << EXIT_OK
 }

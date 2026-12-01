@@ -1,0 +1,90 @@
+@main
+
+#encoding/json
+#flag
+#strconv
+#strings
+
+pub fn cmd_vote(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("vote")
+    fs.define_string("topic", "general", "Topic channel of target message")
+    fs.define_int("val", 1, "Vote value (+1 or -1)")
+    fs.define_string("ring", "", "Comma-separated ring member pk_id Base64 list")
+    rc := parse_flags(opts, $&fs, args, true, "usage: fatext vote <msg_id> --topic <topic> [--val 1|-1] [--ring <pks>]")
+    topic_fl := fs.get_string("topic")
+    val_fl := fs.get_int("val")
+    ring_fl := fs.get_string("ring")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
+    if fs.narg() < 1 {
+        << emit_err(opts, "ERR_USAGE", 0, "missing <msg_id>", 0, EXIT_USAGE)
+    }
+    target_id := fs.arg(0)
+    v := val_fl
+    if v != 1 && v != -1 {
+        << emit_err(opts, "ERR_USAGE", 0, "--val must be 1 or -1", 0, EXIT_USAGE)
+    }
+
+    home := resolve_home_dir(opts)
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self identity invalid or revoked", 0, EXIT_AUTH)
+    }
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+    seeds := resolve_seed_urls(opts, &cfg, home + "")
+    $ring_pks := []string{}
+    if ring_fl.len > 0 {
+        admit_self_to_seed_ring_pools(&seeds, opts.timeout_sec, &mlog.events)
+        $parts := strings.split(&ring_fl, ",")
+        parts.push(dk.pk_id_b64 + "")
+        ring_pks = sort_unique_pks_b64(&parts)
+    } else {
+        ring_pks = sample_seed_canonical_ring_b64(&seeds, opts.timeout_sec, home + "", dk.pk_id_b64 + "", &mlog.events, 16)
+    }
+    if ring_pks.len < 2 {
+        << emit_err(opts, "ERR_RING_TOO_SMALL", 0, "ring vote requires >= 2 verified ring members", 0, EXIT_CRYPTO)
+    }
+    sc := scope_topic_action(target_id + "")
+    vmsg := "fatext-v4-vote\n" + target_id + "\n" + strconv.itoa(v)
+    ls := ring_sign_lsag_b64(dk.sk_id_b64 + "", &ring_pks, sc + "", &vmsg) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+    topic := topic_fl + ""
+    vote_json := "{\"auth\":\"ring_lsag\",\"key_image\":" + json.quote(&ls.key_image_b64) +
+        ",\"ring\":" + format_str_array_json(&ring_pks) +
+        ",\"scope\":" + json.quote(&sc) +
+        ",\"sig\":" + json.quote(&ls.sig_b64) +
+        ",\"target_id\":" + json.quote(&target_id) +
+        ",\"topic\":" + json.quote(&topic) +
+        ",\"type\":\"vote\",\"v\":4,\"val\":" + strconv.itoa(v) + "}"
+
+    $ok_cnt := 0
+    $dup := false
+    $rej := false
+    for i in 0:seeds.len {
+        r := http_call_anon(seeds[i] + "", opts.timeout_sec, "POST", "/v4/topics/" + topic, &vote_json, "")
+        if r.ok {
+            ok_cnt += 1
+        } else if r.status == 409 {
+            dup = true
+        } else if r.status == 403 {
+            rej = true
+        }
+    }
+    if ok_cnt == 0 && dup {
+        << emit_err(opts, "ERR_DUPLICATE_VOTE", 409, "duplicate key_image vote rejected for target " + target_id, 0, EXIT_RATE_LIMITED)
+    }
+    if ok_cnt == 0 && rej {
+        << emit_err(opts, "ERR_UNVERIFIED_RING_MEMBER", 403, "seed rejected topic vote ring membership or signature", 0, EXIT_CRYPTO)
+    }
+    println("{\"key_image\":" + json.quote(&ls.key_image_b64) + ",\"ok\":true,\"published_seeds\":" + strconv.itoa(ok_cnt) + ",\"target_id\":" + json.quote(&target_id) + ",\"val\":" + strconv.itoa(v) + "}")
+    << EXIT_OK
+}

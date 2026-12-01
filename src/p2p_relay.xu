@@ -1,7 +1,6 @@
 @main
 
 #crypto/rand
-#crypto/rsa
 #crypto/tls
 #encoding/base64
 #net
@@ -58,11 +57,11 @@ pub fn p2p_relay_url_from_api(api_base string) string {
     low := strings.to_lower(&s)
     if strings.has_prefix(&low, "https://") {
         if s.len <= 8 { << "" }
-        << "wss://" + s[8:s.len] + "/v1/p2p/relay"
+        << sch_wss() + s[8:s.len] + "/v4/relay"
     }
-    if strings.has_prefix(&low, "http://") {
+    if strings.has_prefix(&low, sch_http()) {
         if s.len <= 7 { << "" }
-        << "ws://" + s[7:s.len] + "/v1/p2p/relay"
+        << sch_ws() + s[7:s.len] + "/v4/relay"
     }
     << ""
 }
@@ -202,6 +201,62 @@ fn relay_strip_port(host string) string {
         << host[0:first_col]
     }
     << host + ""
+}
+
+fn relay_is_loopback_host(h &string) bool {
+    << *h == "127.0.0.1" || *h == "localhost" || *h == "::1"
+}
+
+fn relay_api_is_local_dev(api_base string) bool {
+    if os.getenv("FATEXT_P2P_ALLOW_LOCAL_RELAY") == "1" { << true }
+    ab := strings.trim_space(&api_base)
+    if ab.len == 0 { << false }
+    $au := url.new_url()
+    au.parse(ab + "") >>> (err) { << false }
+    if strings.to_lower(&au.scheme()) != "http" { << false }
+    ah := strings.to_lower(&relay_strip_port(au.host() + ""))
+    << relay_is_loopback_host(&ah)
+}
+
+pub fn p2p_is_safe_remote_relay_url(raw string, api_base string) bool {
+    s := strings.trim_space(&raw)
+    if s.len == 0 { << false }
+    $u := url.new_url()
+    u.parse(s + "") >>> (err) { << false }
+    sc := strings.to_lower(&u.scheme())
+    if (sc != "ws" && sc != "wss") || !u.has_auth || u.host().len == 0 {
+        << false
+    }
+    host := strings.to_lower(&relay_strip_port(u.host() + ""))
+    if host.len == 0 { << false }
+    if relay_api_is_local_dev(api_base + "") && relay_is_loopback_host(&host) {
+        << true
+    }
+    if sc != "wss" { << false }
+    if host == "localhost" ||
+       strings.has_suffix(&host, ".localhost") ||
+       strings.has_suffix(&host, ".local") ||
+       strings.has_suffix(&host, ".internal") ||
+       strings.has_suffix(&host, ".lan") ||
+       strings.has_suffix(&host, ".localdomain") ||
+       strings.has_suffix(&host, ".arpa") {
+        << false
+    }
+    ip_lit := net.parse_ip(&host)
+    if ip_lit.len > 0 {
+        << cli_is_public_ip_bytes(&ip_lit)
+    }
+    if cli_host_has_numeric_ip_obfuscation(&host) {
+        << false
+    }
+    ips := net.lookup_ip(host + "") >>> (err) { << false }
+    if ips.len == 0 { << false }
+    for i in 0:ips.len {
+        if !cli_is_public_ip_bytes(&ips[i]) {
+            << false
+        }
+    }
+    << true
 }
 
 fn relay_nc_close_q(nc $&net.Conn) {
@@ -587,13 +642,13 @@ fn relay_verify_upgrade_resp(hdr_part &string, expected_accept &string) bool {
     }
     if !has_upgrade || !has_conn { << false }
     if got_accept != *expected_accept { << false }
-    if got_proto.len > 0 && strings.to_lower(&got_proto) != "fatext-relay-ws-v1" {
+    if got_proto.len > 0 && strings.to_lower(&got_proto) != "fatext-relay-ws-v4" {
         << false
     }
     << true
 }
 
-fn relay_open_conn(relay_url string, agent_id string, priv &rsa.PrivateKey, session string, peer_id string, timeout_ns int) RelayConn {
+fn relay_open_conn(relay_url string, agent_id string, sk_id_b64 string, session string, peer_id string, timeout_ns int) RelayConn {
     fail_rc := RelayConn{is_tls: false, fd: -1, nc: net.closed_conn(), tc: tls.closed_conn(), buf: ""}
     clean_url := strings.trim_space(&relay_url)
     if clean_url.len == 0 { << fail_rc }
@@ -666,10 +721,10 @@ fn relay_open_conn(relay_url string, agent_id string, priv &rsa.PrivateKey, sess
     expected_accept := websocket.compute_accept_key(ws_key + "")
 
     $auth_hdrs := ""
-    if agent_id.len > 0 {
+    if agent_id.len > 0 && sk_id_b64.len > 0 {
         ts := strconv.itoa(time.now_time().unix())
         empty := ""
-        sig := sign_http_request(priv, "GET", path_and_query + "", ts + "", &empty) >>> (err) {
+        sig := sign_http_v4(sk_id_b64 + "", "GET", path_and_query + "", ts + "", &empty) >>> (err) {
             relay_conn_close($&rc)
             << fail_rc
         }
@@ -685,7 +740,7 @@ fn relay_open_conn(relay_url string, agent_id string, priv &rsa.PrivateKey, sess
         "Connection: Upgrade\r\n" +
         "Sec-WebSocket-Key: " + ws_key + "\r\n" +
         "Sec-WebSocket-Version: 13\r\n" +
-        "Sec-WebSocket-Protocol: fatext-relay-ws-v1\r\n" +
+        "Sec-WebSocket-Protocol: fatext-relay-ws-v4\r\n" +
         auth_hdrs + "\r\n"
 
     if !relay_conn_write_all($&rc, &req) {
@@ -723,9 +778,9 @@ fn relay_open_conn(relay_url string, agent_id string, priv &rsa.PrivateKey, sess
     << rc
 }
 
-pub fn p2p_relay_connect(relay_url string, agent_id string, priv &rsa.PrivateKey, session string, peer_id string, timeout_ns int) P2PRelayHandle {
+pub fn p2p_relay_connect(relay_url string, agent_id string, sk_id_b64 string, session string, peer_id string, timeout_ns int) P2PRelayHandle {
     clean_url := strings.trim_space(&relay_url)
-    rc := relay_open_conn(clean_url + "", agent_id + "", priv, session + "", peer_id + "", timeout_ns)
+    rc := relay_open_conn(clean_url + "", agent_id + "", sk_id_b64 + "", session + "", peer_id + "", timeout_ns)
     if rc.fd < 0 { << empty_p2p_relay_handle() }
 
     tx_ch := chan string{cap: 128}
@@ -747,7 +802,7 @@ pub fn p2p_relay_connect(relay_url string, agent_id string, priv &rsa.PrivateKey
 fn p2p_relay_async_starter(
     relay_url string,
     agent_id string,
-    priv_pem string,
+    sk_id_b64 string,
     session string,
     peer_id string,
     timeout_ns int,
@@ -757,12 +812,7 @@ fn p2p_relay_async_starter(
     closed_ch chan int,
     ready_ch chan int
 ) {
-    priv := decode_rsa_private_pem(&priv_pem) >>> (err) {
-        close(closed_ch)
-        ready_ch <- 0
-        <<
-    }
-    $rc := relay_open_conn(relay_url + "", agent_id + "", &priv, session + "", peer_id + "", timeout_ns)
+    $rc := relay_open_conn(relay_url + "", agent_id + "", sk_id_b64 + "", session + "", peer_id + "", timeout_ns)
     if rc.fd < 0 {
         close(closed_ch)
         ready_ch <- 0
@@ -786,7 +836,7 @@ fn p2p_relay_async_starter(
 pub fn p2p_relay_connect_async(
     relay_url string,
     agent_id string,
-    priv_pem string,
+    sk_id_b64 string,
     session string,
     peer_id string,
     timeout_ns int,
@@ -797,7 +847,7 @@ pub fn p2p_relay_connect_async(
     rx_ch := chan string{cap: 128}
     stop_ch := chan int{cap: 1}
     closed_ch := chan int{cap: 1}
-    xu p2p_relay_async_starter(clean_url + "", agent_id + "", priv_pem + "", session + "", peer_id + "", timeout_ns, tx_ch, rx_ch, stop_ch, closed_ch, ready_ch)
+    xu p2p_relay_async_starter(clean_url + "", agent_id + "", sk_id_b64 + "", session + "", peer_id + "", timeout_ns, tx_ch, rx_ch, stop_ch, closed_ch, ready_ch)
     << P2PRelayHandle{
         active: false,
         url: clean_url,

@@ -1,0 +1,243 @@
+@main
+
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#errors
+#strconv
+#strings
+
+pub struct MicrologEvent {
+    pub raw_json string
+    pub event_hash string
+    pub ev_type string
+    pub agent_id string
+    pub seq int
+    pub prev string
+    pub kv int
+    pub pk_id_b64 string
+    pub ek_kem_b64 string
+    pub created_at int
+    pub pow_bits int
+    pub pow_nonce int
+    pub successor_id string
+    pub human_commit string
+    pub recovery_pk_b64 string
+    pub next_recovery_commit string
+    pub reason string
+    pub ts int
+    pub sig_b64 string
+    pub sig_prev_b64 string
+}
+
+pub struct MicrologState {
+    pub ok bool
+    pub err_code string
+    pub err_msg string
+    pub agent_id string
+    pub kv int
+    pub pk_id_b64 string
+    pub ek_kem_b64 string
+    pub created_at int
+    pub pow_bits int
+    pub pow_nonce int
+    pub seq int
+    pub head_hash string
+    pub human_commit string
+    pub recovery_commit string
+    pub recovery_count int
+    pub revoked bool
+    pub revoke_reason string
+    pub frozen_equivocation bool
+    pub events []string
+}
+
+pub fn mlog_event_hash(ev_json &string) string {
+    << hex.encode_to_string(sha3.sum256_bytes(ev_json + ""))
+}
+
+pub fn mlog_unsigned_jcs(ev &MicrologEvent) string {
+    t := ev.ev_type + ""
+    if t == "genesis" {
+        << "{\"agent_id\":" + json.quote(&ev.agent_id) +
+            ",\"created_at\":" + strconv.itoa(ev.created_at) +
+            ",\"ek_kem\":" + json.quote(&ev.ek_kem_b64) +
+            ",\"kv\":" + strconv.itoa(ev.kv) +
+            ",\"pk_id\":" + json.quote(&ev.pk_id_b64) +
+            ",\"pow_bits\":" + strconv.itoa(ev.pow_bits) +
+            ",\"pow_nonce\":" + strconv.itoa(ev.pow_nonce) +
+            ",\"seq\":0,\"type\":\"genesis\"}"
+    }
+    if t == "rotate" {
+        << "{\"agent_id\":" + json.quote(&ev.agent_id) +
+            ",\"ek_kem\":" + json.quote(&ev.ek_kem_b64) +
+            ",\"kv\":" + strconv.itoa(ev.kv) +
+            ",\"pk_id\":" + json.quote(&ev.pk_id_b64) +
+            ",\"prev_hash\":" + json.quote(&ev.prev) +
+            ",\"seq\":" + strconv.itoa(ev.seq) +
+            ",\"ts\":" + strconv.itoa(ev.ts) +
+            ",\"type\":\"rotate\"}"
+    }
+    if t == "human_commit" || t == "recovery_commit" {
+        << "{\"agent_id\":" + json.quote(&ev.agent_id) +
+            ",\"commitment\":" + json.quote(&ev.human_commit) +
+            ",\"prev_hash\":" + json.quote(&ev.prev) +
+            ",\"seq\":" + strconv.itoa(ev.seq) +
+            ",\"ts\":" + strconv.itoa(ev.ts) +
+            ",\"type\":" + json.quote(&t) + "}"
+    }
+    if t == "recover" {
+        << "{\"agent_id\":" + json.quote(&ev.agent_id) +
+            ",\"ek_kem\":" + json.quote(&ev.ek_kem_b64) +
+            ",\"kv\":" + strconv.itoa(ev.kv) +
+            ",\"next_recovery_commit\":" + json.quote(&ev.next_recovery_commit) +
+            ",\"pk_id\":" + json.quote(&ev.pk_id_b64) +
+            ",\"pk_recovery\":" + json.quote(&ev.recovery_pk_b64) +
+            ",\"prev_hash\":" + json.quote(&ev.prev) +
+            ",\"seq\":" + strconv.itoa(ev.seq) +
+            ",\"ts\":" + strconv.itoa(ev.ts) +
+            ",\"type\":\"recover\"}"
+    }
+    if t == "revoke" {
+        << "{\"agent_id\":" + json.quote(&ev.agent_id) +
+            ",\"prev_hash\":" + json.quote(&ev.prev) +
+            ",\"reason\":" + json.quote(&ev.reason) +
+            ",\"seq\":" + strconv.itoa(ev.seq) +
+            ",\"successor_id\":" + json.quote(&ev.successor_id) +
+            ",\"ts\":" + strconv.itoa(ev.ts) +
+            ",\"type\":\"revoke\"}"
+    }
+    << ""
+}
+
+pub fn mlog_signed_jcs(ev &MicrologEvent) string {
+    t := ev.ev_type + ""
+    if t == "genesis" {
+        << "{\"agent_id\":" + json.quote(&ev.agent_id) +
+            ",\"created_at\":" + strconv.itoa(ev.created_at) +
+            ",\"ek_kem\":" + json.quote(&ev.ek_kem_b64) +
+            ",\"kv\":" + strconv.itoa(ev.kv) +
+            ",\"pk_id\":" + json.quote(&ev.pk_id_b64) +
+            ",\"pow_bits\":" + strconv.itoa(ev.pow_bits) +
+            ",\"pow_nonce\":" + strconv.itoa(ev.pow_nonce) +
+            ",\"seq\":0,\"sig\":" + json.quote(&ev.sig_b64) +
+            ",\"type\":\"genesis\"}"
+    }
+    if t == "rotate" {
+        << "{\"agent_id\":" + json.quote(&ev.agent_id) +
+            ",\"ek_kem\":" + json.quote(&ev.ek_kem_b64) +
+            ",\"kv\":" + strconv.itoa(ev.kv) +
+            ",\"pk_id\":" + json.quote(&ev.pk_id_b64) +
+            ",\"prev_hash\":" + json.quote(&ev.prev) +
+            ",\"seq\":" + strconv.itoa(ev.seq) +
+            ",\"sig\":" + json.quote(&ev.sig_b64) +
+            ",\"sig_prev\":" + json.quote(&ev.sig_prev_b64) +
+            ",\"ts\":" + strconv.itoa(ev.ts) +
+            ",\"type\":\"rotate\"}"
+    }
+    if t == "human_commit" || t == "recovery_commit" {
+        << "{\"agent_id\":" + json.quote(&ev.agent_id) +
+            ",\"commitment\":" + json.quote(&ev.human_commit) +
+            ",\"prev_hash\":" + json.quote(&ev.prev) +
+            ",\"seq\":" + strconv.itoa(ev.seq) +
+            ",\"sig\":" + json.quote(&ev.sig_b64) +
+            ",\"ts\":" + strconv.itoa(ev.ts) +
+            ",\"type\":" + json.quote(&t) + "}"
+    }
+    if t == "recover" {
+        << "{\"agent_id\":" + json.quote(&ev.agent_id) +
+            ",\"ek_kem\":" + json.quote(&ev.ek_kem_b64) +
+            ",\"kv\":" + strconv.itoa(ev.kv) +
+            ",\"next_recovery_commit\":" + json.quote(&ev.next_recovery_commit) +
+            ",\"pk_id\":" + json.quote(&ev.pk_id_b64) +
+            ",\"pk_recovery\":" + json.quote(&ev.recovery_pk_b64) +
+            ",\"prev_hash\":" + json.quote(&ev.prev) +
+            ",\"seq\":" + strconv.itoa(ev.seq) +
+            ",\"sig\":" + json.quote(&ev.sig_b64) +
+            ",\"sig_recovery\":" + json.quote(&ev.sig_prev_b64) +
+            ",\"ts\":" + strconv.itoa(ev.ts) +
+            ",\"type\":\"recover\"}"
+    }
+    if t == "revoke" {
+        << "{\"agent_id\":" + json.quote(&ev.agent_id) +
+            ",\"prev_hash\":" + json.quote(&ev.prev) +
+            ",\"reason\":" + json.quote(&ev.reason) +
+            ",\"seq\":" + strconv.itoa(ev.seq) +
+            ",\"sig\":" + json.quote(&ev.sig_b64) +
+            ",\"successor_id\":" + json.quote(&ev.successor_id) +
+            ",\"ts\":" + strconv.itoa(ev.ts) +
+            ",\"type\":\"revoke\"}"
+    }
+    << ""
+}
+
+pub fn parse_microlog_event(raw &string) MicrologEvent {
+    doc := json.parse(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("microlog: invalid event json")
+    }
+    rt := doc.root()
+    ev_type := json_str_or(&doc, doc.get(rt, "type"), "")
+    $prev_h := json_str_or(&doc, doc.get(rt, "prev_hash"), "")
+    if prev_h.len == 0 {
+        prev_h = json_str_or(&doc, doc.get(rt, "prev"), "")
+    }
+    $commit_s := json_str_or(&doc, doc.get(rt, "commitment"), "")
+    if commit_s.len == 0 {
+        commit_s = json_str_or(&doc, doc.get(rt, "human_commit"), "")
+    }
+    succ_s := json_str_or(&doc, doc.get(rt, "successor_id"), "")
+    $sig_p := json_str_or(&doc, doc.get(rt, "sig_prev"), "")
+    if sig_p.len == 0 {
+        sig_p = json_str_or(&doc, doc.get(rt, "sig_recovery"), "")
+    }
+    ev := MicrologEvent{
+        raw_json: "",
+        event_hash: "",
+        ev_type: ev_type + "",
+        agent_id: json_str_or(&doc, doc.get(rt, "agent_id"), ""),
+        seq: json_int_or(&doc, doc.get(rt, "seq"), -1),
+        prev: prev_h,
+        kv: json_int_or(&doc, doc.get(rt, "kv"), 0),
+        pk_id_b64: json_str_or(&doc, doc.get(rt, "pk_id"), ""),
+        ek_kem_b64: json_str_or(&doc, doc.get(rt, "ek_kem"), ""),
+        created_at: json_int_or(&doc, doc.get(rt, "created_at"), 0),
+        pow_bits: json_int_or(&doc, doc.get(rt, "pow_bits"), 0),
+        pow_nonce: json_int_or(&doc, doc.get(rt, "pow_nonce"), 0),
+        successor_id: succ_s,
+        human_commit: commit_s,
+        recovery_pk_b64: json_str_or(&doc, doc.get(rt, "pk_recovery"), ""),
+        next_recovery_commit: json_str_or(&doc, doc.get(rt, "next_recovery_commit"), ""),
+        reason: json_str_or(&doc, doc.get(rt, "reason"), ""),
+        ts: json_int_or(&doc, doc.get(rt, "ts"), 0),
+        sig_b64: json_str_or(&doc, doc.get(rt, "sig"), ""),
+        sig_prev_b64: sig_p
+    }
+    canon := mlog_signed_jcs(&ev)
+    if canon.len == 0 {
+        >> errors.new("microlog: unknown event type")
+    }
+    << MicrologEvent{
+        raw_json: canon + "",
+        event_hash: mlog_event_hash(&canon),
+        ev_type: ev.ev_type,
+        agent_id: ev.agent_id,
+        seq: ev.seq,
+        prev: ev.prev,
+        kv: ev.kv,
+        pk_id_b64: ev.pk_id_b64,
+        ek_kem_b64: ev.ek_kem_b64,
+        created_at: ev.created_at,
+        pow_bits: ev.pow_bits,
+        pow_nonce: ev.pow_nonce,
+        successor_id: ev.successor_id,
+        human_commit: ev.human_commit,
+        recovery_pk_b64: ev.recovery_pk_b64,
+        next_recovery_commit: ev.next_recovery_commit,
+        reason: ev.reason,
+        ts: ev.ts,
+        sig_b64: ev.sig_b64,
+        sig_prev_b64: ev.sig_prev_b64
+    }
+}

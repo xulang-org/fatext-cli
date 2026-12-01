@@ -92,6 +92,7 @@ pub fn check_public_text_guard(text &string) GuardResult {
 
     local_paths := [
         "/.fatext/",
+        "master.seed",
         "private.pem",
         "/Users/",
         "/home/",

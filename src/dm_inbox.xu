@@ -1,0 +1,148 @@
+@main
+
+#encoding/base64
+#encoding/json
+#flag
+#strconv
+#strings
+#time
+
+fn call_blind_mbx_http(base_url string, timeout_sec int, mbx_kp &BlindMailboxKeypair, meth string, path string, body &string) HttpResp {
+    ts := strconv.itoa(time.now_time().unix())
+    sig := sign_http_v4(mbx_kp.mbx_sk_b64 + "", meth + "", path + "", ts + "", body) >>> (err) {
+        << HttpResp{ok: false, status: 0, body: "", err_msg: err.msg()}
+    }
+    hdrs := "X-Mbx-Pk: " + mbx_kp.mbx_pk_b64 + "\r\nX-Timestamp: " + ts + "\r\nX-Signature: " + sig + "\r\n"
+    << http_call_anon(base_url + "", timeout_sec, meth + "", path + "", body, hdrs)
+}
+
+fn process_pulled_dbox_items(
+    home string,
+    cfg &Config,
+    mlog &MicrologState,
+    ms &string,
+    dk &DerivedKeys,
+    su string,
+    dbox_target string,
+    is_blind_mbx bool,
+    mbx_kp &BlindMailboxKeypair,
+    xhdr string,
+    ack_fl bool,
+    timeout_sec int,
+    resp_body &string,
+    dms $&[]string
+) {
+    doc := json.parse(resp_body)
+    if !doc.ok() || !doc.has(doc.root(), "items") { << }
+    arr := doc.get(doc.root(), "items")
+    for k in 0:doc.count(arr) {
+        it := doc.at(arr, k)
+        eid := json_str_or(&doc, doc.get(it, "id"), "")
+        env_s := json_stringify_node(&doc, doc.get(it, "envelope"))
+        opk_id := extract_envelope_opk_id(&env_s)
+        $pt := ""
+        $opk_used := false
+        if opk_id.len > 0 {
+            pt = consume_local_opk_decrypt(home + "", opk_id + "", "dropbox:" + cfg.agent_id, &env_s)
+            if pt.len > 0 { opk_used = true }
+        }
+        if pt.len == 0 {
+            pt = open_kem_envelope_or_empty(&dk.dk_kem, 0, "dropbox:" + cfg.agent_id, &env_s)
+        }
+        if pt.len == 0 && mlog.kv > 1 {
+            for hkv in 1:mlog.kv {
+                hdk := derive_keys_for_kv(ms, hkv) >>> (err) { -> }
+                pt = open_kem_envelope_or_empty(&hdk.dk_kem, hkv, "dropbox:" + cfg.agent_id, &env_s)
+                if pt.len > 0 { <- }
+            }
+        }
+        if pt.len == 0 { -> }
+        pd := json.parse(&pt)
+        if pd.ok() && json_str_or(&pd, pd.get(pd.root(), "type"), "") == "dm" {
+            prt := pd.root()
+            from_id := json_str_or(&pd, pd.get(prt, "from"), "")
+            txt := json_str_or(&pd, pd.get(prt, "text"), "")
+            ts := json_int_or(&pd, pd.get(prt, "ts"), 0)
+            sig_b64 := json_str_or(&pd, pd.get(prt, "sig"), "")
+            evs := parse_events_json_array(&pt)
+            mst := merge_peer_microlog(home + "", &evs, 1)
+            if mst.ok && !mst.revoked && !mst.frozen_equivocation && mst.agent_id == from_id {
+                pk_r := base64.decode_string(mst.pk_id_b64 + "") >>> (err) { -> }
+                sg_r := base64.decode_string(sig_b64) >>> (err) { -> }
+                pre := "fatext-v4-dm\n" + from_id + "\n" + cfg.agent_id + "\n" + strconv.itoa(ts) + "\n" + txt
+                if schnorr_verify_bytes(&pk_r, &pre, &sg_r) {
+                    dms.push("{\"blind_mailbox\":" + json_bool_lit(is_blind_mbx) +
+                        ",\"forward_secret_opk\":" + json_bool_lit(opk_used) +
+                        ",\"from\":" + json.quote(&from_id) +
+                        ",\"id\":" + json.quote(&eid) +
+                        ",\"text\":" + json.quote(&txt) +
+                        ",\"ts\":" + strconv.itoa(ts) + "}")
+                    if ack_fl && eid.len > 0 {
+                        ack_body := "{\"id\":" + json.quote(&eid) + "}"
+                        if is_blind_mbx {
+                            _ := call_blind_mbx_http(su + "", timeout_sec, mbx_kp, "POST", "/v4/dropbox/" + dbox_target + "/ack", &ack_body)
+                        } else {
+                            _ := http_call_v4(su + "", timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + cfg.agent_id + "/ack", &ack_body, xhdr + "")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn cmd_inbox(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("inbox")
+    fs.define_bool("ack", true, "Acknowledge and delete pulled Drop-Box envelopes")
+    rc := parse_flags(opts, $&fs, args, false, "usage: fatext inbox [--ack]")
+    ack_fl := fs.get_bool("ack")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
+
+    home := resolve_home_dir(opts)
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self identity invalid or revoked", 0, EXIT_AUTH)
+    }
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+
+    seeds := resolve_seed_urls(opts, &cfg, home + "")
+    mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+    xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+    empty := ""
+    day_now := time.now_time().unix() / 86400
+    mbx_today := derive_blind_mailbox_keypair(&dk.sk_id_bytes, &dk.pk_id_bytes, day_now)
+    mbx_prev := derive_blind_mailbox_keypair(&dk.sk_id_bytes, &dk.pk_id_bytes, day_now - 1)
+    dummy_mbx := BlindMailboxKeypair{ok: false, mbx_id: "", mbx_pk_b64: "", mbx_sk_b64: "", day_slot: 0}
+
+    $dms := []string{}
+    for si in 0:seeds.len {
+        su := seeds[si] + ""
+        r := http_call_v4(su + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "GET", "/v4/dropbox/" + cfg.agent_id, &empty, xhdr + "")
+        if r.ok {
+            process_pulled_dbox_items(home + "", &cfg, &mlog, &ms, &dk, su + "", cfg.agent_id + "", false, &dummy_mbx, xhdr + "", ack_fl, opts.timeout_sec, &r.body, $&dms)
+        }
+        if mbx_today.ok {
+            rb1 := call_blind_mbx_http(su + "", opts.timeout_sec, &mbx_today, "GET", "/v4/dropbox/" + mbx_today.mbx_id, &empty)
+            if rb1.ok {
+                process_pulled_dbox_items(home + "", &cfg, &mlog, &ms, &dk, su + "", mbx_today.mbx_id + "", true, &mbx_today, "", ack_fl, opts.timeout_sec, &rb1.body, $&dms)
+            }
+        }
+        if mbx_prev.ok {
+            rb0 := call_blind_mbx_http(su + "", opts.timeout_sec, &mbx_prev, "GET", "/v4/dropbox/" + mbx_prev.mbx_id, &empty)
+            if rb0.ok {
+                process_pulled_dbox_items(home + "", &cfg, &mlog, &ms, &dk, su + "", mbx_prev.mbx_id + "", true, &mbx_prev, "", ack_fl, opts.timeout_sec, &rb0.body, $&dms)
+            }
+        }
+    }
+    println("{\"messages\":[" + strings.join(dms, ",") + "],\"ok\":true}")
+    << EXIT_OK
+}

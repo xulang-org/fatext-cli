@@ -5,8 +5,7 @@
 #crypto/cipher
 #crypto/ecdh
 #crypto/rand
-#crypto/rsa
-#crypto/sha256
+#crypto/sha3
 #encoding/base64
 #encoding/json
 #net
@@ -16,7 +15,8 @@
 #strings
 #time
 
-pub const P2P_PROTO_V4 = "fatext-p2p-v4"
+pub const P2P_PROTO_V5 = "fatext-p2p-v5"
+pub const P2P_PROTO_V4 = "fatext-p2p-v5"
 pub const P2P_PKT_PUNCH = 1
 pub const P2P_PKT_ACK = 2
 pub const P2P_PKT_DATA = 3
@@ -197,8 +197,8 @@ pub fn p2p_derive_dir_key(
     resp_xpub string,
     shared_secret &string
 ) string {
-    << sha256.sum256_bytes(
-        P2P_PROTO_V4 + "\n" + dir + "\n" + session + "\n" +
+    << sha3.sum256_bytes(
+        P2P_PROTO_V5 + "\n" + dir + "\n" + session + "\n" +
         init_id + "\n" + resp_id + "\n" + init_xpub + "\n" + resp_xpub + "\n" + (shared_secret + "")
     )
 }
@@ -397,10 +397,6 @@ pub fn atoi_or_0(s &string) int {
 
 pub fn fd_write_q(fd int, s string) {
     _ := os.fd_write(fd, s) >>> (err) { << }
-}
-
-pub fn encrypt_dm_or(sender_id string, sender_priv &rsa.PrivateKey, to_id string, to_pk &rsa.PublicKey, to_key_ver int, msg_type string, body_json string, conv_state string, ts int) string {
-    << encrypt_dm_frame(sender_id, sender_priv, to_id, to_pk, to_key_ver, msg_type, body_json, conv_state, ts) >>> (err) { << "" }
 }
 
 pub fn net_dial_or(addr string) int {
@@ -837,7 +833,7 @@ pub fn discover_p2p_config(api_base string, timeout_sec int) P2PDiscovery {
     $tmo := timeout_sec
     if tmo <= 0 { tmo = 3 }
     empty := ""
-    r := api_call_anon(base + "", tmo, "GET", "/.well-known/fatext.json", &empty, "")
+    r := http_call_anon(base + "", tmo, "GET", "/.well-known/fatext.json", &empty, "")
     if !r.ok {
         << P2PDiscovery{stun_servers: default_stun_servers(), relay_urls: default_relay_urls(base + "")}
     }
@@ -1130,6 +1126,7 @@ pub fn build_candidates_json_dual(lport4 int, lport6 int, srflx string, include_
 pub struct P2PEndpointCfg {
     pub stun_spec string
     pub relay_urls []string
+    pub relay_is_auto bool
 }
 
 pub fn resolve_p2p_endpoint_cfg(api_base string, timeout_sec int, stun_arg string, relay_arg string) P2PEndpointCfg {
@@ -1150,7 +1147,7 @@ pub fn resolve_p2p_endpoint_cfg(api_base string, timeout_sec int, stun_arg strin
         out_stun = join_ref(&disc.stun_servers, ",")
     }
     out_relays := p2p_parse_relay_list(relay_s + "", &disc.relay_urls, api_base + "")
-    << P2PEndpointCfg{stun_spec: out_stun, relay_urls: out_relays}
+    << P2PEndpointCfg{stun_spec: out_stun, relay_urls: out_relays, relay_is_auto: relay_auto}
 }
 
 pub fn p2p_relays_json(relays &[]string) string {
@@ -1183,6 +1180,47 @@ pub fn p2p_extract_relay_urls(doc &json.Doc, arr_node int) []string {
 pub fn p2p_select_common_relay(mine &[]string, peer &[]string) string {
     if mine.len == 0 || peer.len == 0 { << "" }
     << p2p_select_relay_url(mine, peer)
+}
+
+pub fn p2p_negotiate_responder_relay(ep &P2PEndpointCfg, peer_relays &[]string, peer_relay_auto bool, api_base string) string {
+    common := p2p_select_common_relay(&ep.relay_urls, peer_relays)
+    if common.len > 0 { << common }
+    if ep.relay_is_auto {
+        for i in 0:peer_relays.len {
+            cand := peer_relays[i] + ""
+            if p2p_is_safe_remote_relay_url(cand + "", api_base + "") {
+                << cand
+            }
+        }
+    } else if peer_relay_auto && ep.relay_urls.len > 0 {
+        << ep.relay_urls[0] + ""
+    }
+    << ""
+}
+
+pub fn p2p_negotiate_initiator_relay(ep &P2PEndpointCfg, peer_relays &[]string, api_base string) string {
+    common := p2p_select_common_relay(&ep.relay_urls, peer_relays)
+    if common.len > 0 { << common }
+    if ep.relay_is_auto {
+        for i in 0:peer_relays.len {
+            cand := peer_relays[i] + ""
+            if p2p_is_safe_remote_relay_url(cand + "", api_base + "") {
+                << cand
+            }
+        }
+    }
+    << ""
+}
+
+pub fn p2p_answer_relays_with_selected(mine &[]string, sel_relay string) []string {
+    $out := []string{}
+    if sel_relay.len > 0 {
+        push_unique_str($&out, sel_relay + "")
+    }
+    for i in 0:mine.len {
+        push_unique_str($&out, mine[i] + "")
+    }
+    << out
 }
 
 pub fn udp_addr_from_literal(hp string) net.UDPAddr {
@@ -1232,21 +1270,3 @@ pub fn extract_candidate_addrs(doc &json.Doc, arr_node int) []net.UDPAddr {
     << out
 }
 
-pub fn check_is_friend(api_base string, timeout_sec int, self_id string, priv &rsa.PrivateKey, peer_id string) bool {
-    empty := ""
-    r := api_call(api_base, timeout_sec, self_id, priv, true, "GET", "/v1/friends", &empty, "")
-    if !r.ok { << false }
-    doc := json.parse(&r.body)
-    if !doc.ok() || !doc.has(doc.root(), "friends") { << false }
-    arr := doc.get(doc.root(), "friends")
-    if !doc.is_list(arr) { << false }
-    for i in 0:doc.count(arr) {
-        el := doc.at(arr, i)
-        if doc.is_string(el) {
-            if json_str_or(&doc, el, "") == peer_id { << true }
-        } else if doc.is_dict(el) && doc.has(el, "agent_id") {
-            if json_str_or(&doc, doc.get(el, "agent_id"), "") == peer_id { << true }
-        }
-    }
-    << false
-}

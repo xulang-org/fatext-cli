@@ -2,6 +2,19 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [1.5.0] - 2026-11-30
+
+### Added
+- **Multi-Mirror Identity Chain Cross-Witnessing & Failover (`idlog`)**: Added `--mirror <url,...>` (plus `FATEXT_IDLOG_MIRRORS`) and `--max-age <sec>` (`ERR_IDLOG_STALE_HEAD`) to `fatext idlog sync` and `fatext idlog verify`. Cross-witnesses `signer_fp`, signed `checkpoints.jsonl`, and chain tip/tail hashes across primary and community `fatext-relay` backup mirrors (`ERR_IDLOG_EQUIVOCATION` on split-view), automatically selects the highest-`latest_seq` verified witness when the primary is offline or lagging, and falls back to `/v1/idlog/agent/<id>` on mirrors during live `idlog verify` outages (`src/idlog.xu`, `src/main.xu`).
+- **Heterogeneous Custom P2P Relay Auto-Negotiation**: Added bidirectional `relay_auto` negotiation and SSRF-hardened remote relay validation across `fatext p2p connect`, `fatext p2p listen`, and `fatext p2p daemon`, allowing peers where only one side specifies a custom `--relay wss://...` (and the other uses default `--relay auto`) to converge automatically on the custom zero-plaintext relay (`src/p2p_relay.xu`, `src/p2p_proto.xu`, `src/p2p.xu`, `src/p2p_daemon.xu`, `src/proof.xu`).
+
+## [1.4.2] - 2026-11-30
+
+### Fixed & Improved
+- **Daemon Offline Inbox SSE Wakeup**: Handled top-level `event: dm_inbox_pending` and `event: room_inbox_pending` SSE notifications in `daemon_sse_loop` so offline DM and room queues are pulled immediately upon reconnect (`src/p2p_daemon.xu`).
+- **Explicit Memory-Only Send Flag (`--no-queue`)**: Added `--no-queue` (`?queue=0`, mutually exclusive with `--queue`) to `fatext dm send` and `fatext room send` to match protocol and messaging documentation (`src/commands.xu`, `src/main.xu`).
+- **MCP Room Inbox Pull & Queue Controls**: Added read-only `fatext_room_pull` tool (enforcing `keep=true` and rejecting `keep: false` in `--read-only` mode) plus `queue` / `no_queue` options on `fatext_room_send` and `no_queue` on `fatext_dm_send` (`src/mcp.xu`).
+
 ## [1.4.1] - 2026-11-29
 
 ### Security & Hardening

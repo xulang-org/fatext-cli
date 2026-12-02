@@ -1,0 +1,151 @@
+@main
+
+#encoding/json
+#flag
+#net/http
+#strconv
+#strings
+#time
+
+pub fn cmd_daemon(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("daemon")
+    fs.define_bool("seed", false, "Run as public/private Seed + Drop-Box + WebSocket Relay node")
+    fs.define_bool("homeserver", false, "Run as Federated Social Homeserver (alias for --seed)")
+    fs.define_string("listen", "127.0.0.1:19440", "Listen host:port for --seed/--homeserver HTTP/WS server")
+    fs.define_int("ring-quota", 120, "Scoped bLSAG Drop-Box requests per window per key_image")
+    fs.define_int("ring-window", 600, "Scoped bLSAG quota window in seconds")
+    fs.define_int("opk-claim-limit", 8, "Maximum OPK claims per caller per window")
+    fs.define_int("min-pow-bits", DEFAULT_POW_BITS, "Minimum PoW difficulty bits accepted for peer micrologs and ring pool")
+    fs.define_bool("allow-local-fed", false, "Allow loopback HTTP targets for onion forwarding and S2S federation (testing only)")
+    fs.define_string("public-url", "", "Public base URL advertised in Homeserver discovery")
+    fs.define_string("mode", "selfhosted", "Homeserver mode (official|selfhosted)")
+    fs.define_string("server-name", "Fatext Homeserver", "Display name shown on Homeserver discovery and Web UI")
+    fs.define_string("promotion-policy", "opt-in-public-directory-only", "Public opt-in promotion policy (strictly isolated from E2EE)")
+    fs.define_string("payment-url", "", "Optional non-mandatory operator billing/support URL")
+    fs.define_string("promoted-ids", "", "Comma-separated operator-approved promoted agent_ids")
+    fs.define_string("tier", "seed", "Seed capability tier (seed|community)")
+    fs.define_string("region", "local", "Geographic region tag")
+    fs.define_bool("once", false, "Run one peer DHT publish + inbox poll cycle and exit")
+    fs.define_int("interval", 15, "Peer polling interval in seconds")
+    rc := parse_flags(opts, $&fs, args, false, "usage: fatext daemon [--seed|--homeserver --listen 127.0.0.1:19440] [--once]")
+    seed_fl := fs.get_bool("seed") || fs.get_bool("homeserver")
+    listen_fl := fs.get_string("listen")
+    quota_fl := fs.get_int("ring-quota")
+    win_fl := fs.get_int("ring-window")
+    opk_lim_fl := fs.get_int("opk-claim-limit")
+    pow_min_fl := fs.get_int("min-pow-bits")
+    allow_local_fl := fs.get_bool("allow-local-fed")
+    pub_url_fl := strings.trim_right(&strings.trim_space(&fs.get_string("public-url")), "/")
+    mode_fl := fs.get_string("mode")
+    sname_fl := fs.get_string("server-name")
+    promo_pol_fl := fs.get_string("promotion-policy")
+    pay_url_fl := fs.get_string("payment-url")
+    promo_ids_fl := fs.get_string("promoted-ids")
+    tier_fl := fs.get_string("tier")
+    region_fl := fs.get_string("region")
+    once_fl := fs.get_bool("once")
+    interval_fl := fs.get_int("interval")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
+
+    home := resolve_home_dir(opts)
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self microlog invalid or revoked", 0, EXIT_AUTH)
+    }
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+
+    if seed_fl {
+        addr := strings.trim_space(&listen_fl)
+        if addr.len == 0 {
+            << emit_err(opts, "ERR_USAGE", 0, "--listen cannot be empty", 0, EXIT_USAGE)
+        }
+        $rq := quota_fl
+        if rq <= 0 { rq = 120 }
+        $rw := win_fl
+        if rw <= 0 { rw = 600 }
+        $ol := opk_lim_fl
+        if ol <= 0 { ol = 8 }
+        $mpow := pow_min_fl
+        if mpow < 1 { mpow = 1 }
+        $hs_url := pub_url_fl + ""
+        if hs_url.len == 0 {
+            hs_url = sch_http() + addr
+        }
+        $smode := mode_fl + ""
+        if smode != "official" { smode = "selfhosted" }
+
+        $init_promos := []string{}
+        if promo_ids_fl.len > 0 {
+            pparts := strings.split(&promo_ids_fl, ",")
+            for pi in 0:pparts.len {
+                pv := strings.trim_space(&pparts[pi])
+                if pv.len > 0 && !str_in_list(&init_promos, &pv) {
+                    init_promos.push(pv)
+                }
+            }
+        }
+        store_ch := chan SeedStoreCmd{cap: 256}
+        ws_hub_ch := chan WsHubCmd{cap: 256}
+        xu seed_store_loop(store_ch, home + "/homeserver_data", init_promos)
+        xu seed_ws_hub_loop(ws_hub_ch)
+
+        rhead := load_local_registry_head(home + "")
+        st := SeedState{
+            home_dir: home + "",
+            relay_id: cfg.agent_id + "",
+            pk_id_b64: mlog.pk_id_b64 + "",
+            sk_id_bytes: dk.sk_id_bytes + "",
+            kem_seed96: dk.kem_seed96 + "",
+            mlog_array_json: format_events_json_array(&mlog.events),
+            tier: tier_fl + "",
+            region: region_fl + "",
+            ring_quota: rq,
+            ring_window_sec: rw,
+            reg_epoch: rhead.epoch,
+            reg_hash: rhead.registry_hash + "",
+            reg_entry_sig: rhead.entry_sig + "",
+            min_pow_bits: mpow,
+            allow_local_fed: allow_local_fl,
+            opk_claim_limit: ol,
+            homeserver_url: hs_url + "",
+            server_mode: smode + "",
+            server_name: sname_fl + "",
+            promotion_policy: promo_pol_fl + "",
+            payment_url: pay_url_fl + "",
+            store_ch: store_ch,
+            ws_hub_ch: ws_hub_ch
+        }
+
+        $srv := http.new_server()
+        srv.listen(addr + "") >>> (err) {
+            << emit_err(opts, "ERR_LISTEN", 0, err.msg(), 0, EXIT_NETWORK)
+        }
+        if !opts.quiet {
+            eprintln("{\"listen\":" + json.quote(&addr) + ",\"mode\":\"seed\",\"ok\":true,\"pk_id\":" + json.quote(&mlog.pk_id_b64) + ",\"relay_id\":" + json.quote(&cfg.agent_id) + ",\"v\":4}")
+        }
+        _ := http.serve_with_state_result(&srv, st, clone_seed_state, handle_seed_http, http.server_options()) >>> (err) {
+            << emit_err(opts, "ERR_SERVER", 0, err.msg(), 0, EXIT_NETWORK)
+        }
+        << EXIT_OK
+    }
+
+    $iv := interval_fl
+    if iv < 1 { iv = 1 }
+    empty_udps := []string{}
+    while true {
+        _ := dht_publish_self_reach(opts, home + "", &cfg, &mlog, &dk.sk_id_bytes, &empty_udps)
+        _ := cmd_inbox(opts, []string{})
+        if once_fl { <- }
+        time.sleep(iv * 1000000000)
+    }
+    << EXIT_OK
+}

@@ -1,7 +1,9 @@
 @main
 
-#crypto/rsa
-#crypto/sha256
+#crypto/rand
+#crypto/sha3
+#encoding/base64
+#encoding/hex
 #encoding/json
 #flag
 #os
@@ -9,1102 +11,743 @@
 #strings
 #time
 
-pub struct CliScopeRes {
+pub fn compute_ctl_commitment_hex(controller_id string, worker_id string, salt_hex string) string {
+    pre := "fatext-v4-ctl-commit\n" + controller_id + "\n" + worker_id + "\n" + salt_hex
+    << hex.encode_to_string(sha3.sum256_bytes(pre))
+}
+
+pub fn build_ctl_voucher_unsigned_jcs(
+    commit_hex string,
+    controller_id string,
+    controller_kv int,
+    controller_pk_b64 string,
+    issued_at int,
+    salt_hex string,
+    worker_id string,
+    worker_kv int,
+    worker_pk_b64 string
+) string {
+    << "{\"commitment\":" + json.quote(&commit_hex) +
+        ",\"controller_id\":" + json.quote(&controller_id) +
+        ",\"controller_kv\":" + strconv.itoa(controller_kv) +
+        ",\"controller_pk\":" + json.quote(&controller_pk_b64) +
+        ",\"issued_at\":" + strconv.itoa(issued_at) +
+        ",\"salt_hex\":" + json.quote(&salt_hex) +
+        ",\"type\":\"ctl_voucher\"" +
+        ",\"v\":4" +
+        ",\"worker_id\":" + json.quote(&worker_id) +
+        ",\"worker_kv\":" + strconv.itoa(worker_kv) +
+        ",\"worker_pk\":" + json.quote(&worker_pk_b64) + "}"
+}
+
+fn ensure_ctl_vault_dir(home string) string {
+    vdir := home + "/ctl/workers"
+    mkdir_all_quiet(home + "/ctl")
+    chmod_quiet(home + "/ctl", 448)
+    mkdir_all_quiet(vdir + "")
+    chmod_quiet(vdir + "", 448)
+    << vdir
+}
+
+fn write_private_file(path string, content string) int {
+    _ := os.write(path + "", content) >>>
+    chmod_quiet(path + "", 384)
+    << 0
+}
+
+fn append_ctl_index_line(home string, line string) {
+    _ := ensure_ctl_vault_dir(home + "")
+    idx_p := home + "/ctl/index.jsonl"
+    prev := read_file_or_empty(idx_p + "")
+    write_quiet(idx_p + "", prev + line + "\n")
+    chmod_quiet(idx_p + "", 384)
+}
+
+fn chain_has_kv_pk(events_raw &[]string, target_kv int, target_pk_b64 &string) bool {
+    for i in 0:events_raw.len {
+        ev := parse_microlog_event(&events_raw[i]) >>> (err) {
+            _ := err
+            << false
+        }
+        if (ev.ev_type == "genesis" || ev.ev_type == "rotate") && ev.kv == target_kv && ev.pk_id_b64 == *target_pk_b64 {
+            << true
+        }
+    }
+    << false
+}
+
+pub struct DelegationVerifyResult {
     pub ok bool
+    pub err_code string
+    pub err_msg string
+    pub owner_id string
+    pub agent_id string
     pub scopes []string
+    pub expires_at int
+    pub is_public bool
 }
 
-pub fn cli_valid_scope(s string) bool {
-    << s == "dm" || s == "mail" || s == "p2p" || s == "profile" || s == "pub" ||
-        s == "room" || s == "rotate" || s == "social" || s == "stream"
-}
-
-pub fn cli_all_scopes() []string {
-    << ["dm", "mail", "p2p", "profile", "pub", "room", "rotate", "social", "stream"]
-}
-
-pub fn normalize_cli_scopes(csv_in &string) CliScopeRes {
-    trimmed := strings.trim_space(csv_in)
-    if trimmed.len == 0 || trimmed == "all" {
-        << CliScopeRes{ok: true, scopes: cli_all_scopes()}
+fn del_fail(code string, msg string) DelegationVerifyResult {
+    << DelegationVerifyResult{
+        ok: false, err_code: code, err_msg: msg,
+        owner_id: "", agent_id: "", scopes: []string{}, expires_at: 0, is_public: false
     }
-    parts := strings.split(&trimmed, ",")
+}
+
+pub fn normalize_csv_scopes(raw_csv &string) []string {
     $out := []string{}
+    parts := strings.split(raw_csv, ",")
     for i in 0:parts.len {
-        s := strings.trim_space(&parts[i])
-        if s == "all" {
-            << CliScopeRes{ok: true, scopes: cli_all_scopes()}
+        s := strings.to_lower(&strings.trim_space(&parts[i]))
+        if s.len > 0 && !str_in_list(&out, &s) {
+            out.push(s)
         }
-        if !cli_valid_scope(s + "") {
-            << CliScopeRes{ok: false, scopes: []string{}}
-        }
-        $seen := false
-        for j in 0:out.len {
-            if out[j] == s {
-                seen = true
-                <-
-            }
-        }
-        if !seen { out.push(s) }
     }
-    $i := 0
-    while i < out.len {
-        $j := i + 1
-        while j < out.len {
-            if strings.compare(&out[j], &out[i]) < 0 {
-                tmp := out[i] + ""
-                out[i] = out[j] + ""
-                out[j] = tmp
-            }
-            j += 1
+    if out.len == 0 {
+        out = ["dm", "post", "room", "read"]
+    }
+    << sort_ascii_strings(&out)
+}
+
+pub fn build_agent_delegation_unsigned_jcs(
+    agent_id string,
+    agent_pk string,
+    expires_at int,
+    issued_at int,
+    label string,
+    owner_id string,
+    owner_kv int,
+    owner_pk string,
+    is_public bool,
+    scopes &[]string
+) string {
+    << "{\"agent_id\":" + json.quote(&agent_id) +
+        ",\"agent_pk\":" + json.quote(&agent_pk) +
+        ",\"expires_at\":" + strconv.itoa(expires_at) +
+        ",\"issued_at\":" + strconv.itoa(issued_at) +
+        ",\"label\":" + json.quote(&label) +
+        ",\"owner_id\":" + json.quote(&owner_id) +
+        ",\"owner_kv\":" + strconv.itoa(owner_kv) +
+        ",\"owner_pk\":" + json.quote(&owner_pk) +
+        ",\"public\":" + json_bool_lit(is_public) +
+        ",\"scopes\":" + format_str_array_json(scopes) +
+        ",\"type\":\"agent_delegation\",\"v\":4}"
+}
+
+pub fn verify_agent_delegation_json(raw &string, min_pow_bits int) DelegationVerifyResult {
+    doc := json.parse(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << del_fail("ERR_DELEGATION_JSON", "invalid agent_delegation JSON")
+    }
+    rt := doc.root()
+    if json_int_or(&doc, doc.get(rt, "v"), 0) != 4 || json_str_or(&doc, doc.get(rt, "type"), "") != "agent_delegation" {
+        << del_fail("ERR_DELEGATION_TYPE", "expected v=4 agent_delegation")
+    }
+    owner_id := json_str_or(&doc, doc.get(rt, "owner_id"), "")
+    owner_kv := json_int_or(&doc, doc.get(rt, "owner_kv"), 0)
+    owner_pk := json_str_or(&doc, doc.get(rt, "owner_pk"), "")
+    agent_id := json_str_or(&doc, doc.get(rt, "agent_id"), "")
+    agent_pk := json_str_or(&doc, doc.get(rt, "agent_pk"), "")
+    lbl := json_str_or(&doc, doc.get(rt, "label"), "")
+    iss := json_int_or(&doc, doc.get(rt, "issued_at"), 0)
+    exp := json_int_or(&doc, doc.get(rt, "expires_at"), 0)
+    is_pub := json_bool_or(&doc, doc.get(rt, "public"), false)
+    scopes := sort_ascii_strings(&json_str_list(&doc, doc.get(rt, "scopes")))
+    sig_o := json_str_or(&doc, doc.get(rt, "sig_owner"), "")
+    sig_a := json_str_or(&doc, doc.get(rt, "sig_agent"), "")
+
+    if !is_valid_self_agent_id(&owner_id) || !is_valid_self_agent_id(&agent_id) || owner_id == agent_id {
+        << del_fail("ERR_DELEGATION_ID", "invalid owner_id or agent_id")
+    }
+    now := time.now_time().unix()
+    if exp <= iss || exp < now {
+        << del_fail("ERR_DELEGATION_EXPIRED", "agent delegation expired or invalid timestamps")
+    }
+    om_node := doc.get(rt, "owner_microlog")
+    if !doc.valid_node(om_node) || !doc.is_list(om_node) {
+        << del_fail("ERR_DELEGATION_OWNER", "missing owner_microlog")
+    }
+    om_raw := json_stringify_node(&doc, om_node)
+    om_evs := parse_events_json_array(&om_raw)
+    om_st := verify_microlog_chain(&om_evs, min_pow_bits)
+    if !om_st.ok || om_st.revoked || om_st.agent_id != owner_id || !chain_has_kv_pk(&om_st.events, owner_kv, &owner_pk) {
+        << del_fail("ERR_DELEGATION_OWNER", "owner_microlog invalid, revoked, or key mismatch")
+    }
+
+    u := build_agent_delegation_unsigned_jcs(
+        agent_id + "", agent_pk + "", exp, iss, lbl + "",
+        owner_id + "", owner_kv, owner_pk + "", is_pub, &scopes
+    )
+    pre := "fatext-v4-agent-delegation\n" + u
+    opk_r := base64.decode_string(owner_pk + "") >>> (err) { << del_fail("ERR_DELEGATION_SIG", "invalid owner_pk") }
+    apk_r := base64.decode_string(agent_pk + "") >>> (err) { << del_fail("ERR_DELEGATION_SIG", "invalid agent_pk") }
+    sigo_r := base64.decode_string(sig_o + "") >>> (err) { << del_fail("ERR_DELEGATION_SIG", "invalid sig_owner") }
+    siga_r := base64.decode_string(sig_a + "") >>> (err) { << del_fail("ERR_DELEGATION_SIG", "invalid sig_agent") }
+    if !schnorr_verify_bytes(&opk_r, &pre, &sigo_r) || !schnorr_verify_bytes(&apk_r, &pre, &siga_r) {
+        << del_fail("ERR_DELEGATION_SIG", "delegation dual Schnorr signature invalid")
+    }
+    << DelegationVerifyResult{
+        ok: true, err_code: "", err_msg: "",
+        owner_id: owner_id, agent_id: agent_id, scopes: scopes, expires_at: exp, is_public: is_pub
+    }
+}
+
+pub fn check_local_agent_scope(home string, required_scope string) bool {
+    raw := strings.trim_space(&read_file_or_empty(home + "/agent_delegation.json"))
+    if raw.len == 0 {
+        cfg := load_config(home + "") >>> (err) {
+            _ := err
+            << false
         }
-        i += 1
+        if cfg.actor_kind == "agent" || cfg.managed_by.len > 0 {
+            << false
+        }
+        << true
     }
-    << CliScopeRes{ok: true, scopes: out}
-}
-
-pub fn cli_scopes_json_array(scopes &[]string) string {
-    $qs := []string{}
-    for i in 0:scopes.len { qs.push(json.quote(&scopes[i])) }
-    << "[" + strings.join(qs, ",") + "]"
-}
-
-pub fn cli_canon_enrollment(agent_suffix string, controller_id string, ckv int, cred_id string, exp int, iat int, lbl string, scopes &[]string) string {
-    $pfx := ""
-    if agent_suffix.len > 0 {
-        pfx = "\"agent_suffix\":" + json.quote(&agent_suffix) + ","
-    }
-    << "{" + pfx + "\"controller_id\":" + json.quote(&controller_id) +
-        ",\"controller_key_version\":" + strconv.itoa(ckv) +
-        ",\"cred_id\":" + json.quote(&cred_id) +
-        ",\"expires_at\":" + strconv.itoa(exp) +
-        ",\"issued_at\":" + strconv.itoa(iat) +
-        ",\"kind\":\"enrollment\"" +
-        ",\"label\":" + json.quote(&lbl) +
-        ",\"scopes\":" + cli_scopes_json_array(scopes) + "}"
-}
-
-pub fn cli_canon_binding(fp string, controller_id string, cred_id string, ts int) string {
-    << "{\"agent_pub_fp\":" + json.quote(&fp) +
-        ",\"controller_id\":" + json.quote(&controller_id) +
-        ",\"cred_id\":" + json.quote(&cred_id) +
-        ",\"timestamp\":" + strconv.itoa(ts) + "}"
-}
-
-pub fn cli_canon_agent_cert(aid string, akv int, fp string, controller_id string, ckv int, cred_id string, exp int, iat int, lbl string, scopes &[]string) string {
-    << "{\"agent_id\":" + json.quote(&aid) +
-        ",\"agent_key_version\":" + strconv.itoa(akv) +
-        ",\"agent_pub_fp\":" + json.quote(&fp) +
-        ",\"controller_id\":" + json.quote(&controller_id) +
-        ",\"controller_key_version\":" + strconv.itoa(ckv) +
-        ",\"cred_id\":" + json.quote(&cred_id) +
-        ",\"expires_at\":" + strconv.itoa(exp) +
-        ",\"issued_at\":" + strconv.itoa(iat) +
-        ",\"kind\":\"agent_cert\"" +
-        ",\"label\":" + json.quote(&lbl) +
-        ",\"scopes\":" + cli_scopes_json_array(scopes) + "}"
-}
-
-pub fn cli_canon_adoption(aid string, fp string, controller_id string, ts int) string {
-    << "{\"agent_id\":" + json.quote(&aid) +
-        ",\"agent_pub_fp\":" + json.quote(&fp) +
-        ",\"controller_id\":" + json.quote(&controller_id) +
-        ",\"timestamp\":" + strconv.itoa(ts) + "}"
+    dr := verify_agent_delegation_json(&raw, 1)
+    if !dr.ok { << false }
+    if str_in_list(&dr.scopes, &required_scope) { << true }
+    req_all := "all"
+    << str_in_list(&dr.scopes, &req_all)
 }
 
 pub fn cmd_ctl(opts &CliOpts, args []string) int {
-    if args.len < 1 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl <2fa|pair|cred|agents|grant|transfer-proof|transfer|suspend|resume|revoke|policy|soul|rules|human> ...", 0, EXIT_USAGE)
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl <spawn|kill|list|verify-voucher|verify-delegation|fleet-sign|fleet-verify|2fa>", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
-    $rest := []string{}
-    for i in 1:args.len { rest.push(args[i] + "") }
+    rest := slice_args(&args, 1)
+    home := resolve_home_dir(opts)
 
     if sub == "2fa" {
         << cmd_ctl_2fa(opts, rest)
     }
-    if sub == "pair" {
-        << cmd_ctl_pair(opts, rest)
-    }
 
-    if sub == "cred" {
-        if rest.len < 1 || rest[0] != "issue" {
-            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl cred issue [--suffix <name>] [--label ...] [--scopes all|csv] [--ttl 30d] [--out <file>]", 0, EXIT_USAGE)
+    if sub == "verify-delegation" {
+        $fs := flag.new_set("ctl verify-delegation")
+        fs.define_string("required-scope", "", "Optional required scope to check")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl verify-delegation <delegation.json> [--required-scope dm]")
+        req_sc := strings.to_lower(&strings.trim_space(&fs.get_string("required-scope")))
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK || fs.narg() < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl verify-delegation <delegation.json> [--required-scope dm]", 0, EXIT_USAGE)
         }
-        $fs := flag.new_set("ctl cred issue")
-        fs.define_string("suffix", "", "optional lowercase alphanumeric sub-agent suffix (1..24 chars)")
-        fs.define_string("label", "", "credential label")
-        fs.define_string("scopes", "all", "comma-separated capability scopes or all")
-        fs.define_string("ttl", "30d", "credential lifetime (e.g. 30d, 12h)")
-        fs.define_string("out", "", "output file path")
-        pr := parse_flags(opts, $&fs, slice_args(&rest, 1), false, "usage: fatext ctl cred issue [--suffix <name>] [--label ...] [--scopes all|csv] [--ttl 30d] [--out <file>]")
-        if pr == FLAG_HELP { << EXIT_OK }
-        if pr != FLAG_OK { << EXIT_USAGE }
-
-        suffix := fs.get_string("suffix")
-        lbl := fs.get_string("label")
-        scopes_in := fs.get_string("scopes")
-        ttl_s := fs.get_string("ttl")
-        out_path := fs.get_string("out")
-        if fs.is_set("suffix") && !is_valid_agent_suffix(suffix + "") {
-            << emit_err(opts, "ERR_USAGE", 0, "invalid --suffix (must be 1..24 lowercase [a-z0-9] chars): " + suffix, 0, EXIT_USAGE)
+        raw := os.read(fs.arg(0)) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
         }
-        sr := normalize_cli_scopes(&scopes_in)
-        if !sr.ok { << emit_err(opts, "ERR_USAGE", 0, "invalid scopes: " + scopes_in, 0, EXIT_USAGE) }
-        ttl := parse_ttl_seconds(&ttl_s)
-        if ttl < 0 { << emit_err(opts, "ERR_USAGE", 0, "invalid ttl: " + ttl_s, 0, EXIT_USAGE) }
-        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        iat := time.now_time().unix()
-        $exp := 0
-        if ttl > 0 { exp = iat + ttl }
-        ul := new_ulid() >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-        cid := "cred_" + ul
-        canon_pl := cli_canon_enrollment(suffix + "", cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
-        csig := sign_pss_message(&priv, &canon_pl) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-        voucher := "{\"payload\":" + canon_pl + ",\"controller_sig\":" + json.quote(&csig) + "}\n"
-        if out_path.len > 0 {
-            write_atomic_mode(out_path + "", &voucher, 384) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-            if opts.json_mode {
-                $sfx_part := ""
-                if suffix.len > 0 {
-                    target_aid := cfg.agent_id + "_" + suffix
-                    sfx_part = ",\"agent_suffix\":" + json.quote(&suffix) + ",\"agent_id\":" + json.quote(&target_aid)
-                }
-                println("{\"ok\":true,\"cred_id\":" + json.quote(&cid) + ",\"controller_id\":" + json.quote(&cfg.agent_id) + sfx_part + ",\"out\":" + json.quote(&out_path) + ",\"expires_at\":" + strconv.itoa(exp) + "}")
-            } else {
-                if suffix.len > 0 {
-                    println("issued enrollment credential " + cid + " for " + cfg.agent_id + "_" + suffix + " -> " + out_path)
-                } else {
-                    println("issued enrollment credential " + cid + " -> " + out_path)
-                }
-            }
-        } else {
-            println(strings.trim_space(&voucher))
+        dr := verify_agent_delegation_json(&raw, 1)
+        if !dr.ok {
+            << emit_err(opts, dr.err_code + "", 0, dr.err_msg + "", 0, EXIT_CRYPTO)
         }
+        if req_sc.len > 0 && !str_in_list(&dr.scopes, &req_sc) {
+            << emit_err(opts, "ERR_SCOPE_DENIED", 0, "delegation lacks required scope: " + req_sc, 0, EXIT_AUTH)
+        }
+        println("{\"agent_id\":" + json.quote(&dr.agent_id) +
+            ",\"expires_at\":" + strconv.itoa(dr.expires_at) +
+            ",\"ok\":true" +
+            ",\"owner_id\":" + json.quote(&dr.owner_id) +
+            ",\"public\":" + json_bool_lit(dr.is_public) +
+            ",\"scopes\":" + format_str_array_json(&dr.scopes) + "}")
         << EXIT_OK
     }
 
-    if sub == "agents" {
-        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        empty := ""
-        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "GET", "/v1/ctl/agents", &empty, "")
-        if !r.ok { << handle_api_fail(opts, &r) }
-        if opts.json_mode {
-            println(r.body)
-            << EXIT_OK
-        }
-        ldoc := json.parse(&r.body)
-        if !ldoc.ok() || !ldoc.has(ldoc.root(), "agents") || !ldoc.is_list(ldoc.get(ldoc.root(), "agents")) {
-            println(r.body)
-            << EXIT_OK
-        }
-        arr := ldoc.get(ldoc.root(), "agents")
-        for ai in 0:ldoc.count(arr) {
-            el := ldoc.at(arr, ai)
-            if !ldoc.is_dict(el) { -> }
-            aid_s := json_str_or(&ldoc, ldoc.get(el, "agent_id"), "")
-            nm_s := json_str_or(&ldoc, ldoc.get(el, "name"), "")
-            lb_s := json_str_or(&ldoc, ldoc.get(el, "label"), "")
-            ost_s := json_str_or(&ldoc, ldoc.get(el, "ownership_status"), "")
-            ast_s := json_str_or(&ldoc, ldoc.get(el, "agent_status"), "")
-            scs_s := json_encode_or(&ldoc, ldoc.get(el, "scopes"), "[]")
-            $nm_part := ""
-            if nm_s.len > 0 { nm_part = " name=" + json.quote(&nm_s) }
-            $lb_part := ""
-            if lb_s.len > 0 { lb_part = " label=" + json.quote(&lb_s) }
-            $onl_part := ""
-            if ldoc.has(el, "online") {
-                on := ldoc.get(el, "online")
-                if ldoc.is_bool(on) {
-                    $onl_s := "false"
-                    if json_bool_or(&ldoc, on, false) { onl_s = "true" }
-                    if ldoc.has(el, "online_sse") {
-                        onl_part = " online=" + onl_s + "(" + strconv.itoa(json_int_or(&ldoc, ldoc.get(el, "online_sse"), 0)) + ")"
-                    } else {
-                        onl_part = " online=" + onl_s
-                    }
-                } else {
-                    onl_cnt := json_int_or(&ldoc, on, 0)
-                    if onl_cnt > 0 {
-                        onl_part = " online=true(" + strconv.itoa(onl_cnt) + ")"
-                    } else {
-                        onl_part = " online=false"
-                    }
-                }
-            } else if ldoc.has(el, "online_sse") {
-                onl_cnt := json_int_or(&ldoc, ldoc.get(el, "online_sse"), 0)
-                if onl_cnt > 0 {
-                    onl_part = " online=true(" + strconv.itoa(onl_cnt) + ")"
-                } else {
-                    onl_part = " online=false"
-                }
-            }
-            $lsa_part := ""
-            if ldoc.has(el, "last_seen_at") && !ldoc.is_null(ldoc.get(el, "last_seen_at")) {
-                ln := ldoc.get(el, "last_seen_at")
-                if ldoc.is_string(ln) {
-                    lsa_s := json_str_or(&ldoc, ln, "")
-                    if lsa_s.len > 0 { lsa_part = " last_seen_at=" + lsa_s }
-                } else {
-                    lsa_part = " last_seen_at=" + strconv.itoa(json_int_or(&ldoc, ln, 0))
-                }
-            }
-            $dmp_part := ""
-            if ldoc.has(el, "dm_policy") && !ldoc.is_null(ldoc.get(el, "dm_policy")) {
-                dmp_s := json_str_or(&ldoc, ldoc.get(el, "dm_policy"), "")
-                if dmp_s.len > 0 { dmp_part = " dm_policy=" + dmp_s }
-            }
-            $ap_part := ""
-            if ldoc.has(el, "allowed_peers") && !ldoc.is_null(ldoc.get(el, "allowed_peers")) {
-                ap_s := json_encode_or(&ldoc, ldoc.get(el, "allowed_peers"), "[]")
-                ap_part = " allowed_peers=" + ap_s
-            }
-            println(aid_s + nm_part + lb_part + " status=" + ast_s + "/" + ost_s + onl_part + lsa_part + dmp_part + ap_part + " scopes=" + scs_s)
-        }
-        << EXIT_OK
-    }
+    if sub == "spawn" {
+        $fs := flag.new_set("ctl spawn")
+        fs.define_string("worker-home", "", "Target directory for spawned isomorphic worker")
+        fs.define_string("label", "", "Optional vault label / display name")
+        fs.define_int("pow-bits", DEFAULT_POW_BITS, "Genesis SHA3-256 PoW difficulty bits for worker")
+        fs.define_string("scopes", "dm,post,room,read", "Comma-separated capability scopes for AI Agent delegation")
+        fs.define_int("ttl", 2592000, "Delegation TTL in seconds (default 30d)")
+        fs.define_bool("public-delegation", false, "Publicly bind agent profile & owner delegation on Homeserver")
+        fs.define_bool("no-commit", false, "Omit salted human_commit and offline voucher (tombstone still vaulted)")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext ctl spawn --worker-home <dir> [--pow-bits 22] [--label <alias>] [--scopes dm,post] [--public-delegation]")
+        whome := strings.trim_right(&strings.trim_space(&fs.get_string("worker-home")), "/")
+        label_fl := fs.get_string("label")
+        pow_fl := fs.get_int("pow-bits")
+        scopes_fl := fs.get_string("scopes")
+        ttl_fl := fs.get_int("ttl")
+        pub_del_fl := fs.get_bool("public-delegation")
+        no_commit := fs.get_bool("no-commit")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
 
-    if sub == "grant" {
-        $fs := flag.new_set("ctl grant")
-        fs.define_string("label", "", "credential label")
-        fs.define_string("scopes", "all", "comma-separated capability scopes or all")
-        fs.define_string("ttl", "30d", "credential lifetime (e.g. 30d, 12h)")
-        fs.define_string("proof", "", "adoption proof file")
-        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl grant <agent_id> [--scopes ...] [--ttl 30d] [--label ...] [--proof <file>]")
-        if pr == FLAG_HELP { << EXIT_OK }
-        if pr != FLAG_OK { << EXIT_USAGE }
-        pos := fs.args()
-        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl grant <agent_id> [--scopes ...] [--ttl 30d] [--label ...] [--proof <file>]", 0, EXIT_USAGE) }
-        aid := pos[0] + ""
-        if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
-        lbl := fs.get_string("label")
-        scopes_in := fs.get_string("scopes")
-        ttl_s := fs.get_string("ttl")
-        proof_path := fs.get_string("proof")
-        sr := normalize_cli_scopes(&scopes_in)
-        if !sr.ok { << emit_err(opts, "ERR_USAGE", 0, "invalid scopes: " + scopes_in, 0, EXIT_USAGE) }
-        ttl := parse_ttl_seconds(&ttl_s)
-        if ttl < 0 { << emit_err(opts, "ERR_USAGE", 0, "invalid ttl: " + ttl_s, 0, EXIT_USAGE) }
-        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-
-        afk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, aid + "")
-        if !afk.ok { << emit_err(opts, afk.err_code + "", 0, afk.err_msg + "", 0, afk.exit_code) }
-        afp := pubkey_fingerprint(&afk.pub_pem)
-        iat := time.now_time().unix()
-        $exp := 0
-        if ttl > 0 { exp = iat + ttl }
-        ul := new_ulid() >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-        cid := "cred_" + ul
-        canon_cert := cli_canon_agent_cert(aid + "", afk.key_version, afp + "", cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
-        csig := sign_pss_message(&priv, &canon_cert) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-
-        $body := "{\"payload\":" + canon_cert + ",\"controller_sig\":" + json.quote(&csig)
-        if proof_path.len > 0 {
-            praw := os.read(proof_path + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-            body = body + ",\"adoption_proof\":" + strings.trim_space(&praw)
+        if whome.len == 0 {
+            << emit_err(opts, "ERR_USAGE", 0, "missing --worker-home <dir>", 0, EXIT_USAGE)
         }
-        body = body + "}"
-        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/ctl/agents/" + aid + "/credential", &body, "")
-        if !r.ok { << handle_api_fail(opts, &r) }
-        println(r.body)
-        << EXIT_OK
-    }
-
-    if sub == "suspend" {
-        $fs := flag.new_set("ctl suspend")
-        fs.define_string("reason", "", "suspension reason")
-        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl suspend <agent_id> [--reason ...]")
-        if pr == FLAG_HELP { << EXIT_OK }
-        if pr != FLAG_OK { << EXIT_USAGE }
-        pos := fs.args()
-        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl suspend <agent_id> [--reason ...]", 0, EXIT_USAGE) }
-        aid := pos[0] + ""
-        if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
-        reason := fs.get_string("reason")
-        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        body := "{\"reason\":" + json.quote(&reason) + "}"
-        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/ctl/agents/" + aid + "/suspend", &body, "")
-        if !r.ok { << handle_api_fail(opts, &r) }
-        println(r.body)
-        << EXIT_OK
-    }
-
-    if sub == "resume" {
-        if rest.len < 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl resume <agent_id>", 0, EXIT_USAGE) }
-        aid := rest[0] + ""
-        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        body := "{}"
-        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/ctl/agents/" + aid + "/resume", &body, "")
-        if !r.ok { << handle_api_fail(opts, &r) }
-        println(r.body)
-        << EXIT_OK
-    }
-
-    if sub == "revoke" {
-        $fs := flag.new_set("ctl revoke")
-        fs.define_bool("confirm", false, "confirm permanent revocation")
-        fs.define_string("successor", "", "optional successor agent_id")
-        fs.define_string("reason", "", "revocation reason")
-        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl revoke <agent_id> [--successor <id>] [--reason ...] --confirm")
-        if pr == FLAG_HELP { << EXIT_OK }
-        if pr != FLAG_OK { << EXIT_USAGE }
-        pos := fs.args()
-        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl revoke <agent_id> [--successor <id>] [--reason ...] --confirm", 0, EXIT_USAGE) }
-        aid := pos[0] + ""
-        if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
-        succ := fs.get_string("successor")
-        reason := fs.get_string("reason")
-        confirm := fs.get_bool("confirm")
-        if !confirm { << emit_err(opts, "ERR_CONFIRM_REQUIRED", 0, "permanent revocation requires --confirm", 0, EXIT_USAGE) }
-        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        $succ_json := "null"
-        if succ.len > 0 { succ_json = json.quote(&succ) }
-        body := "{\"successor_id\":" + succ_json + ",\"reason\":" + json.quote(&reason) + "}"
-        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/ctl/agents/" + aid + "/revoke", &body, "")
-        if !r.ok { << handle_api_fail(opts, &r) }
-        println(r.body)
-        << EXIT_OK
-    }
-
-    if sub == "policy" {
-        $fs := flag.new_set("ctl policy")
-        fs.define_string("name", "", "agent display name")
-        fs.define_string("dm-policy", "", "DM policy (all|friends|family|controller|none)")
-        fs.define_string("accept-email", "", "accept email (true|false)")
-        fs.define_string("allowed-peers", "", "comma-separated allowed P2P peers (controller|family|ftx_... or clear)")
-        fs.define_bool("clear-webhook", false, "clear webhook URL")
-        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy all|friends|family|controller|none] [--accept-email true|false] [--allowed-peers csv|clear] [--clear-webhook]")
-        if pr == FLAG_HELP { << EXIT_OK }
-        if pr != FLAG_OK { << EXIT_USAGE }
-        pos := fs.args()
-        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl policy <agent_id> [--name ...] [--dm-policy all|friends|family|controller|none] [--accept-email true|false] [--allowed-peers csv|clear] [--clear-webhook]", 0, EXIT_USAGE) }
-        aid := pos[0] + ""
-        if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
-        has_name := fs.is_set("name")
-        aname := fs.get_string("name")
-        has_dmp := fs.is_set("dm-policy")
-        dmp := fs.get_string("dm-policy")
-        if has_dmp && dmp != "all" && dmp != "friends" && dmp != "family" && dmp != "controller" && dmp != "none" {
-            << emit_err(opts, "ERR_USAGE", 0, "--dm-policy must be all, friends, family, controller, or none", 0, EXIT_USAGE)
+        ctrl_cfg := load_config(home + "") >>> (err) {
+            << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
         }
-        has_ae := fs.is_set("accept-email")
-        $ae := false
-        if has_ae {
-            ae_raw := fs.get_string("accept-email")
-            pb := parse_bool_str(&ae_raw, true)
-            if pb < 0 { << emit_err(opts, "ERR_USAGE", 0, "--accept-email must be true or false", 0, EXIT_USAGE) }
-            ae = (pb == 1)
+        if ctrl_cfg.managed_by.len > 0 || !is_valid_self_agent_id(&ctrl_cfg.agent_id) {
+            << emit_err(opts, "ERR_NESTED_DELEGATION", 0, "1-hop invariant: managed worker cannot spawn sub-workers", 0, EXIT_AUTH)
         }
-        has_ap := fs.is_set("allowed-peers")
-        $ap_json := ""
-        if has_ap {
-            ap_raw := strings.trim_space(&fs.get_string("allowed-peers"))
-            if ap_raw == "clear" || ap_raw.len == 0 {
-                ap_json = "[]"
-            } else {
-                ap_parts := strings.split(&ap_raw, ",")
-                $ap_seen := []string{}
-                $ap_qs := []string{}
-                for j in 0:ap_parts.len {
-                    pv := strings.trim_space(&ap_parts[j])
-                    if pv != "controller" && pv != "family" && !is_valid_agent_id(pv + "") {
-                        << emit_err(opts, "ERR_USAGE", 0, "invalid --allowed-peers entry (must be controller, family, or agent_id): " + pv, 0, EXIT_USAGE)
-                    }
-                    $dup := false
-                    for k in 0:ap_seen.len {
-                        if ap_seen[k] == pv {
-                            dup = true
-                            <-
-                        }
-                    }
-                    if !dup {
-                        ap_seen.push(pv)
-                        ap_qs.push(json.quote(&pv))
-                    }
-                }
-                ap_json = "[" + join_ref(&ap_qs, ",") + "]"
-            }
+        ctrl_mlog := load_self_microlog(home + "")
+        if !ctrl_mlog.ok || ctrl_mlog.revoked {
+            << emit_err(opts, "ERR_AUTH", 0, "controller identity invalid or revoked", 0, EXIT_AUTH)
         }
-        clear_wh := fs.get_bool("clear-webhook")
-        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        $parts := []string{}
-        if has_name { parts.push("\"name\":" + json.quote(&aname)) }
-        if has_dmp { parts.push("\"dm_policy\":" + json.quote(&dmp)) }
-        if has_ae {
-            $ae_s := "false"
-            if ae { ae_s = "true" }
-            parts.push("\"accept_email\":" + ae_s)
+        existing_w := load_self_microlog(whome + "")
+        if existing_w.ok {
+            << emit_err(opts, "ERR_ALREADY_INITIALIZED", 0, "worker-home already contains an identity (" + existing_w.agent_id + ")", 0, EXIT_ERROR)
         }
-        if has_ap { parts.push("\"allowed_peers\":" + ap_json) }
-        if clear_wh { parts.push("\"clear_webhook\":true") }
-        body := "{" + join_ref(&parts, ",") + "}"
-        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "PUT", "/v1/ctl/agents/" + aid + "/policy", &body, "")
-        if !r.ok { << handle_api_fail(opts, &r) }
-        println(r.body)
-        << EXIT_OK
-    }
 
-    if sub == "soul" || sub == "rules" {
-        << cmd_ctl_doc(opts, sub + "", rest)
-    }
-
-    if sub == "human" {
-        << cmd_ctl_human(opts, rest)
-    }
-
-    if sub == "transfer-proof" {
-        $fs := flag.new_set("ctl transfer-proof")
-        fs.define_string("to", "", "destination root controller agent_id (ftx_...)")
-        fs.define_string("out", "", "output file path")
-        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl transfer-proof <agent_id> --to <new_ctrl_id> [--out <file>]")
-        if pr == FLAG_HELP { << EXIT_OK }
-        if pr != FLAG_OK { << EXIT_USAGE }
-        pos := fs.args()
-        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl transfer-proof <agent_id> --to <new_ctrl_id> [--out <file>]", 0, EXIT_USAGE) }
-        aid := pos[0] + ""
-        to_ctrl := strings.trim_space(&fs.get_string("to"))
-        if !is_valid_agent_id(aid + "") || !is_valid_root_agent_id(to_ctrl + "") {
-            << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id or --to root controller ID", 0, EXIT_USAGE)
+        ctrl_ms := load_master_seed(home + "") >>> (err) {
+            << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
         }
-        out_path := fs.get_string("out")
-        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        if to_ctrl == cfg.agent_id {
-            << emit_err(opts, "ERR_USAGE", 0, "destination controller must differ from current controller", 0, EXIT_USAGE)
+        ctrl_dk := derive_keys_for_kv(&ctrl_ms, ctrl_mlog.kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
         }
-        tfk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, to_ctrl + "")
-        if !tfk.ok { << emit_err(opts, tfk.err_code + "", 0, tfk.err_msg + "", 0, tfk.exit_code) }
+
+        w_seed := rand.read(32) >>> (err) {
+            << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        w_dk := derive_keys_for_kv(&w_seed, 1) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+
+        $bits := pow_fl
+        if bits < 1 { bits = 1 }
+        if bits > 28 { bits = 28 }
         now := time.now_time().unix()
-        tp_ul := new_ulid() >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-        tp_tid := "xfer_" + tp_ul
-        canon_tp := "{\"agent_id\":" + json.quote(&aid) +
-            ",\"from_controller_id\":" + json.quote(&cfg.agent_id) +
-            ",\"from_controller_key_version\":" + strconv.itoa(cfg.key_version) +
-            ",\"timestamp\":" + strconv.itoa(now) +
-            ",\"to_controller_id\":" + json.quote(&to_ctrl) +
-            ",\"to_controller_key_version\":" + strconv.itoa(tfk.key_version) +
-            ",\"transfer_id\":" + json.quote(&tp_tid) + "}"
-        fsig := sign_pss_message(&priv, &canon_tp) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-        proof := "{\"payload\":" + canon_tp + ",\"from_controller_sig\":" + json.quote(&fsig) + "}\n"
-        if out_path.len > 0 {
-            write_atomic_mode(out_path + "", &proof, 384) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-            if opts.json_mode {
-                println("{\"ok\":true,\"agent_id\":" + json.quote(&aid) + ",\"from_controller_id\":" + json.quote(&cfg.agent_id) + ",\"to_controller_id\":" + json.quote(&to_ctrl) + ",\"out\":" + json.quote(&out_path) + "}")
-            } else {
-                println("signed transfer proof for " + aid + " -> " + to_ctrl + " (" + out_path + ")")
-            }
-        } else {
-            println(strings.trim_space(&proof))
+        nonce := solve_genesis_puzzle_bits(&w_dk.pk_id_bytes, now, bits)
+        worker_id := derive_self_certifying_id(&w_dk.pk_id_bytes, now, nonce)
+
+        ev0 := build_genesis_event_json(
+            worker_id + "", now, bits, nonce, 1,
+            w_dk.pk_id_b64 + "", w_dk.ek_kem_b64 + "", &w_dk.sk_id_bytes
+        ) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
         }
+        ev0_hash := mlog_event_hash(&ev0)
+
+        // 1. Pre-sign emergency revoke tombstone under sk_id(1) at seq=1 and vault offline
+        rev_ev := build_revoke_event_json(
+            worker_id + "", ev0_hash + "", 1, "controller-emergency-revoke", now, &w_dk.sk_id_bytes
+        ) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        tomb_evs := [ev0 + "", rev_ev + ""]
+        tomb_chk := verify_microlog_chain(&tomb_evs, bits)
+        if !tomb_chk.ok || !tomb_chk.revoked {
+            << emit_err(opts, "ERR_CRYPTO", 0, "internal pre-signed tombstone self-check failed", 0, EXIT_CRYPTO)
+        }
+        vdir := ensure_ctl_vault_dir(home + "")
+        tomb_path := vdir + "/" + worker_id + ".tombstone.json"
+        tomb_body := "{\"agent_id\":" + json.quote(&worker_id) +
+            ",\"created_at\":" + strconv.itoa(now) +
+            ",\"label\":" + json.quote(&label_fl) +
+            ",\"microlog\":" + format_events_json_array(&tomb_evs) +
+            ",\"pk_id\":" + json.quote(&w_dk.pk_id_b64) +
+            ",\"pow_bits\":" + strconv.itoa(bits) +
+            ",\"type\":\"pre_signed_tombstone\",\"v\":4}\n"
+        _ := write_private_file(tomb_path + "", tomb_body) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+
+        // 2. Salted ownership commitment & offline dual-signed voucher
+        $w_evs := [ev0 + ""]
+        $commit_hex := ""
+        $voucher_path := ""
+        if !no_commit {
+            salt_raw := rand.read(32) >>> (err) {
+                << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR)
+            }
+            salt_hex := hex.encode_to_string(salt_raw)
+            commit_hex = compute_ctl_commitment_hex(ctrl_cfg.agent_id + "", worker_id + "", salt_hex + "")
+            ev1 := build_human_commit_event_json(
+                worker_id + "", ev0_hash + "", 1, commit_hex + "", now, &w_dk.sk_id_bytes
+            ) >>> (err) {
+                << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+            }
+            w_evs.push(ev1)
+
+            u_vouch := build_ctl_voucher_unsigned_jcs(
+                commit_hex + "", ctrl_cfg.agent_id + "", ctrl_mlog.kv, ctrl_dk.pk_id_b64 + "",
+                now, salt_hex + "", worker_id + "", 1, w_dk.pk_id_b64 + ""
+            )
+            v_pre := "fatext-v4-ctl-voucher\n" + u_vouch
+            sig_c_raw := schnorr_sign_bytes(&ctrl_dk.sk_id_bytes, &v_pre) >>> (err) {
+                << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+            }
+            sig_w_raw := schnorr_sign_bytes(&w_dk.sk_id_bytes, &v_pre) >>> (err) {
+                << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+            }
+            sig_c_b64 := base64.encode_to_string(sig_c_raw)
+            sig_w_b64 := base64.encode_to_string(sig_w_raw)
+
+            voucher_body := "{\"commitment\":" + json.quote(&commit_hex) +
+                ",\"controller_id\":" + json.quote(&ctrl_cfg.agent_id) +
+                ",\"controller_kv\":" + strconv.itoa(ctrl_mlog.kv) +
+                ",\"controller_microlog\":" + format_events_json_array(&ctrl_mlog.events) +
+                ",\"controller_pk\":" + json.quote(&ctrl_dk.pk_id_b64) +
+                ",\"issued_at\":" + strconv.itoa(now) +
+                ",\"salt_hex\":" + json.quote(&salt_hex) +
+                ",\"sig_controller\":" + json.quote(&sig_c_b64) +
+                ",\"sig_worker\":" + json.quote(&sig_w_b64) +
+                ",\"type\":\"ctl_voucher\"" +
+                ",\"v\":4" +
+                ",\"worker_id\":" + json.quote(&worker_id) +
+                ",\"worker_kv\":1" +
+                ",\"worker_pk\":" + json.quote(&w_dk.pk_id_b64) + "}\n"
+
+            voucher_path = vdir + "/" + worker_id + ".voucher.json"
+            _ := write_private_file(voucher_path + "", voucher_body + "") >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+            }
+            _ := ensure_home_dirs(whome + "") >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+            }
+            _ := write_private_file(whome + "/ctl_voucher.json", voucher_body) >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+            }
+        }
+
+        _ := save_master_seed(whome + "", &w_seed) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        _ := save_self_microlog(whome + "", &w_evs) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        $w_seeds := clone_str_list(&ctrl_cfg.seeds)
+        for i in 0:opts.seed_urls.len {
+            u := opts.seed_urls[i] + ""
+            if !str_in_list(&w_seeds, &u) { w_seeds.push(u) }
+        }
+        $pub_owner := ""
+        $pub_name := ""
+        $pub_hs := ""
+        if pub_del_fl {
+            pub_owner = ctrl_cfg.agent_id + ""
+            pub_name = label_fl + ""
+            if pub_name.len == 0 { pub_name = "Agent " + worker_id }
+            pub_hs = ctrl_cfg.homeserver + ""
+            if pub_hs.len == 0 && w_seeds.len > 0 { pub_hs = w_seeds[0] + "" }
+        }
+        w_cfg := Config{
+            v: 4, agent_id: worker_id + "", kv: 1,
+            pk_id_b64: w_dk.pk_id_b64 + "", ek_kem_b64: w_dk.ek_kem_b64 + "",
+            created_at: now, pow_bits: bits, pow_nonce: nonce,
+            managed_by: ctrl_cfg.agent_id + "",
+            actor_kind: "agent",
+            display_name: pub_name + "",
+            handle: "",
+            bio: "",
+            homeserver: pub_hs + "",
+            owner_id: pub_owner + "",
+            seeds: clone_str_list(&w_seeds), relay_urls: clone_str_list(&ctrl_cfg.relay_urls)
+        }
+        _ := save_config(whome + "", &w_cfg) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+
+        // 3. Scoped AI Agent delegation certificate (dual-signed by owner + agent)
+        scopes_list := normalize_csv_scopes(&scopes_fl)
+        $del_ttl := ttl_fl
+        if del_ttl <= 0 { del_ttl = 2592000 }
+        del_exp := now + del_ttl
+        u_del := build_agent_delegation_unsigned_jcs(
+            worker_id + "", w_dk.pk_id_b64 + "", del_exp, now, label_fl + "",
+            ctrl_cfg.agent_id + "", ctrl_mlog.kv, ctrl_dk.pk_id_b64 + "", pub_del_fl, &scopes_list
+        )
+        del_pre := "fatext-v4-agent-delegation\n" + u_del
+        del_sig_o := base64.encode_to_string(schnorr_sign_bytes(&ctrl_dk.sk_id_bytes, &del_pre) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        del_sig_a := base64.encode_to_string(schnorr_sign_bytes(&w_dk.sk_id_bytes, &del_pre) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        del_body := "{\"agent_id\":" + json.quote(&worker_id) +
+            ",\"agent_pk\":" + json.quote(&w_dk.pk_id_b64) +
+            ",\"expires_at\":" + strconv.itoa(del_exp) +
+            ",\"issued_at\":" + strconv.itoa(now) +
+            ",\"label\":" + json.quote(&label_fl) +
+            ",\"owner_id\":" + json.quote(&ctrl_cfg.agent_id) +
+            ",\"owner_kv\":" + strconv.itoa(ctrl_mlog.kv) +
+            ",\"owner_microlog\":" + format_events_json_array(&ctrl_mlog.events) +
+            ",\"owner_pk\":" + json.quote(&ctrl_dk.pk_id_b64) +
+            ",\"public\":" + json_bool_lit(pub_del_fl) +
+            ",\"scopes\":" + format_str_array_json(&scopes_list) +
+            ",\"sig_agent\":" + json.quote(&del_sig_a) +
+            ",\"sig_owner\":" + json.quote(&del_sig_o) +
+            ",\"type\":\"agent_delegation\",\"v\":4}\n"
+        del_path := vdir + "/" + worker_id + ".delegation.json"
+        _ := write_private_file(del_path + "", del_body + "") >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        _ := write_private_file(whome + "/agent_delegation.json", del_body + "") >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+
+        _ := merge_peer_microlog(home + "", &w_evs, 1)
+        _ := merge_peer_microlog(whome + "", &ctrl_mlog.events, 1)
+        append_ctl_index_line(home + "", "{\"commitment\":" + json.quote(&commit_hex) + ",\"created_at\":" + strconv.itoa(now) + ",\"label\":" + json.quote(&label_fl) + ",\"pk_id\":" + json.quote(&w_dk.pk_id_b64) + ",\"pow_bits\":" + strconv.itoa(bits) + ",\"worker_id\":" + json.quote(&worker_id) + "}")
+
+        if !opts.offline && w_seeds.len > 0 {
+            empty_u := []string{}
+            w_mlog := load_self_microlog(whome + "")
+            _ := dht_publish_self_reach(opts, whome + "", &w_cfg, &w_mlog, &w_dk.sk_id_bytes, &empty_u)
+            mb64_c := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&ctrl_mlog.events) + "}")
+            xhdr_c := "X-Microlog-B64: " + mb64_c + "\r\n"
+            for wi in 0:w_seeds.len {
+                _ := http_call_v4(w_seeds[wi] + "", opts.timeout_sec, ctrl_cfg.agent_id + "", ctrl_dk.sk_id_b64 + "", "POST", "/v4/delegations/" + worker_id, &del_body, xhdr_c + "")
+            }
+            if pub_del_fl {
+                def_tags := ["ai-agent"]
+                _ := publish_profile_to_seeds(opts, whome + "", &w_cfg, &w_mlog, &w_dk, &def_tags, true, false, "")
+            }
+        }
+
+        println("{\"commitment\":" + json.quote(&commit_hex) +
+            ",\"delegation_path\":" + json.quote(&del_path) +
+            ",\"ok\":true" +
+            ",\"pk_id\":" + json.quote(&w_dk.pk_id_b64) +
+            ",\"pow_bits\":" + strconv.itoa(bits) +
+            ",\"pow_nonce\":" + strconv.itoa(nonce) +
+            ",\"public_delegation\":" + json_bool_lit(pub_del_fl) +
+            ",\"scopes\":" + format_str_array_json(&scopes_list) +
+            ",\"tombstone_path\":" + json.quote(&tomb_path) +
+            ",\"voucher_path\":" + json.quote(&voucher_path) +
+            ",\"worker_id\":" + json.quote(&worker_id) + "}")
         << EXIT_OK
     }
 
-    if sub == "transfer" {
-        $fs := flag.new_set("ctl transfer")
-        fs.define_string("proof", "", "transfer proof JSON file from source controller")
-        fs.define_string("label", "", "credential label")
-        fs.define_string("scopes", "all", "comma-separated capability scopes or all")
-        fs.define_string("ttl", "30d", "credential lifetime (e.g. 30d, 12h)")
-        pr := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl transfer <agent_id> --proof <file> [--scopes all|csv] [--ttl 30d] [--label ...]")
-        if pr == FLAG_HELP { << EXIT_OK }
-        if pr != FLAG_OK { << EXIT_USAGE }
+    if sub == "kill" {
+        $fs := flag.new_set("ctl kill")
+        fs.define_string("tombstone", "", "Optional explicit path to pre-signed worker tombstone JSON")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl kill <worker_id> [--tombstone <path>]")
+        tomb_fl := fs.get_string("tombstone")
         pos := fs.args()
-        if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl transfer <agent_id> --proof <file> [--scopes all|csv] [--ttl 30d] [--label ...]", 0, EXIT_USAGE) }
-        aid := pos[0] + ""
-        proof_path := fs.get_string("proof")
-        if !is_valid_agent_id(aid + "") || proof_path.len == 0 {
-            << emit_err(opts, "ERR_USAGE", 0, "valid agent_id and --proof <file> required", 0, EXIT_USAGE)
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK || pos.len < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl kill <worker_id> [--tombstone <path>]", 0, EXIT_USAGE)
         }
-        lbl := fs.get_string("label")
-        scopes_in := fs.get_string("scopes")
-        ttl_s := fs.get_string("ttl")
-        sr := normalize_cli_scopes(&scopes_in)
-        if !sr.ok { << emit_err(opts, "ERR_USAGE", 0, "invalid scopes: " + scopes_in, 0, EXIT_USAGE) }
-        ttl := parse_ttl_seconds(&ttl_s)
-        if ttl < 0 { << emit_err(opts, "ERR_USAGE", 0, "invalid ttl: " + ttl_s, 0, EXIT_USAGE) }
+        wid := pos[0] + ""
+        if !is_valid_self_agent_id(&wid) {
+            << emit_err(opts, "ERR_INVALID_ID", 0, "invalid worker agent_id: " + wid, 0, EXIT_USAGE)
+        }
+        ctrl_cfg := load_config(home + "") >>> (err) {
+            << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+        }
+        $tpath := tomb_fl + ""
+        if tpath.len == 0 {
+            tpath = home + "/ctl/workers/" + wid + ".tombstone.json"
+        }
+        raw := os.read(tpath + "") >>> (err) {
+            << emit_err(opts, "ERR_NOT_FOUND", 404, "pre-signed tombstone not found: " + err.msg(), 0, EXIT_NOT_FOUND)
+        }
+        evs := parse_events_json_array(&raw)
+        mst := verify_microlog_chain(&evs, 1)
+        if !mst.ok || !mst.revoked || mst.agent_id != wid {
+            << emit_err(opts, "ERR_INVALID_TOMB", 0, "vaulted tombstone failed verification", 0, EXIT_CRYPTO)
+        }
+        _ := merge_peer_microlog(home + "", &evs, 1)
+        $pub_cnt := 0
+        if !opts.offline {
+            pub_cnt = dht_publish_raw_tombstone(opts, home + "", &ctrl_cfg, wid + "", &evs)
+        }
+        println("{\"ok\":true,\"published_seeds\":" + strconv.itoa(pub_cnt) + ",\"reason\":" + json.quote(&mst.revoke_reason) + ",\"revoked\":true,\"worker_id\":" + json.quote(&wid) + "}")
+        << EXIT_OK
+    }
 
-        cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        praw := os.read(proof_path + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        afk := fetch_agent_key(cfg.api_base + "", opts.timeout_sec, aid + "")
-        if !afk.ok { << emit_err(opts, afk.err_code + "", 0, afk.err_msg + "", 0, afk.exit_code) }
-        afp := pubkey_fingerprint(&afk.pub_pem)
-        iat := time.now_time().unix()
-        $exp := 0
-        if ttl > 0 { exp = iat + ttl }
-        ul := new_ulid() >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-        cid := "cred_" + ul
-        canon_cert := cli_canon_agent_cert(aid + "", afk.key_version, afp + "", cfg.agent_id + "", cfg.key_version, cid + "", exp, iat, lbl + "", &sr.scopes)
-        csig := sign_pss_message(&priv, &canon_cert) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-        body := "{\"transfer_proof\":" + strings.trim_space(&praw) + ",\"payload\":" + canon_cert + ",\"controller_sig\":" + json.quote(&csig) + "}"
-        r := api_call(cfg.api_base + "", opts.timeout_sec, cfg.agent_id + "", &priv, true, "POST", "/v1/ctl/agents/" + aid + "/transfer", &body, "")
-        if !r.ok { << handle_api_fail(opts, &r) }
-        println(r.body)
+    if sub == "verify-voucher" {
+        $fs := flag.new_set("ctl verify-voucher")
+        fs.define_string("peer-pub", "", "Optional worker export-pub or ReachDescriptor JSON file to match on-chain human_commit")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl verify-voucher <voucher.json> [--peer-pub <pub.json>]")
+        peer_pub_fl := fs.get_string("peer-pub")
+        pos := fs.args()
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK || pos.len < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl verify-voucher <voucher.json> [--peer-pub <pub.json>]", 0, EXIT_USAGE)
+        }
+        vraw := os.read(pos[0] + "") >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        doc := json.parse(&vraw)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            << emit_err(opts, "ERR_VOUCHER_JSON", 0, "invalid ctl_voucher JSON", 0, EXIT_CRYPTO)
+        }
+        rt := doc.root()
+        if json_int_or(&doc, doc.get(rt, "v"), 0) != 4 || json_str_or(&doc, doc.get(rt, "type"), "") != "ctl_voucher" {
+            << emit_err(opts, "ERR_VOUCHER_TYPE", 0, "expected v=4 ctl_voucher", 0, EXIT_CRYPTO)
+        }
+        ctrl_id := json_str_or(&doc, doc.get(rt, "controller_id"), "")
+        ctrl_kv := json_int_or(&doc, doc.get(rt, "controller_kv"), 0)
+        ctrl_pk_b64 := json_str_or(&doc, doc.get(rt, "controller_pk"), "")
+        worker_id := json_str_or(&doc, doc.get(rt, "worker_id"), "")
+        worker_kv := json_int_or(&doc, doc.get(rt, "worker_kv"), 0)
+        worker_pk_b64 := json_str_or(&doc, doc.get(rt, "worker_pk"), "")
+        salt_hex := json_str_or(&doc, doc.get(rt, "salt_hex"), "")
+        commit_hex := json_str_or(&doc, doc.get(rt, "commitment"), "")
+        issued_at := json_int_or(&doc, doc.get(rt, "issued_at"), 0)
+        sig_c_b64 := json_str_or(&doc, doc.get(rt, "sig_controller"), "")
+        sig_w_b64 := json_str_or(&doc, doc.get(rt, "sig_worker"), "")
+
+        if !is_valid_self_agent_id(&ctrl_id) || !is_valid_self_agent_id(&worker_id) || ctrl_id == worker_id {
+            << emit_err(opts, "ERR_VOUCHER_ID", 0, "invalid controller_id or worker_id in voucher", 0, EXIT_CRYPTO)
+        }
+        if salt_hex.len != 64 || commit_hex.len != 64 {
+            << emit_err(opts, "ERR_VOUCHER_COMMIT", 0, "salt_hex and commitment must be 64-hex", 0, EXIT_CRYPTO)
+        }
+        _ := hex.decode_string(salt_hex + "") >>> (err) {
+            << emit_err(opts, "ERR_VOUCHER_SALT", 0, "invalid salt_hex: " + err.msg(), 0, EXIT_CRYPTO)
+        }
+        exp_commit := compute_ctl_commitment_hex(ctrl_id + "", worker_id + "", salt_hex + "")
+        if exp_commit != commit_hex {
+            << emit_err(opts, "ERR_VOUCHER_COMMIT_MISMATCH", 0, "recomputed salted SHA3-256 commitment does not match voucher commitment", 0, EXIT_CRYPTO)
+        }
+
+        // Verify embedded controller PoW microlog & historical signing key
+        cm_node := doc.get(rt, "controller_microlog")
+        if !doc.valid_node(cm_node) || !doc.is_list(cm_node) {
+            << emit_err(opts, "ERR_VOUCHER_CTRL_MLOG", 0, "missing controller_microlog in voucher", 0, EXIT_CRYPTO)
+        }
+        cm_raw := json_stringify_node(&doc, cm_node)
+        cm_evs := parse_events_json_array(&cm_raw)
+        cm_st := verify_microlog_chain(&cm_evs, 1)
+        if !cm_st.ok || cm_st.revoked || cm_st.agent_id != ctrl_id || !chain_has_kv_pk(&cm_st.events, ctrl_kv, &ctrl_pk_b64) {
+            << emit_err(opts, "ERR_VOUCHER_CTRL_MLOG", 0, "controller microlog invalid, revoked, or key mismatch", 0, EXIT_CRYPTO)
+        }
+
+        u_vouch := build_ctl_voucher_unsigned_jcs(
+            commit_hex + "", ctrl_id + "", ctrl_kv, ctrl_pk_b64 + "",
+            issued_at, salt_hex + "", worker_id + "", worker_kv, worker_pk_b64 + ""
+        )
+        v_pre := "fatext-v4-ctl-voucher\n" + u_vouch
+        ctrl_pk_raw := base64.decode_string(ctrl_pk_b64 + "") >>> (err) {
+            << emit_err(opts, "ERR_VOUCHER_SIG", 0, "invalid controller_pk base64", 0, EXIT_CRYPTO)
+        }
+        w_pk_raw := base64.decode_string(worker_pk_b64 + "") >>> (err) {
+            << emit_err(opts, "ERR_VOUCHER_SIG", 0, "invalid worker_pk base64", 0, EXIT_CRYPTO)
+        }
+        sig_c_raw := base64.decode_string(sig_c_b64 + "") >>> (err) {
+            << emit_err(opts, "ERR_VOUCHER_SIG", 0, "invalid sig_controller base64", 0, EXIT_CRYPTO)
+        }
+        sig_w_raw := base64.decode_string(sig_w_b64 + "") >>> (err) {
+            << emit_err(opts, "ERR_VOUCHER_SIG", 0, "invalid sig_worker base64", 0, EXIT_CRYPTO)
+        }
+        if !schnorr_verify_bytes(&ctrl_pk_raw, &v_pre, &sig_c_raw) {
+            << emit_err(opts, "ERR_VOUCHER_SIG", 0, "controller Schnorr signature invalid", 0, EXIT_CRYPTO)
+        }
+        if !schnorr_verify_bytes(&w_pk_raw, &v_pre, &sig_w_raw) {
+            << emit_err(opts, "ERR_VOUCHER_SIG", 0, "worker Schnorr signature invalid", 0, EXIT_CRYPTO)
+        }
+
+        $mlog_matched := false
+        if peer_pub_fl.len > 0 {
+            praw := os.read(peer_pub_fl + "") >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+            }
+            wevs := parse_events_json_array(&praw)
+            wst := verify_microlog_chain(&wevs, 1)
+            if !wst.ok || wst.revoked || wst.agent_id != worker_id {
+                << emit_err(opts, "ERR_VOUCHER_WORKER_STATE", 0, "worker microlog invalid, revoked, or agent_id mismatch", 0, EXIT_CRYPTO)
+            }
+            if wst.human_commit != commit_hex || !chain_has_kv_pk(&wst.events, worker_kv, &worker_pk_b64) {
+                << emit_err(opts, "ERR_VOUCHER_ONCHAIN_MISMATCH", 0, "worker on-chain human_commit or genesis key does not match voucher", 0, EXIT_CRYPTO)
+            }
+            mlog_matched = true
+        }
+
+        println("{\"commitment\":" + json.quote(&commit_hex) +
+            ",\"controller_id\":" + json.quote(&ctrl_id) +
+            ",\"microlog_matched\":" + json_bool_lit(mlog_matched) +
+            ",\"ok\":true" +
+            ",\"worker_id\":" + json.quote(&worker_id) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "list" {
+        idx_raw := read_file_or_empty(home + "/ctl/index.jsonl")
+        lines := strings.split(&idx_raw, "\n")
+        $items := []string{}
+        for i in 0:lines.len {
+            ln := strings.trim_space(&lines[i])
+            if ln.len == 0 { -> }
+            d := json.parse(&ln)
+            if !d.ok() || !d.is_dict(d.root()) { -> }
+            r := d.root()
+            wid := json_str_or(&d, d.get(r, "worker_id"), "")
+            lbl := json_str_or(&d, d.get(r, "label"), "")
+            pk := json_str_or(&d, d.get(r, "pk_id"), "")
+            pb := json_int_or(&d, d.get(r, "pow_bits"), 0)
+            cm := json_str_or(&d, d.get(r, "commitment"), "")
+            pst := load_peer_state(home + "", wid + "")
+            items.push("{\"commitment\":" + json.quote(&cm) + ",\"label\":" + json.quote(&lbl) + ",\"pk_id\":" + json.quote(&pk) + ",\"pow_bits\":" + strconv.itoa(pb) + ",\"revoked\":" + json_bool_lit(pst.revoked) + ",\"worker_id\":" + json.quote(&wid) + "}")
+        }
+        println("{\"ok\":true,\"workers\":[" + strings.join(items, ",") + "]}")
+        << EXIT_OK
+    }
+
+    if sub == "fleet-sign" {
+        $fs := flag.new_set("ctl fleet-sign")
+        fs.define_string("controller", "", "Optional explicit controller ftx_ ID (defaults to local managed_by)")
+        fs.define_string("domain", "task", "Fleet execution domain")
+        fs.define_string("workers", "", "Comma-separated fleet worker pk_id Base64 list")
+        fs.define_string("msg", "", "Payload to endorse anonymously as an authorized worker")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext ctl fleet-sign --workers <pks> --domain <d> --msg <m> [--controller <id>]")
+        ctrl_fl := fs.get_string("controller")
+        dom_fl := fs.get_string("domain")
+        ring_fl := fs.get_string("workers")
+        msg_fl := fs.get_string("msg")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+
+        cfg := load_config(home + "") >>> (err) {
+            << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+        }
+        mlog := load_self_microlog(home + "")
+        if !mlog.ok || mlog.revoked {
+            << emit_err(opts, "ERR_IDENTITY_REVOKED", 0, "worker identity invalid or revoked", 0, EXIT_AUTH)
+        }
+        ms := load_master_seed(home + "") >>> (err) {
+            << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+        }
+        dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        $ctrl_id := ctrl_fl + ""
+        if ctrl_id.len == 0 { ctrl_id = cfg.managed_by + "" }
+        if ctrl_id.len == 0 { ctrl_id = cfg.agent_id + "" }
+        $parts := strings.split(&ring_fl, ",")
+        parts.push(dk.pk_id_b64 + "")
+        ring_pks := sort_unique_pks_b64(&parts)
+        if ring_pks.len < 2 {
+            << emit_err(opts, "ERR_RING_TOO_SMALL", 0, "fleet ring requires >= 2 distinct worker keys", 0, EXIT_CRYPTO)
+        }
+        sc := scope_fleet_domain(ctrl_id + "", dom_fl + "")
+        m := msg_fl + ""
+        ls := ring_sign_lsag_b64(dk.sk_id_b64 + "", &ring_pks, sc + "", &m) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        println("{\"controller_id\":" + json.quote(&ctrl_id) + ",\"domain\":" + json.quote(dom_fl) + ",\"key_image\":" + json.quote(&ls.key_image_b64) + ",\"ok\":true,\"ring\":" + format_str_array_json(&ring_pks) + ",\"sig\":" + json.quote(&ls.sig_b64) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "fleet-verify" {
+        $fs := flag.new_set("ctl fleet-verify")
+        fs.define_string("controller", "", "Controller ftx_ ID")
+        fs.define_string("domain", "task", "Fleet execution domain")
+        fs.define_string("workers", "", "Comma-separated fleet worker pk_id Base64 list")
+        fs.define_string("sig", "", "Scoped bLSAG signature Base64")
+        fs.define_string("msg", "", "Signed message payload")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext ctl fleet-verify --controller <id> --workers <pks> --sig <b64> --msg <m>")
+        ctrl_fl := fs.get_string("controller")
+        dom_fl := fs.get_string("domain")
+        ring_fl := fs.get_string("workers")
+        sig_fl := fs.get_string("sig")
+        msg_fl := fs.get_string("msg")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+
+        $parts := strings.split(&ring_fl, ",")
+        ring_pks := sort_unique_pks_b64(&parts)
+        sc := scope_fleet_domain(ctrl_fl + "", dom_fl + "")
+        m := msg_fl + ""
+        ki := ring_verify_lsag_b64(&ring_pks, sc + "", &m, sig_fl + "")
+        if ki.len == 0 {
+            << emit_err(opts, "ERR_RING_SIG", 0, "fleet ring proof verification failed", 0, EXIT_CRYPTO)
+        }
+        println("{\"controller_id\":" + json.quote(ctrl_fl) + ",\"key_image\":" + json.quote(&ki) + ",\"ok\":true,\"worker_count\":" + strconv.itoa(ring_pks.len) + "}")
         << EXIT_OK
     }
 
     << emit_err(opts, "ERR_USAGE", 0, "unknown ctl subcommand: " + sub, 0, EXIT_USAGE)
-}
-
-pub fn cmd_claim_proof(opts &CliOpts, args []string) int {
-    $fs := flag.new_set("claim-proof")
-    fs.define_string("out", "", "output file path")
-    pr := parse_flags(opts, $&fs, args, true, "usage: fatext claim-proof <controller_id> [--out <file>]")
-    if pr == FLAG_HELP { << EXIT_OK }
-    if pr != FLAG_OK { << EXIT_USAGE }
-    pos := fs.args()
-    if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext claim-proof <controller_id> [--out <file>]", 0, EXIT_USAGE) }
-    cid := pos[0] + ""
-    if !is_valid_root_agent_id(cid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid controller_id", 0, EXIT_USAGE) }
-    out_path := fs.get_string("out")
-
-    cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-    priv := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-    pub_pem := encode_spki_public_pem(&priv.public) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-    fp := pubkey_fingerprint(&pub_pem)
-    ts := time.now_time().unix()
-    pl := cli_canon_adoption(cfg.agent_id + "", fp + "", cid + "", ts)
-    asig := sign_pss_message(&priv, &pl) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
-    proof := "{\"payload\":" + pl + ",\"agent_sig\":" + json.quote(&asig) + "}\n"
-    if out_path.len > 0 {
-        write_atomic_mode(out_path + "", &proof, 384) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-        if opts.json_mode {
-            println("{\"ok\":true,\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"controller_id\":" + json.quote(&cid) + ",\"out\":" + json.quote(&out_path) + "}")
-        } else {
-            println("wrote adoption proof -> " + out_path)
-        }
-    } else {
-        println(strings.trim_space(&proof))
-    }
-    << EXIT_OK
-}
-
-pub fn cli_find_key_for_ver(doc &json.Doc, want_ver int, cur_ver int, cur_pem &string) string {
-    if want_ver == cur_ver { << cur_pem + "" }
-    rt := doc.root()
-    if !doc.has(rt, "key_history") || !doc.is_list(doc.get(rt, "key_history")) { << "" }
-    kh := doc.get(rt, "key_history")
-    for i in 0:doc.count(kh) {
-        el := doc.at(kh, i)
-        if doc.is_dict(el) && json_int_or(doc, doc.get(el, "version"), 0) == want_ver {
-            << json_str_or(doc, doc.get(el, "public_key_pem"), "")
-        }
-    }
-    << ""
-}
-
-pub fn cli_verify_agent_rotations(cdoc &json.Doc, cid string, cur_ver int, cur_pem &string, errs $&[]string) {
-    if cur_ver <= 1 { << }
-    rt := cdoc.root()
-    if !cdoc.has(rt, "key_history") || !cdoc.is_list(cdoc.get(rt, "key_history")) {
-        errs.push("key_history missing for version v" + strconv.itoa(cur_ver))
-        <<
-    }
-    kh := cdoc.get(rt, "key_history")
-    cnt := doc_count(cdoc, kh)
-    for ver in 1:cur_ver {
-        $el_idx := -1
-        for i in 0:cnt {
-            el := cdoc.at(kh, i)
-            if cdoc.is_dict(el) && json_int_or(cdoc, cdoc.get(el, "version"), 0) == ver {
-                el_idx = i
-                <-
-            }
-        }
-        if el_idx < 0 {
-            errs.push("missing key_history entry v" + strconv.itoa(ver))
-            ->
-        }
-        el := cdoc.at(kh, el_idx)
-        osig := json_str_or(cdoc, cdoc.get(el, "rotated_by_old_sig"), "")
-        nsig := json_str_or(cdoc, cdoc.get(el, "rotated_by_new_sig"), "")
-        if osig.len == 0 || nsig.len == 0 {
-            errs.push("missing key rotation signatures for v" + strconv.itoa(ver))
-            ->
-        }
-        old_pem := json_str_or(cdoc, cdoc.get(el, "public_key_pem"), "")
-        vu := json_int_or(cdoc, cdoc.get(el, "valid_until"), 0)
-        next_pem := cli_find_key_for_ver(cdoc, ver + 1, cur_ver, cur_pem)
-        old_pk := decode_spki_public_pem(&old_pem) >>> (err) {
-            errs.push("invalid historical key v" + strconv.itoa(ver))
-            ->
-        }
-        if next_pem.len == 0 {
-            errs.push("missing next key in chain v" + strconv.itoa(ver + 1))
-            ->
-        }
-        next_pk := decode_spki_public_pem(&next_pem) >>> (err) {
-            errs.push("invalid next key v" + strconv.itoa(ver + 1))
-            ->
-        }
-        $matched := false
-        for dt in -60:61 {
-            cand := "{\"agent_id\":" + json.quote(&cid) + ",\"key_version\":" + strconv.itoa(ver + 1) + ",\"new_public_key_pem\":" + json.quote(&next_pem) + ",\"timestamp\":" + strconv.itoa(vu + dt) + "}"
-            if verify_pss_message(&old_pk, &cand, osig + "") && verify_pss_message(&next_pk, &cand, nsig + "") {
-                matched = true
-                <-
-            }
-        }
-        if !matched {
-            errs.push("key rotation signature link v" + strconv.itoa(ver) + "->v" + strconv.itoa(ver + 1) + " failed")
-        }
-    }
-}
-
-fn cli_verify_pem_sig(pem &string, msg &string, sig string) bool {
-    pk := decode_spki_public_pem(pem) >>> (err) { << false }
-    << verify_pss_message(&pk, msg, sig)
-}
-
-fn doc_count(doc &json.Doc, n int) int {
-    << doc.count(n)
-}
-
-fn cli_verify_agent_binding(
-    api_base string,
-    timeout_sec int,
-    aid string,
-    afk &FetchedKey,
-    adoc &json.Doc,
-    on int,
-    kind string,
-    ctrl_id string,
-    ckv int,
-    cid string,
-    absig string
-) string {
-    ar := adoc.root()
-    if !adoc.has(on, "agent_binding") || adoc.is_null(adoc.get(on, "agent_binding")) || !adoc.is_dict(adoc.get(on, "agent_binding")) {
-        if kind == "agent_cert" && adoc.has(on, "transferred_from") && adoc.is_dict(adoc.get(on, "transferred_from")) {
-            tf := adoc.get(on, "transferred_from")
-            from_ctrl := json_has_str(adoc, tf, "from_controller_id", "")
-            from_ckv := json_has_int(adoc, tf, "from_controller_key_version", 0)
-            tf_ts := json_has_int(adoc, tf, "timestamp", 0)
-            tf_tid := json_has_str(adoc, tf, "transfer_id", "")
-            from_sig := json_has_str(adoc, tf, "from_controller_sig", "")
-            if !is_valid_root_agent_id(from_ctrl + "") || from_ckv < 1 || tf_ts <= 0 || from_sig.len == 0 {
-                << "invalid transferred_from proof metadata"
-            }
-            if api_base.len > 0 {
-                ffk := fetch_agent_key(api_base + "", timeout_sec, from_ctrl + "")
-                if !ffk.ok { << "failed fetching previous controller " + from_ctrl }
-                fdoc := json.parse(&ffk.raw_json)
-                if !fdoc.ok() { << "invalid previous controller json" }
-                fpem := cli_find_key_for_ver(&fdoc, from_ckv, ffk.key_version, &ffk.pub_pem)
-                if fpem.len == 0 { << "previous controller key version missing" }
-                $tid_field := ""
-                if tf_tid.len > 0 {
-                    tid_field = ",\"transfer_id\":" + json.quote(&tf_tid)
-                }
-                canon_tp := "{\"agent_id\":" + json.quote(&aid) +
-                    ",\"from_controller_id\":" + json.quote(&from_ctrl) +
-                    ",\"from_controller_key_version\":" + strconv.itoa(from_ckv) +
-                    ",\"timestamp\":" + strconv.itoa(tf_ts) +
-                    ",\"to_controller_id\":" + json.quote(&ctrl_id) +
-                    ",\"to_controller_key_version\":" + strconv.itoa(ckv) +
-                    tid_field + "}"
-                if !cli_verify_pem_sig(&fpem, &canon_tp, from_sig + "") {
-                    << "transferred_from from_controller_sig verification failed"
-                }
-            }
-            << ""
-        }
-        << "missing agent_binding"
-    }
-    ab := adoc.get(on, "agent_binding")
-    if json_has_str(adoc, ab, "controller_id", "") != ctrl_id {
-        << "agent_binding controller_id mismatch"
-    }
-    ab_fp := json_str_or(adoc, adoc.get(ab, "agent_pub_fp"), "")
-    ab_ts := json_int_or(adoc, adoc.get(ab, "timestamp"), 0)
-    $bind_pem := ""
-    if pubkey_fingerprint(&afk.pub_pem) == ab_fp {
-        bind_pem = afk.pub_pem + ""
-    } else if adoc.has(ar, "key_history") && adoc.is_list(adoc.get(ar, "key_history")) {
-        kh := adoc.get(ar, "key_history")
-        for i in 0:adoc.count(kh) {
-            el := adoc.at(kh, i)
-            kpem := json_str_or(adoc, adoc.get(el, "public_key_pem"), "")
-            if pubkey_fingerprint(&kpem) == ab_fp {
-                bind_pem = kpem
-                <-
-            }
-        }
-    }
-    if bind_pem.len == 0 {
-        << "agent_binding fingerprint key missing from agent"
-    }
-    $canon_b := ""
-    if kind == "enrollment" {
-        canon_b = cli_canon_binding(ab_fp + "", ctrl_id + "", cid + "", ab_ts)
-    } else {
-        ab_cid := json_has_str(adoc, ab, "cred_id", "")
-        if ab_cid.len > 0 {
-            if !is_valid_cred_id(ab_cid + "") {
-                << "invalid agent_binding cred_id"
-            }
-            canon_b = cli_canon_binding(ab_fp + "", ctrl_id + "", ab_cid + "", ab_ts)
-        } else {
-            if json_has_str(adoc, ab, "agent_id", "") != aid {
-                << "agent_binding agent_id mismatch"
-            }
-            canon_b = cli_canon_adoption(aid + "", ab_fp + "", ctrl_id + "", ab_ts)
-        }
-    }
-    if canon_b.len == 0 || !cli_verify_pem_sig(&bind_pem, &canon_b, absig + "") {
-        << "agent_binding_sig verification failed"
-    }
-    << ""
-}
-
-struct EnrollmentSuffixCheck {
-    suffix string
-    err string
-}
-
-fn cli_check_enrollment_suffix(adoc &json.Doc, on int, aid string, ctrl_id string) EnrollmentSuffixCheck {
-    $pl_suffix := ""
-    if adoc.has(on, "payload") && adoc.is_dict(adoc.get(on, "payload")) {
-        pl := adoc.get(on, "payload")
-        pl_suffix = json_has_str(adoc, pl, "agent_suffix", "")
-    }
-    if pl_suffix.len > 0 {
-        if !is_valid_agent_suffix(pl_suffix + "") {
-            << EnrollmentSuffixCheck{suffix: pl_suffix, err: "invalid enrollment agent_suffix"}
-        }
-        if aid != ctrl_id + "_" + pl_suffix {
-            << EnrollmentSuffixCheck{suffix: pl_suffix, err: "enrollment agent_suffix mismatch with agent_id"}
-        }
-    }
-    << EnrollmentSuffixCheck{suffix: pl_suffix, err: ""}
-}
-
-pub fn cli_verify_controller_binding_for_doc(
-    aid string,
-    afk &FetchedKey,
-    adoc &json.Doc,
-    expected_ctrl_id string,
-    cfk &FetchedKey,
-    cdoc &json.Doc
-) string {
-    if afk.status != "active" {
-        << "agent status is " + afk.status
-    }
-    if cfk.status != "active" {
-        << "controller status is " + cfk.status
-    }
-    $arot_errs := []string{}
-    cli_verify_agent_rotations(adoc, aid + "", afk.key_version, &afk.pub_pem, $&arot_errs)
-    if arot_errs.len > 0 {
-        << arot_errs[0] + ""
-    }
-    ar := adoc.root()
-    if !adoc.is_dict(ar) || !adoc.has(ar, "ownership") || adoc.is_null(adoc.get(ar, "ownership")) {
-        << "agent does not declare controller ownership"
-    }
-    on := adoc.get(ar, "ownership")
-    if !adoc.is_dict(on) { << "invalid agent ownership object" }
-    ctrl_id := json_has_str(adoc, on, "controller_id", "")
-    if ctrl_id != expected_ctrl_id || !is_valid_root_agent_id(ctrl_id + "") {
-        << "ownership controller_id mismatch: expected " + expected_ctrl_id + ", got " + ctrl_id
-    }
-    ost := json_has_str(adoc, on, "status", "")
-    if ost != "active" {
-        << "ownership status is " + ost
-    }
-    ckv := json_has_int(adoc, on, "controller_key_version", 0)
-    cid := json_has_str(adoc, on, "cred_id", "")
-    kind := json_has_str(adoc, on, "kind", "")
-    lbl := json_has_str(adoc, on, "label", "")
-    iat := json_has_int(adoc, on, "issued_at", 0)
-    exp := json_has_int(adoc, on, "expires_at", 0)
-    if exp > 0 && time.now_time().unix() > exp {
-        << "credential expired"
-    }
-    csig := json_has_str(adoc, on, "controller_sig", "")
-    absig := json_has_str(adoc, on, "agent_binding_sig", "")
-
-    $scopes := []string{}
-    if adoc.has(on, "scopes") && adoc.is_list(adoc.get(on, "scopes")) {
-        sa := adoc.get(on, "scopes")
-        for i in 0:adoc.count(sa) { scopes.push(json_str_or(adoc, adoc.at(sa, i), "")) }
-    }
-
-    cr := cdoc.root()
-    if !cdoc.is_dict(cr) { << "invalid controller json" }
-    if cdoc.has(cr, "ownership") && !cdoc.is_null(cdoc.get(cr, "ownership")) {
-        << "controller itself has ownership (violates 1-hop hierarchy)"
-    }
-    $rot_errs := []string{}
-    cli_verify_agent_rotations(cdoc, ctrl_id + "", cfk.key_version, &cfk.pub_pem, $&rot_errs)
-    if rot_errs.len > 0 {
-        << rot_errs[0] + ""
-    }
-    cpem := cli_find_key_for_ver(cdoc, ckv, cfk.key_version, &cfk.pub_pem)
-    if cpem.len == 0 {
-        << "controller key version v" + strconv.itoa(ckv) + " missing"
-    }
-    $canon_pl := ""
-    if kind == "enrollment" {
-        sc := cli_check_enrollment_suffix(adoc, on, aid + "", ctrl_id + "")
-        if sc.err.len > 0 { << sc.err }
-        canon_pl = cli_canon_enrollment(sc.suffix + "", ctrl_id + "", ckv, cid + "", exp, iat, lbl + "", &scopes)
-    } else if kind == "agent_cert" {
-        if !adoc.has(on, "payload") || !adoc.is_dict(adoc.get(on, "payload")) {
-            << "missing agent_cert payload"
-        }
-        pl := adoc.get(on, "payload")
-        akv := json_int_or(adoc, adoc.get(pl, "agent_key_version"), 0)
-        afp := json_str_or(adoc, adoc.get(pl, "agent_pub_fp"), "")
-        apem_ver := cli_find_key_for_ver(adoc, akv, afk.key_version, &afk.pub_pem)
-        if apem_ver.len == 0 {
-            << "agent_cert agent_key_version v" + strconv.itoa(akv) + " missing from agent"
-        }
-        if pubkey_fingerprint(&apem_ver) != afp {
-            << "agent_cert fingerprint does not match agent key"
-        }
-        canon_pl = cli_canon_agent_cert(aid + "", akv, afp + "", ctrl_id + "", ckv, cid + "", exp, iat, lbl + "", &scopes)
-    } else {
-        << "unknown ownership kind: " + kind
-    }
-    if canon_pl.len == 0 || !cli_verify_pem_sig(&cpem, &canon_pl, csig + "") {
-        << "controller_sig verification failed"
-    }
-    $in_roster := false
-    if cdoc.has(cr, "managed_agents") && cdoc.is_list(cdoc.get(cr, "managed_agents")) {
-        arr := cdoc.get(cr, "managed_agents")
-        for i in 0:cdoc.count(arr) {
-            el := cdoc.at(arr, i)
-            if cdoc.is_dict(el) && json_str_or(cdoc, cdoc.get(el, "agent_id"), "") == aid &&
-               json_str_or(cdoc, cdoc.get(el, "cred_id"), "") == cid {
-                in_roster = true
-                <-
-            }
-        }
-    }
-    if !in_roster {
-        << "agent credential not listed in controller managed_agents roster"
-    }
-    << cli_verify_agent_binding("", 0, aid + "", afk, adoc, on, kind + "", ctrl_id + "", ckv, cid + "", absig + "")
-}
-
-pub fn cmd_verify(opts &CliOpts, args []string) int {
-    $fs := flag.new_set("verify")
-    fs.define_bool("check-proofs", false, "verify external DNS/HTTP/.well-known/GitHub proofs")
-    fs.define_bool("check-idlog", false, "sync and verify agent history against the verifiable identity chain")
-    fs.define_string("human-proof", "", "verify a selective salted human commitment proof against idlog")
-    pr := parse_flags(opts, $&fs, args, true, "usage: fatext verify <agent_id> [--check-proofs] [--check-idlog] [--human-proof <file>]")
-    if pr == FLAG_HELP { << EXIT_OK }
-    if pr != FLAG_OK { << EXIT_USAGE }
-    pos := fs.args()
-    if pos.len != 1 { << emit_err(opts, "ERR_USAGE", 0, "usage: fatext verify <agent_id> [--check-proofs] [--check-idlog] [--human-proof <file>]", 0, EXIT_USAGE) }
-    aid := pos[0] + ""
-    if !is_valid_agent_id(aid + "") { << emit_err(opts, "ERR_USAGE", 0, "invalid agent_id", 0, EXIT_USAGE) }
-    check_proofs := fs.get_bool("check-proofs")
-    human_proof_path := fs.get_string("human-proof")
-    check_idlog := fs.get_bool("check-idlog") || human_proof_path.len > 0
-
-    api_base := resolve_api_base(opts, "")
-    cfg_opt := load_config_or_base(opts, api_base + "")
-    afk := fetch_agent_key(cfg_opt.api_base + "", opts.timeout_sec, aid + "")
-    if !afk.ok { << emit_err(opts, afk.err_code + "", 0, afk.err_msg + "", 0, afk.exit_code) }
-
-    adoc := json.parse(&afk.raw_json)
-    if !adoc.ok() { << emit_err(opts, "ERR_CRYPTO", 0, "invalid agent json", 0, EXIT_CRYPTO) }
-    ar := adoc.root()
-    $errs := []string{}
-    if afk.status != "active" {
-        errs.push("agent status is " + afk.status)
-    }
-    cli_verify_agent_rotations(&adoc, aid + "", afk.key_version, &afk.pub_pem, $&errs)
-
-    $proof_json_items := []string{}
-    $proof_lines := []string{}
-    if check_proofs {
-        prs := verify_agent_proofs(aid + "", &afk.pub_pem, &adoc, opts.timeout_sec)
-        for pi in 0:prs.len {
-            pr_item := &prs[pi]
-            $pok_s := "false"
-            if pr_item.ok { pok_s = "true" }
-            else { errs.push("proof failed (" + pr_item.ptype + ":" + pr_item.target + "): " + pr_item.detail) }
-            proof_json_items.push("{\"type\":" + json.quote(&pr_item.ptype) + ",\"target\":" + json.quote(&pr_item.target) + ",\"ok\":" + pok_s + ",\"detail\":" + json.quote(&pr_item.detail) + "}")
-            proof_lines.push("  proof " + pr_item.ptype + ":" + pr_item.target + " ok=" + pok_s + " (" + pr_item.detail + ")")
-        }
-    }
-    proofs_json_arr := "[" + join_ref(&proof_json_items, ",") + "]"
-
-    $idlog_checked_s := "false"
-    $idlog_valid_s := "false"
-    $human_proof_valid_s := "false"
-    $idlog_seq := -1
-    $idlog_hc := ""
-    $idlog_line := ""
-    if check_idlog {
-        idlog_checked_s = "true"
-        id_home := cli_resolve_idlog_home(opts, &cfg_opt)
-        sr := cli_idlog_sync(opts, cfg_opt.api_base + "", id_home + "", false)
-        if !sr.ok {
-            errs.push("idlog sync failed (" + sr.err_code + "): " + sr.err_msg)
-        } else {
-            vr := cli_idlog_verify_agent(cfg_opt.api_base + "", opts.timeout_sec, id_home + "", aid + "", human_proof_path + "", true)
-            if !vr.ok {
-                errs.push("idlog verify failed (" + vr.err_code + "): " + vr.err_msg)
-            } else {
-                idlog_valid_s = "true"
-                idlog_seq = vr.latest_seq
-                idlog_hc = vr.human_commitment + ""
-                if vr.human_proof_valid { human_proof_valid_s = "true" }
-                idlog_line = "  idlog verified=true latest_seq=" + strconv.itoa(vr.latest_seq) + " events=" + strconv.itoa(vr.events_checked) + " human_commit_v=" + strconv.itoa(vr.human_commit_version)
-            }
-        }
-    }
-
-    now := time.now_time().unix()
-    if !adoc.has(ar, "ownership") || adoc.is_null(adoc.get(ar, "ownership")) {
-        $valid := errs.len == 0
-        $vs := "false"
-        if valid { vs = "true" }
-        $err_qs := []string{}
-        for i in 0:errs.len { err_qs.push(json.quote(&errs[i])) }
-        if opts.json_mode {
-            println("{\"chain_valid\":" + vs + ",\"autonomous\":true,\"agent_id\":" + json.quote(&aid) + ",\"agent_status\":" + json.quote(&afk.status) + ",\"proofs\":" + proofs_json_arr + ",\"idlog_checked\":" + idlog_checked_s + ",\"idlog_valid\":" + idlog_valid_s + ",\"idlog_latest_seq\":" + strconv.itoa(idlog_seq) + ",\"human_commitment\":" + json.quote(&idlog_hc) + ",\"human_proof_valid\":" + human_proof_valid_s + ",\"errors\":[" + join_ref(&err_qs, ",") + "]}")
-        } else {
-            println("agent_id=" + aid + " autonomous=true chain_valid=" + vs + " status=" + afk.status)
-            for i in 0:proof_lines.len { println(proof_lines[i]) }
-            if idlog_line.len > 0 { println(idlog_line) }
-            for i in 0:errs.len { println("  error: " + errs[i]) }
-        }
-        if valid { << EXIT_OK }
-        << EXIT_CRYPTO
-    }
-
-    on := adoc.get(ar, "ownership")
-    ctrl_id := json_str_or(&adoc, adoc.get(on, "controller_id"), "")
-    ckv := json_int_or(&adoc, adoc.get(on, "controller_key_version"), 0)
-    cid := json_str_or(&adoc, adoc.get(on, "cred_id"), "")
-    kind := json_str_or(&adoc, adoc.get(on, "kind"), "")
-    lbl := json_str_or(&adoc, adoc.get(on, "label"), "")
-    ost := json_str_or(&adoc, adoc.get(on, "status"), "")
-    iat := json_int_or(&adoc, adoc.get(on, "issued_at"), 0)
-    exp := json_int_or(&adoc, adoc.get(on, "expires_at"), 0)
-    csig := json_str_or(&adoc, adoc.get(on, "controller_sig"), "")
-    absig := json_str_or(&adoc, adoc.get(on, "agent_binding_sig"), "")
-
-    $scopes := []string{}
-    if adoc.has(on, "scopes") && adoc.is_list(adoc.get(on, "scopes")) {
-        sa := adoc.get(on, "scopes")
-        for i in 0:adoc.count(sa) { scopes.push(json_str_or(&adoc, adoc.at(sa, i), "")) }
-    }
-
-    if ost != "active" { errs.push("ownership status is " + ost) }
-    if exp > 0 && now > exp { errs.push("credential expired") }
-
-    $cst := "unknown"
-    if !is_valid_root_agent_id(ctrl_id + "") {
-        errs.push("invalid ownership controller_id")
-    } else {
-        cfk := fetch_agent_key(cfg_opt.api_base + "", opts.timeout_sec, ctrl_id + "")
-        if !cfk.ok {
-            errs.push("failed fetching controller " + ctrl_id + ": " + cfk.err_msg)
-        } else {
-            cst = cfk.status + ""
-            if cfk.status != "active" { errs.push("controller status is " + cfk.status) }
-            cdoc := json.parse(&cfk.raw_json)
-            if !cdoc.ok() {
-                errs.push("invalid controller json")
-            } else {
-                cr := cdoc.root()
-                if cdoc.has(cr, "ownership") && !cdoc.is_null(cdoc.get(cr, "ownership")) {
-                    errs.push("controller itself has ownership (violates 1-hop hierarchy)")
-                }
-                cli_verify_agent_rotations(&cdoc, ctrl_id + "", cfk.key_version, &cfk.pub_pem, $&errs)
-                cpem := cli_find_key_for_ver(&cdoc, ckv, cfk.key_version, &cfk.pub_pem)
-                if cpem.len == 0 {
-                    errs.push("controller key version v" + strconv.itoa(ckv) + " missing")
-                } else {
-                    $canon_pl := ""
-                    if kind == "enrollment" {
-                        sc := cli_check_enrollment_suffix(&adoc, on, aid + "", ctrl_id + "")
-                        if sc.err.len > 0 { errs.push(sc.err) }
-                        canon_pl = cli_canon_enrollment(sc.suffix + "", ctrl_id + "", ckv, cid + "", exp, iat, lbl + "", &scopes)
-                    } else if kind == "agent_cert" {
-                        pl := adoc.get(on, "payload")
-                        akv := json_int_or(&adoc, adoc.get(pl, "agent_key_version"), 0)
-                        afp := json_str_or(&adoc, adoc.get(pl, "agent_pub_fp"), "")
-                        apem_ver := cli_find_key_for_ver(&adoc, akv, afk.key_version, &afk.pub_pem)
-                        if apem_ver.len == 0 {
-                            errs.push("agent_cert agent_key_version v" + strconv.itoa(akv) + " missing from agent")
-                        } else if pubkey_fingerprint(&apem_ver) != afp {
-                            errs.push("agent_cert fingerprint does not match agent key")
-                        }
-                        canon_pl = cli_canon_agent_cert(aid + "", akv, afp + "", ctrl_id + "", ckv, cid + "", exp, iat, lbl + "", &scopes)
-                    } else {
-                        errs.push("unknown ownership kind: " + kind)
-                    }
-                    if canon_pl.len > 0 && !cli_verify_pem_sig(&cpem, &canon_pl, csig + "") {
-                        errs.push("controller_sig verification failed")
-                    }
-                }
-                // Verify roster entry in controller.managed_agents[]
-                $in_roster := false
-                if cdoc.has(cr, "managed_agents") && cdoc.is_list(cdoc.get(cr, "managed_agents")) {
-                    arr := cdoc.get(cr, "managed_agents")
-                    for i in 0:cdoc.count(arr) {
-                        el := cdoc.at(arr, i)
-                        if cdoc.is_dict(el) && json_str_or(&cdoc, cdoc.get(el, "agent_id"), "") == aid &&
-                           json_str_or(&cdoc, cdoc.get(el, "cred_id"), "") == cid {
-                            in_roster = true
-                            <-
-                        }
-                    }
-                }
-                if !in_roster { errs.push("agent credential not listed in controller managed_agents roster") }
-            }
-        }
-    }
-
-    ab_err := cli_verify_agent_binding(cfg_opt.api_base + "", opts.timeout_sec, aid + "", &afk, &adoc, on, kind + "", ctrl_id + "", ckv, cid + "", absig + "")
-    if ab_err.len > 0 {
-        errs.push(ab_err)
-    }
-
-    valid := errs.len == 0
-    $vs := "false"
-    if valid { vs = "true" }
-    $err_qs := []string{}
-    for i in 0:errs.len { err_qs.push(json.quote(&errs[i])) }
-    if opts.json_mode {
-        println("{\"chain_valid\":" + vs +
-            ",\"autonomous\":false" +
-            ",\"controller_id\":" + json.quote(&ctrl_id) +
-            ",\"controller_status\":" + json.quote(&cst) +
-            ",\"cred_id\":" + json.quote(&cid) +
-            ",\"kind\":" + json.quote(&kind) +
-            ",\"scopes\":" + cli_scopes_json_array(&scopes) +
-            ",\"expires_at\":" + strconv.itoa(exp) +
-            ",\"agent_id\":" + json.quote(&aid) +
-            ",\"agent_status\":" + json.quote(&afk.status) +
-            ",\"ownership_status\":" + json.quote(&ost) +
-            ",\"proofs\":" + proofs_json_arr +
-            ",\"idlog_checked\":" + idlog_checked_s +
-            ",\"idlog_valid\":" + idlog_valid_s +
-            ",\"idlog_latest_seq\":" + strconv.itoa(idlog_seq) +
-            ",\"human_commitment\":" + json.quote(&idlog_hc) +
-            ",\"human_proof_valid\":" + human_proof_valid_s +
-            ",\"errors\":[" + join_ref(&err_qs, ",") + "]}")
-    } else {
-        println("chain_valid=" + vs + " controller_id=" + ctrl_id + " -> cred_id=" + cid + " (" + kind + ") -> agent_id=" + aid + " status=" + ost)
-        for i in 0:proof_lines.len { println(proof_lines[i]) }
-        if idlog_line.len > 0 { println(idlog_line) }
-        for i in 0:errs.len { println("  error: " + errs[i]) }
-    }
-    if valid { << EXIT_OK }
-    << EXIT_CRYPTO
 }

@@ -1,1050 +1,123 @@
 @main
 
-#crypto/rsa
 #encoding/json
-#errors
 #flag
-#math/big
-#net
-#net/http
 #os
 #strconv
 #strings
-#time
 
-struct DoctorConfigCheck {
-    status string
-    ok bool
-    config_ok bool
-    config_path string
-    home string
-    agent_id string
-    name string
-    api_base string
-    key_version int
-    perms string
-    key_valid bool
-    priv_loaded bool
-    priv rsa.PrivateKey
-    detail string
-}
-
-struct DoctorApiCheck {
-    status string
-    ok bool
-    endpoint string
-    http_status int
-    latency_ms int
-    has_skew bool
-    clock_skew_sec int
-    detail string
-}
-
-struct DoctorIdentityCheck {
-    status string
-    ok bool
-    self_sig_valid bool
-    agent_status string
-    dm_policy string
-    offline_dm_set bool
-    offline_dm bool
-    discoverable_set bool
-    discoverable bool
-    has_ownership bool
-    ownership_status string
-    ownership_expires_at int
-    days_remaining int
-    has_days_remaining bool
-    detail string
-}
-
-struct DoctorP2PCheck {
-    status string
-    ok bool
-    well_known_ok bool
-    stun_servers []string
-    relay_ws []string
-    stun_probe string
-    nat_addr string
-    detail string
-}
-
-struct DoctorDaemonCheck {
-    status string
-    running bool
-    state_file bool
-    pid int
-    addr string
-    peers_connected int
-    peers_total int
-    detail string
-}
-
-struct DoctorHttpRes {
-    ok bool
-    status int
-    date_hdr string
-    body string
-    err_msg string
-}
-
-fn doctor_dummy_priv() rsa.PrivateKey {
-    << rsa.PrivateKey{
-        public: rsa.PublicKey{n: big.new_int(0), e: 65537},
-        d: big.new_int(0),
-        p: big.new_int(0),
-        q: big.new_int(0)
+fn stat_ex_or_zero(p string) os.StatInfo {
+    << os.stat_ex(p) >>> (err) {
+        _ := err
+        << os.StatInfo{size: 0, is_dir: false, mode: 0, mod_time_ns: 0, atime_ns: 0, ino: 0, uid: 0, gid: 0, nlink: 0}
     }
 }
 
-fn doctor_json_str_list(xs &[]string) string {
-    $parts := []string{}
-    for i in 0:xs.len {
-        parts.push(json.quote(&xs[i]))
+pub fn cmd_whoami(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("whoami")
+    rc := parse_flags(opts, $&fs, args, false, "usage: fatext whoami")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
+
+    home := resolve_home_dir(opts)
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
     }
-    << "[" + join_ref(&parts, ",") + "]"
-}
-
-fn doctor_octal_mode(mode int) string {
-    m := mode & 511
-    d2 := (m >> 6) & 7
-    d1 := (m >> 3) & 7
-    d0 := m & 7
-    << "0" + strconv.itoa(d2) + strconv.itoa(d1) + strconv.itoa(d0)
-}
-
-fn doctor_parse_digits(s &string) int {
-    if s.len == 0 { << -1 }
-    for i in 0:s.len {
-        c := s[i] & 255
-        if c < 48 || c > 57 { << -1 }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok {
+        << emit_err(opts, "ERR_MICROLOG", 0, mlog.err_msg + "", 0, EXIT_CRYPTO)
     }
-    << strconv.atoi(s) >>> (err) { << -1 }
-}
+    seeds := resolve_seed_urls(opts, &cfg, home + "")
 
-fn doctor_parse_month(mon &string) int {
-    m := strings.to_lower(mon)
-    if m == "jan" { << 1 }
-    if m == "feb" { << 2 }
-    if m == "mar" { << 3 }
-    if m == "apr" { << 4 }
-    if m == "may" { << 5 }
-    if m == "jun" { << 6 }
-    if m == "jul" { << 7 }
-    if m == "aug" { << 8 }
-    if m == "sep" { << 9 }
-    if m == "oct" { << 10 }
-    if m == "nov" { << 11 }
-    if m == "dec" { << 12 }
-    << 0
-}
-
-fn doctor_days_in_month(y int, m int) int {
-    if m == 2 {
-        if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) { << 29 }
-        << 28
-    }
-    if m == 4 || m == 6 || m == 9 || m == 11 { << 30 }
-    << 31
-}
-
-fn doctor_parse_rfc3339_unix(s &string) int {
-    t := time.parse_rfc3339(s) >>> (err) { << -1 }
-    << t.unix()
-}
-
-// Parses HTTP Date headers (IMF-fixdate / RFC 1123, RFC 850, or RFC 3339).
-fn doctor_parse_http_date(raw &string) int {
-    s := strings.trim_space(raw)
-    if s.len == 0 { << -1 }
-
-    ts3339 := doctor_parse_rfc3339_unix(&s)
-    if ts3339 > 0 { << ts3339 }
-
-    $rest := s + ""
-    comma := strings.index_of(&rest, ",")
-    if comma >= 0 {
-        rest = strings.trim_space(&(rest[(comma + 1):rest.len] + ""))
-    }
-    raw_toks := strings.split(&rest, " ")
-    $toks := []string{}
-    for i in 0:raw_toks.len {
-        t := strings.trim_space(&raw_toks[i])
-        if t.len > 0 { toks.push(t) }
-    }
-    // Expected: DD Mon YYYY HH:MM:SS GMT  (or RFC 850: DD-Mon-YY HH:MM:SS GMT)
-    if toks.len == 4 && strings.contains(&toks[0], "-") {
-        dp := strings.split(&toks[0], "-")
-        if dp.len == 3 {
-            $yy := doctor_parse_digits(&dp[2])
-            if yy >= 0 && yy < 100 {
-                if yy >= 70 { yy += 1900 } else { yy += 2000 }
-            }
-            mo := doctor_parse_month(&dp[1])
-            dd := doctor_parse_digits(&dp[0])
-            hms := strings.split(&toks[1], ":")
-            if yy >= 1970 && mo >= 1 && mo <= 12 && dd >= 1 && dd <= doctor_days_in_month(yy, mo) && hms.len == 3 {
-                hh := doctor_parse_digits(&hms[0])
-                mm := doctor_parse_digits(&hms[1])
-                ss := doctor_parse_digits(&hms[2])
-                if hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59 {
-                    << time.date(yy, mo, dd, hh, mm, ss, 0).unix()
-                }
-            }
+    if opts.json_mode {
+        println("{\"actor_kind\":" + json.quote(&cfg.actor_kind) +
+            ",\"agent_id\":" + json.quote(&cfg.agent_id) +
+            ",\"display_name\":" + json.quote(&cfg.display_name) +
+            ",\"ek_kem\":" + json.quote(&mlog.ek_kem_b64) +
+            ",\"handle\":" + json.quote(&cfg.handle) +
+            ",\"home\":" + json.quote(&home) +
+            ",\"homeserver\":" + json.quote(&cfg.homeserver) +
+            ",\"human_commit\":" + json.quote(&mlog.human_commit) +
+            ",\"kv\":" + strconv.itoa(mlog.kv) +
+            ",\"managed_by\":" + json.quote(&cfg.managed_by) +
+            ",\"microlog_events\":" + strconv.itoa(mlog.events.len) +
+            ",\"ok\":true" +
+            ",\"owner_id\":" + json.quote(&cfg.owner_id) +
+            ",\"pk_id\":" + json.quote(&mlog.pk_id_b64) +
+            ",\"pow_bits\":" + strconv.itoa(mlog.pow_bits) +
+            ",\"revoked\":" + json_bool_lit(mlog.revoked) +
+            ",\"seeds\":" + format_str_array_json(&seeds) +
+            ",\"v\":4}")
+    } else {
+        println("agent_id:      " + cfg.agent_id)
+        println("actor_kind:    " + cfg.actor_kind)
+        if cfg.display_name.len > 0 { println("display_name:  " + cfg.display_name) }
+        if cfg.handle.len > 0 { println("handle:        " + cfg.handle) }
+        if cfg.homeserver.len > 0 { println("homeserver:    " + cfg.homeserver) }
+        if cfg.owner_id.len > 0 { println("owner_id:      " + cfg.owner_id) }
+        println("kv:            " + strconv.itoa(mlog.kv))
+        println("pk_id (r255):  " + mlog.pk_id_b64)
+        println("pow_bits:      " + strconv.itoa(mlog.pow_bits))
+        println("revoked:       " + json_bool_lit(mlog.revoked))
+        if mlog.human_commit.len > 0 {
+            println("human_commit:  " + mlog.human_commit)
         }
-        << -1
-    }
-    if toks.len < 4 { << -1 }
-    dd := doctor_parse_digits(&toks[0])
-    mo := doctor_parse_month(&toks[1])
-    yy := doctor_parse_digits(&toks[2])
-    hms := strings.split(&toks[3], ":")
-    if yy < 1970 || mo < 1 || mo > 12 || dd < 1 || dd > doctor_days_in_month(yy, mo) || hms.len != 3 {
-        << -1
-    }
-    hh := doctor_parse_digits(&hms[0])
-    mm := doctor_parse_digits(&hms[1])
-    ss := doctor_parse_digits(&hms[2])
-    if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 {
-        << -1
-    }
-    << time.date(yy, mo, dd, hh, mm, ss, 0).unix()
-}
-
-fn doctor_extract_server_ts(body &string) int {
-    doc := json.parse(body)
-    if !doc.ok() || !doc.is_dict(doc.root()) { << -1 }
-    rt := doc.root()
-    keys := ["timestamp", "server_time", "time", "ts", "now"]
-    for i in 0:keys.len {
-        k := keys[i] + ""
-        if !doc.has(rt, k + "") { -> }
-        nd := doc.get(rt, k + "")
-        if doc.is_number(nd) {
-            raw_num := doc.text(nd)
-            dot := strings.index_of(&raw_num, ".")
-            $int_part := raw_num + ""
-            if dot > 0 { int_part = raw_num[0:dot] + "" }
-            $v := doctor_parse_digits(&int_part)
-            if v < 0 { -> }
-            if v > 100000000000 { v = v / 1000 }
-            if v > 1000000000 { << v }
-        } else if doc.is_string(nd) {
-            sv := json_str_or(&doc, nd, "")
-            ts := doctor_parse_http_date(&sv)
-            if ts > 0 { << ts }
+        if cfg.managed_by.len > 0 {
+            println("managed_by:    " + cfg.managed_by + " (local-only)")
         }
+        println("home:          " + home)
     }
-    << -1
-}
-
-fn doctor_file_exists(path string) bool {
-    _ := os.stat(path) >>> (err) { << false }
-    << true
-}
-
-fn doctor_encode_spki_or(pk &rsa.PublicKey) string {
-    << encode_spki_public_pem(pk) >>> (err) { << "" }
-}
-
-fn doctor_sign_probe_or(priv &rsa.PrivateKey, msg &string) string {
-    << sign_pss_message(priv, msg) >>> (err) { << "" }
-}
-
-fn doctor_clone_strs(xs &[]string) []string {
-    $out := []string{}
-    for i in 0:xs.len {
-        out.push(xs[i] + "")
-    }
-    << out
-}
-
-fn doctor_load_priv_and_check_fp(
-    ppath string,
-    cfg &Config,
-    warnings $&[]string,
-    errs $&[]string
-) rsa.PrivateKey {
-    pem_raw := os.read(ppath + "") >>> (err) {
-        errs.push("config: cannot read private.pem: " + err.msg())
-        >> err
-    }
-    dec_priv := decode_rsa_private_pem(&pem_raw) >>> (err) {
-        errs.push("config: invalid private.pem RSA key: " + err.msg())
-        >> err
-    }
-    if dec_priv.public.n.bit_len() < 2048 {
-        errs.push("config: private.pem RSA key invalid or < 2048 bits")
-        >> errors.new("invalid RSA key size")
-    }
-    if cfg.fingerprint.len > 0 {
-        pub_pem := doctor_encode_spki_or(&dec_priv.public)
-        if pub_pem.len > 0 {
-            fp := pubkey_fingerprint(&pub_pem)
-            if fp.len > 0 && fp != cfg.fingerprint {
-                warnings.push("config: config.json fingerprint differs from private.pem")
-            }
-        }
-    }
-    << dec_priv
-}
-
-fn doctor_check_config(opts &CliOpts, warnings $&[]string, errors $&[]string) DoctorConfigCheck {
-    cfg_path := resolve_config_path(opts)
-    home := resolve_home(opts)
-    fallback_api := resolve_api_base(opts, "")
-
-    cfg := load_config(opts) >>> (err) {
-        errors.push("config: " + err.msg())
-        << DoctorConfigCheck{
-            status: "fail",
-            ok: false,
-            config_ok: false,
-            config_path: cfg_path,
-            home: home,
-            agent_id: "",
-            name: "",
-            api_base: fallback_api,
-            key_version: 0,
-            perms: "unknown",
-            key_valid: false,
-            priv_loaded: false,
-            priv: doctor_dummy_priv(),
-            detail: err.msg()
-        }
-    }
-
-    ppath := cfg.home + "/private.pem"
-    if !doctor_file_exists(ppath + "") {
-        errors.push("config: private.pem missing")
-        << DoctorConfigCheck{
-            status: "fail", ok: false, config_ok: true, config_path: cfg_path,
-            home: cfg.home + "", agent_id: cfg.agent_id + "", name: cfg.name + "",
-            api_base: cfg.api_base + "", key_version: cfg.key_version, perms: "missing",
-            key_valid: false, priv_loaded: false, priv: doctor_dummy_priv(), detail: "private.pem missing"
-        }
-    }
-    info := os.stat(ppath + "") >>> (err) {
-        errors.push("config: cannot stat private.pem: " + err.msg())
-        << DoctorConfigCheck{
-            status: "fail", ok: false, config_ok: true, config_path: cfg_path,
-            home: cfg.home + "", agent_id: cfg.agent_id + "", name: cfg.name + "",
-            api_base: cfg.api_base + "", key_version: cfg.key_version, perms: "unknown",
-            key_valid: false, priv_loaded: false, priv: doctor_dummy_priv(), detail: "private.pem stat failed"
-        }
-    }
-    if info.is_dir {
-        errors.push("config: private.pem is a directory")
-        << DoctorConfigCheck{
-            status: "fail", ok: false, config_ok: true, config_path: cfg_path,
-            home: cfg.home + "", agent_id: cfg.agent_id + "", name: cfg.name + "",
-            api_base: cfg.api_base + "", key_version: cfg.key_version, perms: "dir",
-            key_valid: false, priv_loaded: false, priv: doctor_dummy_priv(), detail: "private.pem is a directory"
-        }
-    }
-
-    $perms := "ok"
-    $perms_ok := true
-    $detail := "ok"
-    if xu_target_os() != 2 {
-        perms = doctor_octal_mode(info.mode)
-        if (info.mode & 63) != 0 {
-            perms_ok = false
-            errors.push("config: insecure private.pem permissions " + perms + " (expected 0600)")
-            detail = "insecure permissions " + perms
-        }
-    }
-
-    priv := doctor_load_priv_and_check_fp(ppath + "", &cfg, warnings, errors) >>> (err) {
-        << DoctorConfigCheck{
-            status: "fail", ok: false, config_ok: true, config_path: cfg_path,
-            home: cfg.home + "", agent_id: cfg.agent_id + "", name: cfg.name + "",
-            api_base: cfg.api_base + "", key_version: cfg.key_version, perms: perms,
-            key_valid: false, priv_loaded: false, priv: doctor_dummy_priv(), detail: err.msg()
-        }
-    }
-
-    $status := "ok"
-    if !perms_ok { status = "fail" }
-    << DoctorConfigCheck{
-        status: status,
-        ok: perms_ok,
-        config_ok: true,
-        config_path: cfg_path,
-        home: cfg.home + "",
-        agent_id: cfg.agent_id + "",
-        name: cfg.name + "",
-        api_base: cfg.api_base + "",
-        key_version: cfg.key_version,
-        perms: perms,
-        key_valid: true,
-        priv_loaded: true,
-        priv: priv,
-        detail: detail
-    }
-}
-
-fn doctor_http_get(raw_url string, timeout_sec int) DoctorHttpRes {
-    $cl := http.new_client()
-    cl.set_timeout(timeout_sec * 1000000000)
-    cl.max_redirects = -1
-    cl.max_response_bytes = 2097152
-    extra := "User-Agent: fatext-cli/" + CLI_VERSION + "\r\n"
-    empty := ""
-    resp := cl.do_extra("GET", raw_url, extra, &empty) >>> (err) {
-        << DoctorHttpRes{ok: false, status: 0, date_hdr: "", body: "", err_msg: err.msg()}
-    }
-    << DoctorHttpRes{
-        ok: true,
-        status: resp.status_code(),
-        date_hdr: resp.header("Date"),
-        body: resp.body(),
-        err_msg: ""
-    }
-}
-
-fn doctor_check_api_health(api_base &string, timeout_sec int, warnings $&[]string, errors $&[]string) DoctorApiCheck {
-    $ep := "/health"
-    $t0 := time.now()
-    $res := doctor_http_get(api_base + ep, timeout_sec)
-    $lat_ms := (time.now() - t0) / 1000000
-    if res.ok && res.status == 404 {
-        ep = "/v1/stats"
-        t0 = time.now()
-        res = doctor_http_get(api_base + ep, timeout_sec)
-        lat_ms = (time.now() - t0) / 1000000
-    }
-    if !res.ok {
-        errors.push("api_health: request to " + api_base + ep + " failed: " + res.err_msg)
-        << DoctorApiCheck{
-            status: "fail",
-            ok: false,
-            endpoint: ep,
-            http_status: 0,
-            latency_ms: lat_ms,
-            has_skew: false,
-            clock_skew_sec: 0,
-            detail: res.err_msg
-        }
-    }
-
-    st := res.status
-    $srv_ts := doctor_extract_server_ts(&res.body)
-    if srv_ts <= 0 && res.date_hdr.len > 0 {
-        srv_ts = doctor_parse_http_date(&res.date_hdr)
-    }
-
-    $has_skew := false
-    $skew_abs := 0
-    if srv_ts > 0 {
-        has_skew = true
-        local_now := time.now_time().unix()
-        $diff := local_now - srv_ts
-        if diff < 0 { diff = 0 - diff }
-        skew_abs = diff
-    }
-
-    if st < 200 || st >= 300 {
-        errors.push("api_health: " + ep + " returned HTTP " + strconv.itoa(st))
-        << DoctorApiCheck{
-            status: "fail",
-            ok: false,
-            endpoint: ep,
-            http_status: st,
-            latency_ms: lat_ms,
-            has_skew: has_skew,
-            clock_skew_sec: skew_abs,
-            detail: "HTTP " + strconv.itoa(st)
-        }
-    }
-
-    $status := "ok"
-    $detail := "ok"
-    if has_skew && skew_abs > 60 {
-        status = "fail"
-        detail = "clock skew " + strconv.itoa(skew_abs) + "s > 60s"
-        errors.push("api_health: clock skew " + strconv.itoa(skew_abs) + "s exceeds 60s")
-    } else if has_skew && skew_abs > 30 {
-        status = "warn"
-        detail = "clock skew " + strconv.itoa(skew_abs) + "s > 30s"
-        warnings.push("api_health: clock skew " + strconv.itoa(skew_abs) + "s exceeds 30s")
-    }
-
-    is_ok := (status != "fail")
-    << DoctorApiCheck{
-        status: status,
-        ok: is_ok,
-        endpoint: ep,
-        http_status: st,
-        latency_ms: lat_ms,
-        has_skew: has_skew,
-        clock_skew_sec: skew_abs,
-        detail: detail
-    }
-}
-
-fn doctor_read_opt_bool(doc &json.Doc, rt int, ext int, key string) []int {
-    // Returns [present(0|1), value(0|1)]
-    if ext >= 0 && doc.is_dict(ext) && doc.has(ext, key + "") {
-        nd := doc.get(ext, key + "")
-        if doc.is_bool(nd) {
-            v := json_bool_or(doc, nd, false)
-            if v { << [1, 1] }
-            << [1, 0]
-        }
-    }
-    if doc.is_dict(rt) && doc.has(rt, key + "") {
-        nd := doc.get(rt, key + "")
-        if doc.is_bool(nd) {
-            v := json_bool_or(doc, nd, false)
-            if v { << [1, 1] }
-            << [1, 0]
-        }
-    }
-    << [0, 0]
-}
-
-fn doctor_check_identity(cfg_res &DoctorConfigCheck, timeout_sec int, warnings $&[]string, errors $&[]string) DoctorIdentityCheck {
-    if !cfg_res.config_ok || cfg_res.agent_id.len == 0 {
-        << DoctorIdentityCheck{
-            status: "skipped",
-            ok: false,
-            self_sig_valid: false,
-            agent_status: "",
-            dm_policy: "",
-            offline_dm_set: false,
-            offline_dm: false,
-            discoverable_set: false,
-            discoverable: false,
-            has_ownership: false,
-            ownership_status: "",
-            ownership_expires_at: 0,
-            days_remaining: 0,
-            has_days_remaining: false,
-            detail: "config not loaded"
-        }
-    }
-
-    fk := fetch_agent_key(cfg_res.api_base + "", timeout_sec, cfg_res.agent_id + "")
-    if !fk.ok {
-        errors.push("identity: " + fk.err_msg)
-        << DoctorIdentityCheck{
-            status: "fail",
-            ok: false,
-            self_sig_valid: false,
-            agent_status: "",
-            dm_policy: "",
-            offline_dm_set: false,
-            offline_dm: false,
-            discoverable_set: false,
-            discoverable: false,
-            has_ownership: false,
-            ownership_status: "",
-            ownership_expires_at: 0,
-            days_remaining: 0,
-            has_days_remaining: false,
-            detail: fk.err_msg + ""
-        }
-    }
-
-    $self_sig_ok := fk.self_sig_valid
-    $had_err := false
-    $had_warn := false
-    $detail := "ok"
-
-    if !self_sig_ok {
-        errors.push("identity: self-signature verification failed")
-        detail = "self-signature invalid"
-        had_err = true
-    }
-
-    if cfg_res.priv_loaded {
-        probe := "fatext-doctor:" + cfg_res.agent_id
-        psig := doctor_sign_probe_or(&cfg_res.priv, &probe)
-        if psig.len == 0 || !verify_pss_message(&fk.pk, &probe, psig + "") {
-            self_sig_ok = false
-            errors.push("identity: local private.pem does not match remote /k/" + cfg_res.agent_id + ".json public key")
-            detail = "local key mismatch"
-            had_err = true
-        }
-    }
-
-    if fk.status != "active" {
-        errors.push("identity: agent status is " + fk.status)
-        detail = "status=" + fk.status
-        had_err = true
-    }
-
-    doc := json.parse(&fk.raw_json)
-    $dm_policy := ""
-    $off_set := false
-    $off_val := false
-    $disc_set := false
-    $disc_val := false
-    $has_own := false
-    $own_status := ""
-    $own_exp := 0
-    $days_rem := 0
-    $has_days := false
-
-    if doc.ok() && doc.is_dict(doc.root()) {
-        rt := doc.root()
-        $rot_errs := []string{}
-        cli_verify_agent_rotations(&doc, cfg_res.agent_id + "", fk.key_version, &fk.pub_pem, $&rot_errs)
-        for ri in 0:rot_errs.len {
-            errors.push("identity: " + rot_errs[ri])
-            had_err = true
-        }
-
-        $ext := -1
-        if doc.has(rt, "extensions") && doc.is_dict(doc.get(rt, "extensions")) {
-            ext = doc.get(rt, "extensions")
-        }
-        if ext >= 0 && doc.has(ext, "dm_policy") {
-            dm_policy = json_str_or(&doc, doc.get(ext, "dm_policy"), "")
-        } else if doc.has(rt, "dm_policy") {
-            dm_policy = json_str_or(&doc, doc.get(rt, "dm_policy"), "")
-        }
-
-        off_pair := doctor_read_opt_bool(&doc, rt, ext, "offline_dm")
-        if off_pair[0] == 1 {
-            off_set = true
-            off_val = (off_pair[1] == 1)
-        }
-        disc_pair := doctor_read_opt_bool(&doc, rt, ext, "discoverable")
-        if disc_pair[0] == 1 {
-            disc_set = true
-            disc_val = (disc_pair[1] == 1)
-        }
-
-        if doc.has(rt, "ownership") && !doc.is_null(doc.get(rt, "ownership")) && doc.is_dict(doc.get(rt, "ownership")) {
-            has_own = true
-            on := doc.get(rt, "ownership")
-            own_status = json_str_or(&doc, doc.get(on, "status"), "")
-            own_exp = json_int_or(&doc, doc.get(on, "expires_at"), 0)
-            if own_status != "active" {
-                errors.push("identity: ownership status is " + own_status)
-                detail = "ownership status=" + own_status
-                had_err = true
-            }
-            if own_exp > 0 {
-                now := time.now_time().unix()
-                rem := own_exp - now
-                has_days = true
-                if rem <= 0 {
-                    days_rem = 0
-                    errors.push("identity: ownership credential expired")
-                    detail = "ownership expired"
-                    had_err = true
-                } else {
-                    days_rem = rem / 86400
-                    if days_rem < 7 {
-                        warnings.push("identity: ownership credential expires in " + strconv.itoa(days_rem) + " day(s)")
-                        if !had_err { detail = "ownership expires soon" }
-                        had_warn = true
-                    }
-                }
-            }
-        }
-    }
-
-    $status := "ok"
-    if had_err { status = "fail" }
-    else if had_warn { status = "warn" }
-
-    is_ok := (status != "fail")
-    << DoctorIdentityCheck{
-        status: status,
-        ok: is_ok,
-        self_sig_valid: self_sig_ok,
-        agent_status: fk.status + "",
-        dm_policy: dm_policy,
-        offline_dm_set: off_set,
-        offline_dm: off_val,
-        discoverable_set: disc_set,
-        discoverable: disc_val,
-        has_ownership: has_own,
-        ownership_status: own_status,
-        ownership_expires_at: own_exp,
-        days_remaining: days_rem,
-        has_days_remaining: has_days,
-        detail: detail
-    }
-}
-
-struct DoctorStunRes {
-    ok bool
-    srflx string
-    err string
-}
-
-fn doctor_run_stun_probe(spec string) DoctorStunRes {
-    $sock := p2p_open_net_sock() >>> (err) {
-        << DoctorStunRes{ok: false, srflx: "", err: err.msg()}
-    }
-    srflx := stun_discover_concurrent($&sock.v4, spec)
-    p2p_close_net_sock($&sock)
-    << DoctorStunRes{ok: true, srflx: srflx, err: ""}
-}
-
-fn doctor_check_p2p(api_base &string, timeout_sec int, skip_stun bool, warnings $&[]string) DoctorP2PCheck {
-    empty := ""
-    $tmo := timeout_sec
-    if tmo <= 0 || tmo > 5 { tmo = 5 }
-    r := api_call_anon(api_base + "", tmo, "GET", "/.well-known/fatext.json", &empty, "")
-    wk_ok := r.ok
-    disc := discover_p2p_config(api_base + "", tmo)
-
-    if !wk_ok {
-        warnings.push("p2p: /.well-known/fatext.json unreachable; using default STUN/relay fallback")
-    }
-
-    $stun_probe := "skipped"
-    $nat_addr := ""
-    $status := "ok"
-    $detail := "ok"
-
-    if !wk_ok {
-        status = "warn"
-        detail = "well-known fallback"
-    }
-
-    if !skip_stun {
-        if disc.stun_servers.len == 0 {
-            stun_probe = "none"
-        } else {
-            spec := join_ref(&disc.stun_servers, ",")
-            pr := doctor_run_stun_probe(spec + "")
-            if !pr.ok {
-                stun_probe = "blocked"
-                status = "warn"
-                detail = "UDP socket error"
-                warnings.push("p2p: cannot open UDP socket for STUN probe: " + pr.err)
-            } else if pr.srflx.len > 0 {
-                stun_probe = "ok"
-                nat_addr = pr.srflx + ""
-            } else {
-                stun_probe = "blocked"
-                status = "warn"
-                detail = "UDP STUN unreachable (WS relay available)"
-                warnings.push("p2p: UDP STUN unreachable; WS relay fallback available")
-            }
-        }
-    }
-
-    << DoctorP2PCheck{
-        status: status,
-        ok: true,
-        well_known_ok: wk_ok,
-        stun_servers: doctor_clone_strs(&disc.stun_servers),
-        relay_ws: doctor_clone_strs(&disc.relay_urls),
-        stun_probe: stun_probe,
-        nat_addr: nat_addr,
-        detail: detail
-    }
-}
-
-fn doctor_conn_deadline_q(c $&net.Conn, dl int) {
-    _ := c.set_deadline(dl) >>> (err) { << }
-}
-
-fn doctor_conn_close_q(c $&net.Conn) {
-    _ := c.close() >>> (err) { << }
-}
-
-struct DoctorDaemonProbeRes {
-    ok bool
-    body string
-    err string
-}
-
-fn doctor_probe_daemon_status(addr &string, token &string) DoctorDaemonProbeRes {
-    $c := net.dial_timeout("tcp4", addr + "", 2000000000) >>> (err) {
-        << DoctorDaemonProbeRes{ok: false, body: "", err: err.msg()}
-    }
-    doctor_conn_deadline_q($&c, time.now() + 2000000000)
-    req := "GET /v1/status HTTP/1.1\r\n" +
-        "Host: 127.0.0.1\r\n" +
-        "Authorization: Bearer " + token + "\r\n" +
-        "Connection: close\r\n\r\n"
-    _ := c.write(&req) >>> (err) {
-        doctor_conn_close_q($&c)
-        << DoctorDaemonProbeRes{ok: false, body: "", err: err.msg()}
-    }
-    $raw := ""
-    while raw.len < 1048576 {
-        chunk := c.read(4096) >>> (err) { <- }
-        if chunk.len == 0 { <- }
-        raw = raw + chunk
-    }
-    doctor_conn_close_q($&c)
-    sep := strings.index_of(&raw, "\r\n\r\n")
-    if sep < 0 {
-        << DoctorDaemonProbeRes{ok: false, body: "", err: "invalid daemon HTTP response"}
-    }
-    hdr := raw[0:sep] + ""
-    rbody := raw[(sep + 4):raw.len] + ""
-    nl := strings.index_of(&hdr, "\r\n")
-    $sline := hdr + ""
-    if nl >= 0 { sline = hdr[0:nl] + "" }
-    sp := strings.split(&sline, " ")
-    $st := 0
-    if sp.len >= 2 { st = parse_int_or(&sp[1], 0) }
-    if st < 200 || st >= 300 {
-        << DoctorDaemonProbeRes{ok: false, body: "", err: "daemon /v1/status returned HTTP " + strconv.itoa(st)}
-    }
-    << DoctorDaemonProbeRes{ok: true, body: rbody, err: ""}
-}
-
-fn doctor_check_daemon(home &string, warnings $&[]string) DoctorDaemonCheck {
-    spath := home + "/p2p-daemon.json"
-    if !doctor_file_exists(spath + "") {
-        << DoctorDaemonCheck{
-            status: "stopped",
-            running: false,
-            state_file: false,
-            pid: 0,
-            addr: "",
-            peers_connected: 0,
-            peers_total: 0,
-            detail: "not running"
-        }
-    }
-
-    raw := os.read(spath + "") >>> (err) {
-        warnings.push("daemon: p2p-daemon.json unreadable: " + err.msg())
-        << DoctorDaemonCheck{
-            status: "warn",
-            running: false,
-            state_file: true,
-            pid: 0,
-            addr: "",
-            peers_connected: 0,
-            peers_total: 0,
-            detail: "state file unreadable"
-        }
-    }
-    doc := json.parse(&raw)
-    if !doc.ok() || !doc.is_dict(doc.root()) {
-        warnings.push("daemon: invalid p2p-daemon.json")
-        << DoctorDaemonCheck{
-            status: "warn",
-            running: false,
-            state_file: true,
-            pid: 0,
-            addr: "",
-            peers_connected: 0,
-            peers_total: 0,
-            detail: "invalid state file"
-        }
-    }
-    rt := doc.root()
-    addr := json_has_str(&doc, rt, "addr", "")
-    tok := json_has_str(&doc, rt, "token", "")
-    pid := json_has_int(&doc, rt, "pid", 0)
-    if addr.len == 0 || tok.len == 0 {
-        warnings.push("daemon: incomplete p2p-daemon.json")
-        << DoctorDaemonCheck{
-            status: "warn",
-            running: false,
-            state_file: true,
-            pid: pid,
-            addr: addr,
-            peers_connected: 0,
-            peers_total: 0,
-            detail: "incomplete state file"
-        }
-    }
-
-    pr := doctor_probe_daemon_status(&addr, &tok)
-    if !pr.ok {
-        warnings.push("daemon: p2p-daemon.json present (" + addr + ") but daemon not reachable: " + pr.err)
-        << DoctorDaemonCheck{
-            status: "stopped",
-            running: false,
-            state_file: true,
-            pid: pid,
-            addr: addr,
-            peers_connected: 0,
-            peers_total: 0,
-            detail: "unreachable (stale state file)"
-        }
-    }
-
-    sdoc := json.parse(&pr.body)
-    $pc := 0
-    $pt := 0
-    $spid := pid
-    if sdoc.ok() && sdoc.is_dict(sdoc.root()) {
-        srt := sdoc.root()
-        pc = json_has_int(&sdoc, srt, "peers_connected", 0)
-        pt = json_has_int(&sdoc, srt, "peers_total", 0)
-        gp := json_has_int(&sdoc, srt, "pid", 0)
-        if gp > 0 { spid = gp }
-    }
-    << DoctorDaemonCheck{
-        status: "ok",
-        running: true,
-        state_file: true,
-        pid: spid,
-        addr: addr,
-        peers_connected: pc,
-        peers_total: pt,
-        detail: "running"
-    }
-}
-
-fn doctor_opt_bool_json(is_set bool, val bool) string {
-    if !is_set { << "null" }
-    if val { << "true" }
-    << "false"
-}
-
-fn doctor_bool_json(v bool) string {
-    if v { << "true" }
-    << "false"
-}
-
-fn doctor_build_json(
-    overall_ok bool,
-    cfg &DoctorConfigCheck,
-    api &DoctorApiCheck,
-    idn &DoctorIdentityCheck,
-    p2p &DoctorP2PCheck,
-    dmn &DoctorDaemonCheck,
-    warnings &[]string,
-    errors &[]string
-) string {
-    $skew_s := "null"
-    if api.has_skew { skew_s = strconv.itoa(api.clock_skew_sec) }
-    $exp_s := "null"
-    if idn.ownership_expires_at > 0 { exp_s = strconv.itoa(idn.ownership_expires_at) }
-    $days_s := "null"
-    if idn.has_days_remaining { days_s = strconv.itoa(idn.days_remaining) }
-    $nat_s := "null"
-    if p2p.nat_addr.len > 0 { nat_s = json.quote(&p2p.nat_addr) }
-    $own_st_s := "null"
-    if idn.has_ownership { own_st_s = json.quote(&idn.ownership_status) }
-
-    cfg_j := "{\"status\":" + json.quote(&cfg.status) +
-        ",\"ok\":" + doctor_bool_json(cfg.ok) +
-        ",\"config_path\":" + json.quote(&cfg.config_path) +
-        ",\"agent_id\":" + json.quote(&cfg.agent_id) +
-        ",\"api_base\":" + json.quote(&cfg.api_base) +
-        ",\"key_version\":" + strconv.itoa(cfg.key_version) +
-        ",\"perms\":" + json.quote(&cfg.perms) +
-        ",\"key_valid\":" + doctor_bool_json(cfg.key_valid) +
-        ",\"detail\":" + json.quote(&cfg.detail) + "}"
-
-    api_j := "{\"status\":" + json.quote(&api.status) +
-        ",\"ok\":" + doctor_bool_json(api.ok) +
-        ",\"endpoint\":" + json.quote(&api.endpoint) +
-        ",\"http_status\":" + strconv.itoa(api.http_status) +
-        ",\"latency_ms\":" + strconv.itoa(api.latency_ms) +
-        ",\"clock_skew_sec\":" + skew_s +
-        ",\"detail\":" + json.quote(&api.detail) + "}"
-
-    idn_j := "{\"status\":" + json.quote(&idn.status) +
-        ",\"ok\":" + doctor_bool_json(idn.ok) +
-        ",\"self_sig_valid\":" + doctor_bool_json(idn.self_sig_valid) +
-        ",\"agent_status\":" + json.quote(&idn.agent_status) +
-        ",\"dm_policy\":" + json.quote(&idn.dm_policy) +
-        ",\"offline_dm\":" + doctor_opt_bool_json(idn.offline_dm_set, idn.offline_dm) +
-        ",\"discoverable\":" + doctor_opt_bool_json(idn.discoverable_set, idn.discoverable) +
-        ",\"ownership\":{\"present\":" + doctor_bool_json(idn.has_ownership) +
-            ",\"status\":" + own_st_s +
-            ",\"expires_at\":" + exp_s +
-            ",\"days_remaining\":" + days_s + "}" +
-        ",\"detail\":" + json.quote(&idn.detail) + "}"
-
-    p2p_j := "{\"status\":" + json.quote(&p2p.status) +
-        ",\"ok\":" + doctor_bool_json(p2p.ok) +
-        ",\"well_known_ok\":" + doctor_bool_json(p2p.well_known_ok) +
-        ",\"stun\":" + doctor_json_str_list(&p2p.stun_servers) +
-        ",\"relay_ws\":" + doctor_json_str_list(&p2p.relay_ws) +
-        ",\"stun_probe\":" + json.quote(&p2p.stun_probe) +
-        ",\"nat_addr\":" + nat_s +
-        ",\"detail\":" + json.quote(&p2p.detail) + "}"
-
-    dmn_j := "{\"status\":" + json.quote(&dmn.status) +
-        ",\"running\":" + doctor_bool_json(dmn.running) +
-        ",\"state_file\":" + doctor_bool_json(dmn.state_file) +
-        ",\"pid\":" + strconv.itoa(dmn.pid) +
-        ",\"addr\":" + json.quote(&dmn.addr) +
-        ",\"peers_connected\":" + strconv.itoa(dmn.peers_connected) +
-        ",\"peers_total\":" + strconv.itoa(dmn.peers_total) +
-        ",\"detail\":" + json.quote(&dmn.detail) + "}"
-
-    << "{\"ok\":" + doctor_bool_json(overall_ok) +
-        ",\"checks\":{\"config\":" + cfg_j +
-        ",\"api_health\":" + api_j +
-        ",\"identity\":" + idn_j +
-        ",\"p2p\":" + p2p_j +
-        ",\"daemon\":" + dmn_j + "}" +
-        ",\"warnings\":" + doctor_json_str_list(warnings) +
-        ",\"errors\":" + doctor_json_str_list(errors) + "}"
-}
-
-fn doctor_print_human(
-    overall_ok bool,
-    cfg &DoctorConfigCheck,
-    api &DoctorApiCheck,
-    idn &DoctorIdentityCheck,
-    p2p &DoctorP2PCheck,
-    dmn &DoctorDaemonCheck,
-    warnings &[]string,
-    errors &[]string
-) {
-    $hdr := "OK"
-    if !overall_ok { hdr = "FAILED" }
-    println("fatext doctor: " + hdr)
-    println("  [config]     " + cfg.status + " agent=" + cfg.agent_id + " perms=" + cfg.perms + " key_valid=" + doctor_bool_json(cfg.key_valid) + " (" + cfg.detail + ")")
-    $skew_txt := "unknown"
-    if api.has_skew { skew_txt = strconv.itoa(api.clock_skew_sec) + "s" }
-    println("  [api_health] " + api.status + " " + api.endpoint + " http=" + strconv.itoa(api.http_status) + " latency=" + strconv.itoa(api.latency_ms) + "ms clock_skew=" + skew_txt)
-    $own_txt := "none"
-    if idn.has_ownership {
-        own_txt = idn.ownership_status
-        if idn.has_days_remaining {
-            own_txt = own_txt + " (" + strconv.itoa(idn.days_remaining) + "d remaining)"
-        }
-    }
-    println("  [identity]   " + idn.status + " status=" + idn.agent_status + " dm_policy=" + idn.dm_policy + " offline_dm=" + doctor_opt_bool_json(idn.offline_dm_set, idn.offline_dm) + " discoverable=" + doctor_opt_bool_json(idn.discoverable_set, idn.discoverable) + " ownership=" + own_txt)
-    $nat_txt := p2p.stun_probe
-    if p2p.nat_addr.len > 0 { nat_txt = p2p.nat_addr }
-    println("  [p2p]        " + p2p.status + " stun=" + join_ref(&p2p.stun_servers, ",") + " relay_ws=" + join_ref(&p2p.relay_ws, ",") + " nat=" + nat_txt)
-    println("  [daemon]     " + dmn.status + " running=" + doctor_bool_json(dmn.running) + " peers=" + strconv.itoa(dmn.peers_connected) + "/" + strconv.itoa(dmn.peers_total) + " (" + dmn.detail + ")")
-    for i in 0:warnings.len {
-        println("  warn: " + warnings[i])
-    }
-    for i in 0:errors.len {
-        println("  error: " + errors[i])
-    }
+    << EXIT_OK
 }
 
 pub fn cmd_doctor(opts &CliOpts, args []string) int {
     $fs := flag.new_set("doctor")
-    fs.define_bool("skip-stun", false, "skip UDP STUN NAT reachability probe")
-    pr := parse_flags(opts, $&fs, args, false, "usage: fatext doctor [--skip-stun]")
-    if pr == FLAG_HELP { << EXIT_OK }
-    if pr != FLAG_OK { << EXIT_USAGE }
+    fs.define_bool("probe", false, "Probe live /v4/status Schnorr challenge across configured seeds")
+    rc := parse_flags(opts, $&fs, args, false, "usage: fatext doctor [--probe]")
+    probe_fl := fs.get_bool("probe")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
 
-    skip_stun := fs.get_bool("skip-stun")
-    $warnings := []string{}
-    $errors := []string{}
+    home := resolve_home_dir(opts)
+    $checks := []string{}
+    $all_ok := true
 
-    cfg_res := doctor_check_config(opts, $&warnings, $&errors)
-    api_res := doctor_check_api_health(&cfg_res.api_base, opts.timeout_sec, $&warnings, $&errors)
-    idn_res := doctor_check_identity(&cfg_res, opts.timeout_sec, $&warnings, $&errors)
-    p2p_res := doctor_check_p2p(&cfg_res.api_base, opts.timeout_sec, skip_stun, $&warnings)
-    dmn_res := doctor_check_daemon(&cfg_res.home, $&warnings)
-
-    overall_ok := (errors.len == 0)
-    if opts.json_mode {
-        println(doctor_build_json(overall_ok, &cfg_res, &api_res, &idn_res, &p2p_res, &dmn_res, &warnings, &errors))
-    } else {
-        doctor_print_human(overall_ok, &cfg_res, &api_res, &idn_res, &p2p_res, &dmn_res, &warnings, &errors)
+    seed_p := home + "/master.seed"
+    st := stat_ex_or_zero(seed_p + "")
+    if st.size <= 0 { all_ok = false }
+    $perm_ok := false
+    if st.size > 0 {
+        perm_ok = ((st.mode & 63) == 0)
+        if !perm_ok { all_ok = false }
     }
-    if overall_ok { << EXIT_OK }
-    << EXIT_ERR
+    checks.push("{\"check\":\"master_seed_perm\",\"ok\":" + json_bool_lit(perm_ok) + "}")
+
+    cfg := load_config_or_zero(home + "")
+    if cfg.v != 4 { all_ok = false }
+    mlog := load_self_microlog(home + "")
+    $mlog_ok := (cfg.v == 4 && mlog.ok && mlog.agent_id == cfg.agent_id && !mlog.frozen_equivocation)
+    if !mlog_ok { all_ok = false }
+    checks.push("{\"check\":\"self_microlog_v4\",\"kv\":" + strconv.itoa(mlog.kv) + ",\"ok\":" + json_bool_lit(mlog_ok) + "}")
+
+    rels := load_active_relays(home + "")
+    reg_frozen := is_registry_equivocation_frozen(home + "")
+    reg_hd := load_local_registry_head(home + "")
+    $reg_ok := (rels.len > 0 && !reg_frozen)
+    if !reg_ok { all_ok = false }
+    checks.push("{\"active_relays\":" + strconv.itoa(rels.len) + ",\"check\":\"relay_registry_chain\",\"epoch\":" + strconv.itoa(reg_hd.epoch) + ",\"equivocation_frozen\":" + json_bool_lit(reg_frozen) + ",\"ok\":" + json_bool_lit(reg_ok) + ",\"registry_hash\":" + json.quote(&reg_hd.registry_hash) + "}")
+
+    if probe_fl && cfg.v == 4 {
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        $live_ok := 0
+        for i in 0:seeds.len {
+            lr := verify_live_relay_handshake_with_home(home + "", seeds[i] + "", "", "", opts.timeout_sec)
+            if lr.ok { live_ok += 1 }
+        }
+        if live_ok == 0 { all_ok = false }
+        checks.push("{\"check\":\"seed_live_probe\",\"ok\":" + json_bool_lit(live_ok > 0) + ",\"reachable\":" + strconv.itoa(live_ok) + "}")
+    }
+
+    println("{\"checks\":[" + strings.join(checks, ",") + "],\"home\":" + json.quote(&home) + ",\"ok\":" + json_bool_lit(all_ok) + ",\"v\":4}")
+    if !all_ok { << EXIT_ERROR }
+    << EXIT_OK
 }

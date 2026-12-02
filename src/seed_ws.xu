@@ -1,0 +1,140 @@
+@main
+
+#net/http
+#net/websocket
+#os
+#strings
+
+pub const WS_CMD_REG = 1
+pub const WS_CMD_UNREG = 2
+pub const WS_CMD_ROUTE = 3
+
+pub struct WsHubCmd {
+    pub op int
+    pub session string
+    pub self_id string
+    pub peer_id string
+    pub payload string
+    pub tx_ch chan string
+}
+
+struct WsClientSlot {
+    active bool
+    session string
+    self_id string
+    peer_id string
+    tx_ch chan string
+}
+
+pub fn seed_ws_hub_loop(cmd_ch chan WsHubCmd) {
+    $slots := []WsClientSlot{}
+    while true {
+        cmd := <-cmd_ch
+        if cmd.op == WS_CMD_REG {
+            $placed := false
+            for i in 0:slots.len {
+                if !slots[i].active || (slots[i].session == cmd.session && slots[i].self_id == cmd.self_id) {
+                    slots[i] = WsClientSlot{
+                        active: true,
+                        session: cmd.session + "",
+                        self_id: cmd.self_id + "",
+                        peer_id: cmd.peer_id + "",
+                        tx_ch: cmd.tx_ch
+                    }
+                    placed = true
+                    <-
+                }
+            }
+            if !placed {
+                slots.push(WsClientSlot{
+                    active: true,
+                    session: cmd.session + "",
+                    self_id: cmd.self_id + "",
+                    peer_id: cmd.peer_id + "",
+                    tx_ch: cmd.tx_ch
+                })
+            }
+        } else if cmd.op == WS_CMD_UNREG {
+            for i in 0:slots.len {
+                if slots[i].active && slots[i].session == cmd.session && slots[i].self_id == cmd.self_id {
+                    slots[i].active = false
+                }
+            }
+        } else if cmd.op == WS_CMD_ROUTE {
+            for i in 0:slots.len {
+                if slots[i].active && slots[i].session == cmd.session && slots[i].self_id != cmd.self_id {
+                    if cmd.peer_id.len == 0 || slots[i].self_id == cmd.peer_id {
+                        select {
+                            slots[i].tx_ch <- (cmd.payload + "") {}
+                            else {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn handle_seed_ws_relay(hub_ch chan WsHubCmd, c http.Context) {
+    sess := strings.trim_space(&c.query_value("session"))
+    peer_id := strings.trim_space(&c.query_value("peer"))
+    $self_id := strings.trim_space(&c.header("x-agent-id"))
+    if sess.len == 0 {
+        seed_reply_json(c, 400, "{\"code\":\"ERR_USAGE\",\"error\":\"missing session query\",\"ok\":false}")
+        <<
+    }
+    if self_id.len == 0 {
+        self_id = "anon_" + c.remote_addr()
+    }
+    $uopts := websocket.default_upgrade_options()
+    uopts.subprotocols = ["fatext-relay-ws-v4"]
+    $ws := websocket.upgrade_with_options(c, &uopts) >>> (err) { << }
+    ws.set_max_message_bytes(65536)
+
+    tx_ch := chan string{cap: 128}
+    hub_ch <- WsHubCmd{op: WS_CMD_REG, session: sess + "", self_id: self_id + "", peer_id: peer_id + "", payload: "", tx_ch: tx_ch}
+
+    $alive := true
+    while alive && !ws.closed {
+        for _ti in 0:32 {
+            $got_tx := false
+            $pkt := ""
+            select {
+                s := <-tx_ch {
+                    pkt = s
+                    got_tx = true
+                }
+                else {}
+            }
+            if !got_tx { <- }
+            _ := ws.write_binary(pkt) >>> (err) {
+                alive = false
+                <-
+            }
+        }
+        if !alive { <- }
+        rdy := os.socket_wait(ws.fd, 1, 2000000) >>> (err) {
+            alive = false
+            <-
+        }
+        if rdy < 0 {
+            alive = false
+            <-
+        }
+        if rdy > 0 {
+            msg := ws.read_message() >>> (err) {
+                alive = false
+                <-
+            }
+            if msg.opcode == websocket.OP_BINARY || msg.opcode == websocket.OP_TEXT {
+                hub_ch <- WsHubCmd{op: WS_CMD_ROUTE, session: sess + "", self_id: self_id + "", peer_id: peer_id + "", payload: msg.data, tx_ch: tx_ch}
+            }
+        }
+    }
+    dummy_ch := chan string{cap: 1}
+    hub_ch <- WsHubCmd{op: WS_CMD_UNREG, session: sess + "", self_id: self_id + "", peer_id: peer_id + "", payload: "", tx_ch: dummy_ch}
+    _ := ws.close(websocket.STATUS_NORMAL, "") >>> (err) {
+        _ := err
+        <<
+    }
+}

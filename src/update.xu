@@ -1,822 +1,154 @@
 @main
 
-#archive/tar
-#archive/zip
-#compress/gzip
-#crypto/rsa
+#crypto/ed25519
 #crypto/sha256
+#encoding/base64
 #encoding/json
-#errors
 #flag
-#net/http
 #os
-#os/exec
-#path/filepath
-#strconv
 #strings
 
-const UPDATE_MAX_BYTES = 134217728
-const UPDATE_MAX_UNPACKED_BYTES = 268435456
-const UPDATE_MAX_ENTRIES = 1000
-const OFFICIAL_KEY_PIN_FP = "SHA256:NWAw8jK8DjgH48oD/JuX9O0E438pCC+rpEdGisgMBFk="
-const TERM_BAR_CELLS = 24
-const TERM_SIZE_WIDTH = 11
-const TERM_PERCENT_WIDTH = 5
-const TERM_CHAR_DEVICE_MIN = 8192
-const TERM_CHAR_DEVICE_MAX = 16384
-
-fn print_update_help() {
-    println("Usage: fatext update [flags]")
-    println("")
-    println("Check or self-update the fatext CLI binary with RSA-PSS + SHA-256 verification.")
-    println("")
-    println("Flags:")
-    println("  --check             Check latest version without downloading or modifying binary")
-    println("  --force             Reinstall or downgrade even if current version is up to date")
-    println("  --version <VER>     Install a specific SemVer release (e.g. 1.2.0 or v1.2.0)")
-    println("  --prefix <DIR>      Install binary into <DIR>/fatext instead of replacing self")
-    println("  --archive <PATH>    Install offline from local .tar.gz/.zip (requires --version)")
-    println("  -h, --help          Show this help")
-}
-
-fn update_format_size(bytes int) string {
-    if bytes < 1024 { << strconv.itoa(bytes) + " B" }
-    $unit := 1024
-    $label := " KiB"
-    if bytes >= 1048576 {
-        unit = 1048576
-        label = " MiB"
+fn read_text_path_or_url(src string, timeout_sec int) string {
+    s := strings.trim_space(&src)
+    if s.len == 0 { << "" }
+    f_pref := "file" + ":" + "//"
+    if strings.has_prefix(&s, f_pref + "") {
+        p := s[f_pref.len:s.len]
+        << os.read(p + "") >>> (err) { << "" }
     }
-    tenths := bytes * 10 / unit
-    << strconv.itoa(tenths / 10) + "." + strconv.itoa(tenths % 10) + label
-}
-
-fn term_interactive() bool {
-    if xu_target_os() == 2 { << true }
-    info := os.stat("/dev/stdout") >>> (err) { << false }
-    if info.mode < TERM_CHAR_DEVICE_MIN { << false }
-    << info.mode < TERM_CHAR_DEVICE_MAX
-}
-
-fn term_write_raw(data string) bool {
-    if xu_target_os() == 2 {
-        $console := os.create("CONOUT$$") >>> (err) { << false }
-        console.write(data) >>> (err) {
-            console.close() >>> (err2) { << true }
-            << false
+    if strings.has_prefix(&s, "/") || strings.has_prefix(&s, "./") || strings.has_prefix(&s, "../") {
+        << os.read(s + "") >>> (err) { << "" }
+    }
+    hs := sch_https()
+    ht := sch_http()
+    if strings.has_prefix(&s, hs + "") || strings.has_prefix(&s, ht + "") {
+        $sch_end := 7
+        if strings.has_prefix(&s, hs + "") { sch_end = 8 }
+        rest := s[sch_end:s.len]
+        sl := strings.index_of(&rest, "/")
+        $base := s + ""
+        $pq := "/"
+        if sl >= 0 {
+            base = s[0:(sch_end + sl)]
+            pq = rest[sl:rest.len]
         }
-        console.close() >>> (err) { << true }
-        << true
+        empty := ""
+        r := http_call_anon(base + "", timeout_sec, "GET", pq + "", &empty, "")
+        if r.ok { << r.body + "" }
     }
-    os_fd_write(1, data) >>> (err) { << false }
-    << true
+    << ""
 }
 
-fn term_pad_left(text &string, width int) string {
-    $out := ""
-    $i := text.len
-    while i < width {
-        out = " " + out
-        i += 1
-    }
-    << out + text + ""
+pub fn verify_release_sums_blob(sums_raw &string, sig_b64_raw string) bool {
+    pub_raw := base64.decode_string(OFFICIAL_ED25519_PUB_B64) >>> (err) { << false }
+    sig_s := strings.trim_space(&sig_b64_raw)
+    sig_raw := base64.decode_string(sig_s) >>> (err) { << false }
+    if pub_raw.len != 32 || sig_raw.len != 64 { << false }
+    pre := "fatext-v4-release-sums\n" + (sums_raw + "")
+    << ed25519.verify(&pub_raw, &pre, &sig_raw)
 }
 
-fn update_download_progress(received int, total int) {
-    if !term_interactive() { << }
-    $percent_text := "??%"
-    $total_text := "?"
-    $filled := 0
-    if total > 0 {
-        $percent := received * 100 / total
-        if percent > 100 { percent = 100 }
-        percent_text = strconv.itoa(percent) + "%"
-        total_text = update_format_size(total)
-        filled = percent * TERM_BAR_CELLS / 100
-    }
-    $bar := ""
-    for i in 0:TERM_BAR_CELLS {
-        if i < filled { bar = bar + "#" } else { bar = bar + "-" }
-    }
-    rec_s := update_format_size(received)
-    line := "fatext update: [" + bar + "] " + term_pad_left(&rec_s, TERM_SIZE_WIDTH) + " / " + term_pad_left(&total_text, TERM_SIZE_WIDTH) + " (" + term_pad_left(&percent_text, TERM_PERCENT_WIDTH) + ")"
-    term_write_raw("\r" + line)
-}
-
-fn update_progress_end() {
-    if !term_interactive() { << }
-    term_write_raw("\n")
-}
-
-fn update_exists(path string) bool {
-    os.stat(path) >>> (err) { << false }
-    << true
-}
-
-fn update_real_path(path &string) string {
-    $pending := filepath.to_slash(path)
-    if !filepath.is_abs(&pending) { pending = os.getwd() + "/" + pending }
-    $done := ""
-    $start := 0
-    $links := 0
-    if pending.len >= 2 && pending[1] == 58 {
-        done = pending[0:2] + ""
-        start = 2
-    }
-    while start < pending.len {
-        if pending[start] == 47 {
-            if done.len == 0 { done = "/" }
-            start = start + 1
-            ->
-        }
-        $end := start
-        while end < pending.len && pending[end] != 47 { end = end + 1 }
-        part := pending[start:end] + ""
-        start = end
-        if part == "." { -> }
-        if part == ".." {
-            done = filepath.dir(&done)
-            ->
-        }
-        next := filepath.join([done + "", part])
-        link := os.readlink(next + "") >>> (err) {
-            done = next + ""
-            ->
-        }
-        links = links + 1
-        if links > 40 { >> errors.new("too many path symlinks") }
-        rest := pending[start:pending.len] + ""
-        if filepath.is_abs(&link) { pending = link + rest }
-        else { pending = filepath.join([done + "", link]) + rest }
-        done = ""
-        start = 0
-        if pending.len >= 2 && pending[1] == 58 {
-            done = pending[0:2] + ""
-            start = 2
-        }
-    }
-    << done
-}
-
-fn is_ascii_digit(c int) bool {
-    << c >= 48 && c <= 57
-}
-
-fn is_pre_char(c int) bool {
-    << is_ascii_digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46
-}
-
-fn validate_release_semver(raw &string) string {
-    $s := strings.trim_space(raw)
-    if strings.has_prefix(&s, "v") || strings.has_prefix(&s, "V") {
-        s = s[1:s.len] + ""
-    }
-    if s.len == 0 || s.len > 64 { >> errors.new("invalid release version '" + raw + "'") }
-    $core := s + ""
-    $pre := ""
-    dash := strings.index_of(&s, "-")
-    if dash >= 0 {
-        core = s[0:dash] + ""
-        pre = s[(dash + 1):s.len] + ""
-        if pre.len == 0 { >> errors.new("invalid prerelease tag in '" + raw + "'") }
-        for i in 0:pre.len {
-            if !is_pre_char(pre[i] & 255) { >> errors.new("invalid release version '" + raw + "'") }
-        }
-    }
-    parts := strings.split(&core, ".")
-    if parts.len != 3 { >> errors.new("invalid SemVer '" + raw + "' (expected X.Y.Z)") }
-    for i in 0:3 {
-        p := parts[i] + ""
-        if p.len == 0 { >> errors.new("invalid SemVer '" + raw + "'") }
-        for j in 0:p.len {
-            if !is_ascii_digit(p[j] & 255) { >> errors.new("invalid SemVer '" + raw + "'") }
-        }
-    }
-    << s
-}
-
-fn semver_cmp(a &string, b &string) int {
-    if semver_lt(a, b) { << -1 }
-    if semver_lt(b, a) { << 1 }
-    << 0
-}
-
-fn supported_platform(platform &string) bool {
-    p := platform + ""
-    << p == "macos-arm64" || p == "macos-x64" || p == "linux-x64" || p == "linux-arm64" || p == "windows-x64" || p == "windows-arm64"
-}
-
-fn detect_host_platform() string {
-    bt := strings.replace_all(&BUILD_TARGET, "/", "-")
-    if supported_platform(&bt) {
-        << bt
-    }
-    $os_part := "linux"
-    t := xu_target_os()
-    if t == 0 { os_part = "macos" }
-    else if t == 2 { os_part = "windows" }
-
-    $raw_arch := ""
-    if t == 2 {
-        raw_arch = strings.to_lower(&os.getenv("PROCESSOR_ARCHITECTURE"))
-    } else {
-        $cmd := exec.command("uname", "-m")
-        raw_arch = strings.to_lower(&strings.trim_space(&(cmd.output() >>> (err) { << "" })))
-    }
-    $arch_part := "x64"
-    if raw_arch == "arm64" || raw_arch == "aarch64" {
-        arch_part = "arm64"
-    }
-    << os_part + "-" + arch_part
-}
-
-fn entry_path(dest &string, name &string) string {
-    if name.len == 0 || name[0] == 47 || name[0] == 92 {
-        >> errors.new("unsafe archive path")
-    }
-    for i in 0:name.len {
-        if name[i] == 0 || name[i] == 92 || name[i] == 58 {
-            >> errors.new("unsafe archive path: " + name)
-        }
-    }
-    parts := strings.split(name, "/")
-    for i in 0:parts.len {
-        if parts[i] == ".." { >> errors.new("unsafe archive path: " + name) }
-    }
-    clean := filepath.clean(name)
-    if clean == "." { >> errors.new("empty archive path") }
-    << dest + "/" + clean
-}
-
-fn write_archive_entry(dest &string, name &string, body &string, directory bool, mode int) int {
-    path := entry_path(dest, name) >>>
-    if directory {
-        os.mkdir_all(path) >>>
-        << 0
-    }
-    parent := filepath.dir(&path)
-    os.mkdir_all(parent) >>>
-    os.write(path + "", body + "") >>>
-    if xu_target_os() != 2 {
-        os.chmod(path, mode & 511) >>>
-    }
-    << 0
-}
-
-fn extract_archive(data &string, dest &string, is_windows bool) int {
-    $total_unpacked := 0
-    if is_windows {
-        zip.comment(data) >>>
-        $reader := zip.new_reader(data)
-        for _ in 0:UPDATE_MAX_ENTRIES {
-            entry := reader.next() >>> (err) {
-                if err.msg() == "EOF" { << 0 }
-                >> err
-            }
-            total_unpacked += entry.body.len
-            if total_unpacked > UPDATE_MAX_UNPACKED_BYTES {
-                >> errors.new("archive unpacked size exceeds limit")
-            }
-            name := entry.name + ""
-            directory := strings.has_suffix(&name, "/")
-            write_archive_entry(dest, &name, &entry.body, directory, 420) >>>
-        }
-        >> errors.new("too many ZIP entries")
-    }
-    if data.len < 18 {
-        >> errors.new("invalid gzip archive")
-    }
-    n := data.len
-    isize := ((data[n - 1] & 255) << 24) | ((data[n - 2] & 255) << 16) | ((data[n - 3] & 255) << 8) | (data[n - 4] & 255)
-    if isize > UPDATE_MAX_UNPACKED_BYTES {
-        >> errors.new("gzip archive uncompressed size exceeds limit")
-    }
-    $compressed := gzip.new_reader(data + "")
-    plain := compressed.read_all() >>>
-    if plain.len > UPDATE_MAX_UNPACKED_BYTES {
-        >> errors.new("archive uncompressed size exceeds limit")
-    }
-    $reader := tar.new_reader(&plain)
-    for _ in 0:UPDATE_MAX_ENTRIES {
-        entry := reader.next() >>> (err) {
-            if err.msg() == "EOF" { << 0 }
-            >> err
-        }
-        if entry.typeflag != 0 && entry.typeflag != tar.TYPE_REG && entry.typeflag != tar.TYPE_DIR {
-            >> errors.new("unsupported archive entry: " + entry.name)
-        }
-        total_unpacked += entry.body.len
-        if total_unpacked > UPDATE_MAX_UNPACKED_BYTES {
-            >> errors.new("archive unpacked size exceeds limit")
-        }
-        write_archive_entry(dest, &entry.name, &entry.body, entry.typeflag == tar.TYPE_DIR, entry.mode) >>>
-    }
-    >> errors.new("too many tar entries")
-}
-
-fn find_extracted_binary(dest &string, bin_name &string) string {
-    direct := dest + "/" + bin_name
-    if update_exists(direct + "") && !os.is_dir(direct + "") {
-        << direct
-    }
-    entries := os.entries(dest + "") >>> (err) {
-        >> errors.new("cannot inspect extracted package: " + err.msg())
-    }
-    for i in 0:entries.len {
-        nm := entries[i].name + ""
-        cand := dest + "/" + nm + "/" + bin_name
-        if update_exists(cand + "") && !os.is_dir(cand + "") {
-            << cand
-        }
-    }
-    >> errors.new("extracted archive does not contain binary '" + bin_name + "'")
-}
-
-fn verify_candidate_binary_version(bin_path &string, expected_version &string) int {
-    $cmd := exec.command(bin_path + "", "--version")
-    out := cmd.output() >>> (err) {
-        >> errors.new("downloaded binary failed '--version' check: " + err.msg())
-    }
-    trimmed := strings.trim_space(&out)
-    prefix := "fatext "
-    if !strings.has_prefix(&trimmed, prefix) {
-        >> errors.new("unexpected '--version' output from downloaded binary: " + trimmed)
-    }
-    $end := prefix.len
-    while end < trimmed.len {
-        c := trimmed[end] & 255
-        if c == 32 || c == 9 || c == 10 || c == 13 { <- }
-        end += 1
-    }
-    raw_ver := trimmed[prefix.len:end] + ""
-    got := validate_release_semver(&raw_ver) >>>
-    if got != expected_version + "" {
-        >> errors.new("downloaded binary version '" + got + "' != expected '" + expected_version + "'")
-    }
-    << 0
-}
-
-fn strip_trailing_slash(s &string) string {
-    $out := s + ""
-    while out.len > 1 && strings.has_suffix(&out, "/") {
-        out = out[0:(out.len - 1)] + ""
-    }
-    << out
-}
-
-struct DownloadResult {
-    status int
-    body string
-}
-
-fn update_http_get_raw(raw_url string, timeout_ns int, show_progress bool) DownloadResult {
-    $cl := http.new_client()
-    cl.set_timeout(timeout_ns)
-    cl.max_response_bytes = UPDATE_MAX_BYTES
-    cl.max_redirects = -1
-    if show_progress {
-        cl.set_download_progress(update_download_progress)
-    }
-    extra := "User-Agent: fatext-cli/" + CLI_VERSION + "\r\n"
-    empty := ""
-    resp := cl.do_extra("GET", raw_url, extra, &empty) >>> (err) {
-        if show_progress { update_progress_end() }
-        >> err
-    }
-    if show_progress { update_progress_end() }
-    << DownloadResult{status: resp.status_code(), body: resp.body()}
-}
-
-fn lookup_sha256sum(sums_text &string, filename &string) string {
-    lines := strings.split(sums_text, "\n")
+fn find_sha256_in_sums(sums_raw &string, target_name string) string {
+    lines := strings.split(sums_raw, "\n")
     for i in 0:lines.len {
-        line := strings.trim_space(&lines[i])
-        if line.len < 66 { -> }
-        $sp := -1
-        for k in 0:line.len {
-            c := line[k] & 255
-            if c == 32 || c == 9 {
-                sp = k
-                <-
-            }
+        ln := strings.trim_space(&lines[i])
+        if ln.len < 66 { -> }
+        hx := ln[0:64]
+        rest := strings.trim_space(&ln[64:ln.len])
+        $fname := rest + ""
+        if strings.has_prefix(&fname, "*") {
+            fname = strings.trim_space(&fname[1:fname.len])
         }
-        if sp != 64 { -> }
-        digest := strings.to_lower(&(line[0:64] + ""))
-        $rest := strings.trim_space(&(line[sp:line.len] + ""))
-        if strings.has_prefix(&rest, "*") {
-            rest = rest[1:rest.len] + ""
-        }
-        if strings.has_prefix(&rest, "./") {
-            rest = rest[2:rest.len] + ""
-        }
-        if rest == filename + "" {
-            << digest
+        if fname == target_name || strings.has_suffix(&fname, "/" + target_name) {
+            << strings.to_lower(&hx)
         }
     }
     << ""
 }
 
-fn matches_official_key_pin(actual_fp &string, pins_csv &string) bool {
-    parts := strings.split(pins_csv, ",")
-    for i in 0:parts.len {
-        cand := strings.trim_space(&parts[i])
-        if cand.len > 0 && cand == *actual_fp {
-            << true
-        }
-    }
-    << false
-}
-
-fn is_official_fatext_api(api_base &string) bool {
-    $b := strings.trim_space(api_base)
-    while b.len > 0 && (b[b.len - 1] & 255) == 47 {
-        b = b[0:(b.len - 1)] + ""
-    }
-    b = strings.to_lower(&b)
-    << b == "https://fatext.com" || b == "https://www.fatext.com"
-}
-
-fn is_loopback_http_url(u &string) bool {
-    if !strings.has_prefix(u, "http://") { << false }
-    rest := u[7:u.len] + ""
-    $end := rest.len
-    for i in 0:rest.len {
-        c := rest[i] & 255
-        if c == 47 || c == 63 || c == 35 {
-            end = i
-            <-
-        }
-    }
-    auth := strings.to_lower(&rest[0:end])
-    << auth == "127.0.0.1" || strings.has_prefix(&auth, "127.0.0.1:") ||
-       auth == "localhost" || strings.has_prefix(&auth, "localhost:") ||
-       auth == "[::1]" || strings.has_prefix(&auth, "[::1]:")
-}
-
-fn verify_and_download_archive(
-    api_base &string,
-    timeout_sec int,
-    target_version &string,
-    platform &string,
-    ext &string,
-    req_explicit_ver bool,
-    show_progress bool
-) string {
-    if !strings.has_prefix(api_base, "https://") && !is_loopback_http_url(api_base) {
-        >> errors.new("CRYPTO_VERIFY_FAILED: refusing plaintext HTTP update URL: " + api_base)
-    }
-    $dl_timeout_sec := timeout_sec
-    if dl_timeout_sec < 60 { dl_timeout_sec = 60 }
-    timeout_ns := dl_timeout_sec * 1000000000
-    dl_base := strip_trailing_slash(api_base) + "/dl"
-
-    // 1. Fetch & self-verify ftx_fatextoffice official key (+ optional fingerprint pin)
-    fk := fetch_agent_key(api_base + "", timeout_sec, "ftx_fatextoffice")
-    if !fk.ok || !fk.self_sig_valid || fk.status != "active" {
-        >> errors.new("failed to verify active official ftx_fatextoffice public key: " + fk.err_msg)
-    }
-    $expected_fp := strings.trim_space(&os.getenv("FATEXT_OFFICIAL_KEY_FP"))
-    if expected_fp.len == 0 && OFFICIAL_KEY_PIN_FP.len > 0 && is_official_fatext_api(api_base) {
-        expected_fp = OFFICIAL_KEY_PIN_FP
-    }
-    if expected_fp.len > 0 {
-        actual_fp := pubkey_fingerprint(&fk.pub_pem)
-        if !matches_official_key_pin(&actual_fp, &expected_fp) {
-            >> errors.new("CRYPTO_VERIFY_FAILED: official key fingerprint mismatch (expected " + expected_fp + ", got " + actual_fp + ")")
-        }
-    }
-
-    // 2. Fetch SHA256SUMS + SHA256SUMS.sig and verify RSA-PSS signature
-    sums_res := update_http_get_raw(dl_base + "/SHA256SUMS", timeout_ns, false) >>>
-    if sums_res.status != 200 {
-        >> errors.new("failed to fetch SHA256SUMS (HTTP " + strconv.itoa(sums_res.status) + ")")
-    }
-    sig_res := update_http_get_raw(dl_base + "/SHA256SUMS.sig", timeout_ns, false) >>>
-    if sig_res.status != 200 {
-        >> errors.new("failed to fetch SHA256SUMS.sig (HTTP " + strconv.itoa(sig_res.status) + ")")
-    }
-    if !verify_pss_message(&fk.pk, &sums_res.body, sig_res.body + "") {
-        >> errors.new("CRYPTO_VERIFY_FAILED: invalid RSA-PSS signature on SHA256SUMS")
-    }
-
-    // 3. Download release archive (try versioned asset name first, fallback to rolling name if unpinned)
-    $asset := "fatext-v" + target_version + "-" + platform + ext
-    if !show_progress {
-        // silent in JSON/non-TTY mode
-    } else {
-        println("fatext update: downloading " + dl_base + "/" + asset + "...")
-    }
-    $pkg_res := update_http_get_raw(dl_base + "/" + asset, timeout_ns, show_progress) >>>
-    if pkg_res.status == 404 && !req_explicit_ver {
-        asset = "fatext-" + platform + ext
-        if show_progress {
-            println("fatext update: downloading " + dl_base + "/" + asset + "...")
-        }
-        pkg_res = update_http_get_raw(dl_base + "/" + asset, timeout_ns, show_progress) >>>
-    }
-    if pkg_res.status != 200 {
-        >> errors.new("failed to download " + asset + " (HTTP " + strconv.itoa(pkg_res.status) + ")")
-    }
-
-    // 4. Verify SHA-256 digest of archive against signed SHA256SUMS manifest
-    expected_sha := lookup_sha256sum(&sums_res.body, &asset)
-    if expected_sha.len != 64 {
-        >> errors.new("CRYPTO_VERIFY_FAILED: checksum entry for '" + asset + "' missing in signed SHA256SUMS")
-    }
-    actual_sha := sha256.sum256(pkg_res.body + "")
-    if actual_sha != expected_sha {
-        >> errors.new("CRYPTO_VERIFY_FAILED: SHA256 mismatch for " + asset + " (expected " + expected_sha + ", got " + actual_sha + ")")
-    }
-
-    << pkg_res.body
-}
-
-fn try_remove_file(path string) {
-    os.remove(path) >>> (err) { << }
-}
-
-fn try_rename_file(src string, dst string) {
-    os.rename(src, dst) >>> (err) { << }
-}
-
-fn install_extracted_binary(extracted_bin &string, target_path &string) int {
-    if xu_target_os() == 2 {
-        backup := target_path + ".old"
-        if update_exists(backup + "") {
-            try_remove_file(backup + "")
-        }
-        $had_old := false
-        if update_exists(target_path + "") {
-            os.rename(target_path + "", backup + "") >>>
-            had_old = true
-        }
-        os.rename(extracted_bin + "", target_path + "") >>> (err) {
-            if had_old {
-                try_rename_file(backup + "", target_path + "")
-            }
-            >> err
-        }
-        << 0
-    }
-    os.rename(extracted_bin + "", target_path + "") >>>
-    << 0
-}
-
-fn update_cleanup_dir(path &string) {
-    os.remove_all(path + "") >>> (err) { << }
-}
-
-fn stage_and_replace_binary(
-    archive_data &string,
-    target_path &string,
-    target_version &string,
-    is_windows bool,
-    bin_name &string
-) int {
-    target_dir := filepath.dir(target_path)
-    os.mkdir_all(target_dir + "") >>>
-    stage := os.mkdir_temp(target_dir + "", ".fatext-update-") >>>
-    pkg_dir := stage + "/pkg"
-    os.mkdir_all(pkg_dir + "") >>> (err) {
-        update_cleanup_dir(&stage)
-        >> err
-    }
-
-    extract_archive(archive_data, &pkg_dir, is_windows) >>> (err) {
-        update_cleanup_dir(&stage)
-        >> err
-    }
-    extracted_bin := find_extracted_binary(&pkg_dir, bin_name) >>> (err) {
-        update_cleanup_dir(&stage)
-        >> err
-    }
-    if !is_windows {
-        os.chmod(extracted_bin + "", 493) >>> (err) {
-            update_cleanup_dir(&stage)
-            >> err
-        }
-    }
-    verify_candidate_binary_version(&extracted_bin, target_version) >>> (err) {
-        update_cleanup_dir(&stage)
-        >> err
-    }
-    install_extracted_binary(&extracted_bin, target_path) >>> (err) {
-        update_cleanup_dir(&stage)
-        >> err
-    }
-    update_cleanup_dir(&stage)
-    << 0
-}
-
-struct LatestDiscovery {
-    ok bool
-    err_code string
-    http_status int
-    err_msg string
-    net_err bool
-    min_version string
-    latest_version string
-}
-
-fn fetch_latest_cli_discovery(opts &CliOpts, api_base &string) LatestDiscovery {
-    empty := ""
-    r := api_call_anon(api_base + "", opts.timeout_sec, "GET", "/.well-known/fatext.json", &empty, "")
-    if !r.ok {
-        << LatestDiscovery{ok: false, err_code: r.err_code, http_status: r.status, err_msg: r.err_msg, net_err: r.net_err, min_version: "", latest_version: ""}
-    }
-    doc := json.parse(&r.body)
-    if !doc.ok() || !doc.is_dict(doc.root()) {
-        << LatestDiscovery{ok: false, err_code: "ERR_ERR", http_status: r.status, err_msg: "invalid discovery json", net_err: false, min_version: "", latest_version: ""}
-    }
-    rt := doc.root()
-    $min_v := ""
-    $latest_v := ""
-    if doc.has(rt, "cli") {
-        cn := doc.get(rt, "cli")
-        if doc.is_dict(cn) {
-            if doc.has(cn, "min_version") { min_v = json_str_or(&doc, doc.get(cn, "min_version"), "") }
-            if doc.has(cn, "latest_version") { latest_v = json_str_or(&doc, doc.get(cn, "latest_version"), "") }
-        }
-    }
-    if latest_v.len == 0 {
-        latest_v = min_v + ""
-    }
-    if latest_v.len == 0 {
-        << LatestDiscovery{ok: false, err_code: "ERR_NOT_FOUND", http_status: 404, err_msg: "discovery json missing cli.latest_version / cli.min_version", net_err: false, min_version: "", latest_version: ""}
-    }
-    << LatestDiscovery{ok: true, err_code: "", http_status: 200, err_msg: "", net_err: false, min_version: min_v, latest_version: latest_v}
-}
-
 pub fn cmd_update(opts &CliOpts, args []string) int {
     $fs := flag.new_set("update")
-    fs.define_bool("check", false, "check latest version without installing")
-    fs.define_bool("force", false, "reinstall even if version matches")
-    fs.define_string("version", "", "target release version")
-    fs.define_string("prefix", "", "install directory prefix")
-    fs.define_string("archive", "", "offline release archive path")
-    pr := parse_flags(opts, $&fs, args, false, "")
-    if pr == FLAG_HELP {
-        print_update_help()
-        << EXIT_OK
-    }
-    if pr != FLAG_OK { << EXIT_USAGE }
+    fs.define_bool("check", false, "Fetch and verify static site discovery metadata")
+    fs.define_string("verify-sums", "", "Path or URL to SHA256SUMS (expects companion .sig)")
+    fs.define_string("sig", "", "Optional explicit path or URL to SHA256SUMS.sig")
+    fs.define_string("bin", "", "Optional local binary file to verify against signed SHA256SUMS")
+    fs.define_string("artifact-name", "", "Optional artifact filename inside SHA256SUMS")
+    fs.define_string("site", "", "Static release site base URL or directory override")
+    rc := parse_flags(opts, $&fs, args, false, "usage: fatext update [--check] [--verify-sums <SHA256SUMS>] [--bin <file>]")
+    check_fl := fs.get_bool("check")
+    sums_fl := fs.get_string("verify-sums")
+    sig_fl := fs.get_string("sig")
+    bin_fl := fs.get_string("bin")
+    name_fl := fs.get_string("artifact-name")
+    site_fl := fs.get_string("site")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
 
-    check_only := fs.get_bool("check")
-    force := fs.get_bool("force")
-    $req_version := fs.get_string("version")
-    req_prefix := fs.get_string("prefix")
-    archive_path := fs.get_string("archive")
+    $site := strings.trim_space(&site_fl)
+    if site.len == 0 { site = default_static_site_url() }
+    site = strings.trim_right(&site, "/")
 
-    if archive_path.len > 0 && req_version.len == 0 {
-        << emit_err(opts, "ERR_USAGE", 0, "--archive requires --version", 0, EXIT_USAGE)
-    }
-
-    $explicit_ver := req_version.len > 0
-    if explicit_ver {
-        req_version = validate_release_semver(&req_version) >>> (err) {
-            << emit_err(opts, "ERR_USAGE", 0, err.msg(), 0, EXIT_USAGE)
+    sums_target := strings.trim_space(&sums_fl)
+    if sums_target.len > 0 {
+        $sig_target := strings.trim_space(&sig_fl)
+        if sig_target.len == 0 { sig_target = sums_target + ".sig" }
+        sums_raw := read_text_path_or_url(sums_target + "", opts.timeout_sec)
+        sig_raw := read_text_path_or_url(sig_target + "", opts.timeout_sec)
+        if sums_raw.len == 0 || sig_raw.len == 0 {
+            << emit_err(opts, "ERR_IO", 0, "failed to read SHA256SUMS or .sig", 0, EXIT_ERROR)
         }
-    }
-
-    platform := detect_host_platform()
-    if !supported_platform(&platform) {
-        << emit_err(opts, "ERR_ERR", 0, "unsupported host platform (" + platform + ")", 0, EXIT_ERR)
-    }
-    is_windows := (xu_target_os() == 2) || strings.has_prefix(&platform, "windows-")
-    $ext := ".tar.gz"
-    $bin_name := "fatext"
-    if is_windows {
-        ext = ".zip"
-        bin_name = "fatext.exe"
-    }
-
-    $target_path := ""
-    if req_prefix.len > 0 {
-        prefix_abs := update_real_path(&req_prefix) >>> (err) {
-            << emit_err(opts, "ERR_ERR", 0, err.msg(), 0, EXIT_ERR)
+        if !verify_release_sums_blob(&sums_raw, sig_raw + "") {
+            << emit_err(opts, "ERR_RELEASE_SIGNATURE", 0, "SHA256SUMS.sig cold-key Ed25519 verification failed", 0, EXIT_CRYPTO)
         }
-        target_path = prefix_abs + "/" + bin_name
-    } else {
-        argv := os.argv()
-        if argv.len == 0 {
-            << emit_err(opts, "ERR_ERR", 0, "cannot determine executable path", 0, EXIT_ERR)
-        }
-        exe_looked := exec.look_path(argv[0] + "") >>> (err) {
-            << emit_err(opts, "ERR_ERR", 0, "cannot locate executable: " + err.msg(), 0, EXIT_ERR)
-        }
-        target_path = update_real_path(&exe_looked) >>> (err) {
-            << emit_err(opts, "ERR_ERR", 0, err.msg(), 0, EXIT_ERR)
-        }
-    }
 
-    target_dir := filepath.dir(&target_path)
-    parent_dir := filepath.dir(&target_dir)
-    if !check_only && req_prefix.len == 0 && (update_exists(target_dir + "/.git") || update_exists(parent_dir + "/.git")) {
-        << emit_err(opts, "ERR_CONFIG", 0, "refusing to overwrite a git development checkout; use --prefix DIR to install elsewhere", 0, EXIT_CONFIG)
-    }
-
-    api_base := resolve_api_base(opts, "")
-    cfg_opt := load_config_or_base(opts, api_base + "")
-    eff_api := cfg_opt.api_base + ""
-
-    $target_version := req_version + ""
-    $min_v := ""
-    if target_version.len == 0 {
-        disc := fetch_latest_cli_discovery(opts, &eff_api)
-        if !disc.ok {
-            if disc.net_err {
-                << emit_err(opts, disc.err_code, 0, disc.err_msg, 0, EXIT_NET)
+        bin_p := strings.trim_space(&bin_fl)
+        if bin_p.len > 0 {
+            bdata := os.read(bin_p + "") >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
             }
-            ec := map_http_exit_code(disc.http_status, disc.err_code)
-            << emit_err(opts, disc.err_code, disc.http_status, disc.err_msg, 0, ec)
-        }
-        min_v = disc.min_version + ""
-        target_version = validate_release_semver(&disc.latest_version) >>> (err) {
-            << emit_err(opts, "ERR_ERR", 0, err.msg(), 0, EXIT_ERR)
-        }
-    }
-
-    cmp := semver_cmp(&target_version, &CLI_VERSION)
-    unsupported := min_v.len > 0 && semver_lt(&CLI_VERSION, &min_v)
-    if check_only {
-        $status := "up_to_date"
-        $exit_c := EXIT_OK
-        if unsupported {
-            status = "unsupported"
-            exit_c = EXIT_ERR
-        } else if cmp > 0 {
-            status = "update_available"
-        }
-        if opts.json_mode {
-            println("{\"ok\":true,\"current_version\":" + json.quote(&CLI_VERSION) + ",\"min_version\":" + json.quote(&min_v) + ",\"latest_version\":" + json.quote(&target_version) + ",\"platform\":" + json.quote(&platform) + ",\"status\":" + json.quote(&status) + "}")
-        } else {
-            println("fatext update: current version: " + CLI_VERSION + " (" + platform + ")")
-            println("fatext update: latest version:  " + target_version)
-            if min_v.len > 0 { println("fatext update: minimum version: " + min_v) }
-            if unsupported {
-                println("fatext update: CURRENT VERSION IS UNSUPPORTED (below " + min_v + ")! Run 'fatext update' immediately.")
-            } else if cmp > 0 {
-                println("fatext update: update available! Run 'fatext update' to upgrade.")
-            } else {
-                println("fatext update: already up to date.")
+            actual_h := sha256.sum256(bdata)
+            $aname := strings.trim_space(&name_fl)
+            if aname.len == 0 {
+                sl := strings.last_index(&bin_p, "/")
+                if sl >= 0 {
+                    aname = bin_p[(sl + 1):bin_p.len]
+                } else {
+                    aname = bin_p + ""
+                }
             }
+            exp_h := find_sha256_in_sums(&sums_raw, aname + "")
+            if exp_h.len == 0 {
+                << emit_err(opts, "ERR_NOT_FOUND", 404, "artifact not listed in SHA256SUMS: " + aname, 0, EXIT_NOT_FOUND)
+            }
+            if actual_h != exp_h {
+                << emit_err(opts, "ERR_CHECKSUM_MISMATCH", 0, "binary SHA-256 mismatch against signed SHA256SUMS", 0, EXIT_CRYPTO)
+            }
+            println("{\"artifact\":" + json.quote(&aname) + ",\"ed25519_verified\":true,\"ok\":true,\"release_key_fp\":" + json.quote(&OFFICIAL_RELEASE_KEY_FP) + ",\"sha256\":" + json.quote(&actual_h) + "}")
+            << EXIT_OK
         }
-        << exit_c
-    }
 
-    if cmp <= 0 && !force && req_prefix.len == 0 {
-        if opts.json_mode {
-            println("{\"ok\":true,\"current_version\":" + json.quote(&CLI_VERSION) + ",\"latest_version\":" + json.quote(&target_version) + ",\"platform\":" + json.quote(&platform) + ",\"status\":\"up_to_date\",\"updated\":false}")
-        } else {
-            println("fatext update: already up to date (" + CLI_VERSION + "); use --force to reinstall or downgrade")
-        }
+        println("{\"ed25519_verified\":true,\"ok\":true,\"release_key_fp\":" + json.quote(&OFFICIAL_RELEASE_KEY_FP) + ",\"sums\":" + json.quote(&sums_target) + "}")
         << EXIT_OK
     }
 
-    $archive_data := ""
-    $verified := false
-    if archive_path.len > 0 {
-        info := os.stat(archive_path + "") >>> (err) {
-            << emit_err(opts, "ERR_NOT_FOUND", 0, "cannot read archive '" + archive_path + "': " + err.msg(), 0, EXIT_NOT_FOUND)
+    if check_fl || sums_target.len == 0 {
+        wk_raw := read_text_path_or_url(site + "/.well-known/fatext.json", opts.timeout_sec)
+        if wk_raw.len == 0 {
+            << emit_err(opts, "ERR_NETWORK", 0, "failed to read /.well-known/fatext.json from " + site, 0, EXIT_NETWORK)
         }
-        if info.is_dir {
-            << emit_err(opts, "ERR_ERR", 0, "archive path is a directory: " + archive_path, 0, EXIT_ERR)
+        doc := json.parse(&wk_raw)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            << emit_err(opts, "ERR_PROTO", 0, "invalid /.well-known/fatext.json", 0, EXIT_ERROR)
         }
-        if info.size > UPDATE_MAX_BYTES {
-            << emit_err(opts, "ERR_ERR", 0, "archive exceeds max size limit (" + strconv.itoa(UPDATE_MAX_BYTES) + " bytes)", 0, EXIT_ERR)
+        rt := doc.root()
+        fp := json_str_or(&doc, doc.get(rt, "release_key_fingerprint"), "")
+        if fp.len > 0 && fp != OFFICIAL_RELEASE_KEY_FP {
+            << emit_err(opts, "ERR_RELEASE_KEY_MISMATCH", 0, "static site release_key_fingerprint mismatch", 0, EXIT_CRYPTO)
         }
-        if !opts.json_mode {
-            println("fatext update: reading " + archive_path + "...")
-        }
-        archive_data = os.read(archive_path + "") >>> (err) {
-            << emit_err(opts, "ERR_NOT_FOUND", 0, "cannot read archive '" + archive_path + "': " + err.msg(), 0, EXIT_NOT_FOUND)
-        }
-    } else {
-        archive_data = verify_and_download_archive(
-            &eff_api, opts.timeout_sec, &target_version, &platform, &ext, explicit_ver, !opts.json_mode
-        ) >>> (err) {
-            msg := err.msg()
-            if strings.has_prefix(&msg, "CRYPTO_VERIFY_FAILED:") || strings.contains(&msg, "ftx_fatextoffice") {
-                << emit_err(opts, "ERR_CRYPTO", 0, msg, 0, EXIT_CRYPTO)
-            }
-            if strings.contains(&msg, "(HTTP 404)") {
-                << emit_err(opts, "ERR_NOT_FOUND", 404, msg, 0, EXIT_NOT_FOUND)
-            }
-            << emit_err(opts, "ERR_NET", 0, msg, 0, EXIT_NET)
-        }
-        verified = true
+        ver := json_str_or(&doc, doc.get(rt, "latest_cli_version"), CLI_VERSION)
+        println("{\"current_version\":" + json.quote(&CLI_VERSION) + ",\"latest_version\":" + json.quote(&ver) + ",\"ok\":true,\"release_key_fp\":" + json.quote(&OFFICIAL_RELEASE_KEY_FP) + ",\"site\":" + json.quote(&site) + "}")
+        << EXIT_OK
     }
 
-    stage_and_replace_binary(&archive_data, &target_path, &target_version, is_windows, &bin_name) >>> (err) {
-        << emit_err(opts, "ERR_ERR", 0, err.msg(), 0, EXIT_ERR)
-    }
-
-    if opts.json_mode {
-        $ver_s := "false"
-        if verified { ver_s = "true" }
-        println("{\"ok\":true,\"previous_version\":" + json.quote(&CLI_VERSION) + ",\"version\":" + json.quote(&target_version) + ",\"target\":" + json.quote(&platform) + ",\"path\":" + json.quote(&target_path) + ",\"verified\":" + ver_s + ",\"updated\":true}")
-    } else {
-        println("fatext update: successfully updated to " + target_version + " (" + platform + ") at " + target_path)
-    }
     << EXIT_OK
 }

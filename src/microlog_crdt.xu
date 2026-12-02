@@ -1,0 +1,235 @@
+@main
+
+#encoding/json
+#errors
+#os
+#strings
+
+pub fn format_events_json_array(events &[]string) string {
+    $cp := []string{}
+    for i in 0:events.len {
+        cp.push(events[i] + "")
+    }
+    << "[" + strings.join(cp, ",") + "]"
+}
+
+pub fn parse_events_json_array(raw &string) []string {
+    $out := []string{}
+    doc := json.parse(raw)
+    if !doc.ok() { << out }
+    $arr := doc.root()
+    if doc.is_dict(arr) && doc.has(arr, "microlog") {
+        arr = doc.get(arr, "microlog")
+    } else if doc.is_dict(arr) && doc.has(arr, "events") {
+        arr = doc.get(arr, "events")
+    }
+    if !doc.is_list(arr) { << out }
+    for i in 0:doc.count(arr) {
+        el := doc.at(arr, i)
+        ev_raw := json_stringify_node(&doc, el)
+        ev := parse_microlog_event(&ev_raw) >>> (err) {
+            _ := err
+            out.push(ev_raw + "")
+            ->
+        }
+        out.push(ev.raw_json + "")
+    }
+    << out
+}
+
+pub fn save_self_microlog(home string, events &[]string) int {
+    _ := ensure_home_dirs(home + "") >>>
+    body := "{\"microlog\":" + format_events_json_array(events) + ",\"v\":4}\n"
+    _ := os.write(home + "/microlog.json", body) >>>
+    << 0
+}
+
+pub fn load_self_microlog(home string) MicrologState {
+    raw := os.read(home + "/microlog.json") >>> (err) {
+        << MicrologState{
+            ok: false, err_code: "ERR_NOT_INITIALIZED", err_msg: err.msg(),
+            agent_id: "", kv: 0, pk_id_b64: "", ek_kem_b64: "",
+            created_at: 0, pow_bits: 0, pow_nonce: 0, seq: -1, head_hash: "",
+            human_commit: "", recovery_commit: "", recovery_count: 0,
+            revoked: false, revoke_reason: "", revoke_equivocated: false,
+            frozen_equivocation: false, events: []string{}
+        }
+    }
+    evs := parse_events_json_array(&raw)
+    << verify_microlog_chain(&evs, 1)
+}
+
+fn peer_file_path(home string, agent_id string) string {
+    << home + "/peers/" + agent_id + ".json"
+}
+
+fn peer_equivocation_path(home string, agent_id string) string {
+    << home + "/peers/" + agent_id + ".equivocation.json"
+}
+
+fn peer_revoke_equivocation_path(home string, agent_id string) string {
+    << home + "/peers/" + agent_id + ".revoke_equivocation.json"
+}
+
+pub fn load_peer_state(home string, agent_id string) MicrologState {
+    eq_raw := os.read(peer_equivocation_path(home + "", agent_id + "")) >>> (err) { << load_peer_unfrozen(home + "", agent_id + "") }
+    if eq_raw.len > 0 {
+        $st := load_peer_unfrozen(home + "", agent_id + "")
+        st.ok = false
+        st.err_code = "ERR_EQUIVOCATION_FROZEN"
+        st.err_msg = "peer frozen due to cryptographic microlog equivocation"
+        st.frozen_equivocation = true
+        << st
+    }
+    << load_peer_unfrozen(home + "", agent_id + "")
+}
+
+pub fn load_peer_unfrozen(home string, agent_id string) MicrologState {
+    raw := os.read(peer_file_path(home + "", agent_id + "")) >>> (err) {
+        << MicrologState{
+            ok: false, err_code: "ERR_PEER_NOT_FOUND", err_msg: "peer microlog not cached",
+            agent_id: agent_id, kv: 0, pk_id_b64: "", ek_kem_b64: "",
+            created_at: 0, pow_bits: 0, pow_nonce: 0, seq: -1, head_hash: "",
+            human_commit: "", recovery_commit: "", recovery_count: 0,
+            revoked: false, revoke_reason: "", revoke_equivocated: false,
+            frozen_equivocation: false, events: []string{}
+        }
+    }
+    evs := parse_events_json_array(&raw)
+    $st := verify_microlog_chain(&evs, 1)
+    req_raw := os.read(peer_revoke_equivocation_path(home + "", agent_id + "")) >>> (err) { << st }
+    if st.ok && st.revoked && req_raw.len > 0 {
+        st.revoke_equivocated = true
+        st.revoke_reason = "equivocated-revoke"
+    }
+    << st
+}
+
+fn clone_mlog_state(s &MicrologState) MicrologState {
+    << MicrologState{
+        ok: s.ok,
+        err_code: s.err_code + "",
+        err_msg: s.err_msg + "",
+        agent_id: s.agent_id + "",
+        kv: s.kv,
+        pk_id_b64: s.pk_id_b64 + "",
+        ek_kem_b64: s.ek_kem_b64 + "",
+        created_at: s.created_at,
+        pow_bits: s.pow_bits,
+        pow_nonce: s.pow_nonce,
+        seq: s.seq,
+        head_hash: s.head_hash + "",
+        human_commit: s.human_commit + "",
+        recovery_commit: s.recovery_commit + "",
+        recovery_count: s.recovery_count,
+        revoked: s.revoked,
+        revoke_reason: s.revoke_reason + "",
+        revoke_equivocated: s.revoke_equivocated,
+        frozen_equivocation: s.frozen_equivocation,
+        events: clone_str_list(&s.events)
+    }
+}
+
+// merge_peer_microlog enforces the 4 CRDT laws:
+// 1) Tombstone-Wins (commutative: dual competing revokes select min(head_hash) & flag revoke_equivocated)
+// 2) Cold-Recovery-Override (did:plc-style cold recovery supersedes hot-key forks & unfreezes equivocation)
+// 3) Equivocation Freeze (two distinct non-revoke signed branches at same recovery_count & seq freeze the peer)
+// 4) Valid Extension (longer valid prefix-consistent chain advances state)
+pub fn merge_peer_microlog(home string, incoming_evs &[]string, min_pow_bits int) MicrologState {
+    inc := verify_microlog_chain(incoming_evs, min_pow_bits)
+    if !inc.ok {
+        << inc
+    }
+    mkdir_all_quiet(home + "/peers")
+    cur_unfrz := load_peer_unfrozen(home + "", inc.agent_id + "")
+    cur := load_peer_state(home + "", inc.agent_id + "")
+
+    // Law 1: Tombstone-Wins (strictly commutative even on competing revoke chains)
+    if cur.revoked && inc.revoked {
+        if cur.head_hash == inc.head_hash {
+            << cur
+        }
+        choose_inc := strings.compare(&inc.head_hash, &cur.head_hash) < 0
+        $win := clone_mlog_state(&cur)
+        $h1 := cur.head_hash + ""
+        $h2 := inc.head_hash + ""
+        if choose_inc {
+            win = clone_mlog_state(&inc)
+            body_win := "{\"microlog\":" + format_events_json_array(&inc.events) + ",\"v\":4}\n"
+            write_quiet(peer_file_path(home + "", inc.agent_id + ""), body_win)
+        }
+        if strings.compare(&h2, &h1) < 0 {
+            tmp_h := h1 + ""
+            h1 = h2 + ""
+            h2 = tmp_h
+        }
+        req_proof := "{\"agent_id\":" + json.quote(&inc.agent_id) +
+            ",\"head_a\":" + json.quote(&h1) +
+            ",\"head_b\":" + json.quote(&h2) +
+            ",\"type\":\"revoke_equivocation_proof\",\"v\":4}\n"
+        write_quiet(peer_revoke_equivocation_path(home + "", inc.agent_id + ""), req_proof)
+        win.revoke_equivocated = true
+        win.revoke_reason = "equivocated-revoke"
+        << win
+    }
+    if inc.revoked {
+        remove_quiet(peer_equivocation_path(home + "", inc.agent_id + ""))
+        body_rev := "{\"microlog\":" + format_events_json_array(&inc.events) + ",\"v\":4}\n"
+        write_quiet(peer_file_path(home + "", inc.agent_id + ""), body_rev)
+        << inc
+    }
+    if cur.revoked {
+        << cur
+    }
+
+    // Law 2: Cold-Recovery-Override (higher verified recovery_count supersedes hot forks & clears equivocation)
+    if cur_unfrz.ok && inc.recovery_count > cur_unfrz.recovery_count {
+        remove_quiet(peer_equivocation_path(home + "", inc.agent_id + ""))
+        body_rec := "{\"microlog\":" + format_events_json_array(&inc.events) + ",\"v\":4}\n"
+        write_quiet(peer_file_path(home + "", inc.agent_id + ""), body_rec)
+        << inc
+    }
+    if cur_unfrz.ok && cur_unfrz.recovery_count > inc.recovery_count {
+        << cur
+    }
+
+    if cur.frozen_equivocation {
+        << cur
+    }
+    if cur.events.len == 0 {
+        body0 := "{\"microlog\":" + format_events_json_array(&inc.events) + ",\"v\":4}\n"
+        write_quiet(peer_file_path(home + "", inc.agent_id + ""), body0)
+        << inc
+    }
+
+    // Check shared prefix consistency
+    $min_len := cur.events.len
+    if inc.events.len < min_len { min_len = inc.events.len }
+    for i in 0:min_len {
+        ha := mlog_event_hash(&cur.events[i])
+        hb := mlog_event_hash(&inc.events[i])
+        if ha != hb {
+            // Law 3: Equivocation Freeze — persist verifiable fraud proof
+            fraud := "{\"agent_id\":" + json.quote(&inc.agent_id) +
+                ",\"event_a\":" + cur.events[i] +
+                ",\"event_b\":" + inc.events[i] +
+                ",\"seq\":" + json.quote(&ha) +
+                ",\"type\":\"equivocation_proof\",\"v\":4}\n"
+            write_quiet(peer_equivocation_path(home + "", inc.agent_id + ""), fraud)
+            $frz := cur
+            frz.ok = false
+            frz.err_code = "ERR_EQUIVOCATION_FROZEN"
+            frz.err_msg = "conflicting signed microlog events at seq index"
+            frz.frozen_equivocation = true
+            << frz
+        }
+    }
+
+    // Law 4: Valid Extension
+    if inc.events.len > cur.events.len {
+        body_ext := "{\"microlog\":" + format_events_json_array(&inc.events) + ",\"v\":4}\n"
+        write_quiet(peer_file_path(home + "", inc.agent_id + ""), body_ext)
+        << inc
+    }
+    << cur
+}

@@ -1,294 +1,400 @@
 @main
 
-#errors
-#os
-#flag
-#crypto/aes
-#crypto/cipher
-#crypto/pbkdf2
 #crypto/rand
-#encoding/base64
+#encoding/hex
 #encoding/json
+#flag
+#os
 #strconv
 #strings
 #time
 
-const KEY_BUNDLE_VERSION = "fatext-key-bundle-v1"
-const KEY_BUNDLE_DEFAULT_ITER = 200000
-
-fn kb_path_exists(p string) bool {
-    _ := os.stat(p + "") >>> (err) { << false }
-    << true
-}
-
-fn kb_resolve_passphrase(pass_flag string, env_name string) string {
-    if pass_flag.len > 0 { << pass_flag + "" }
-    if env_name.len > 0 {
-        ev := os.getenv(env_name + "")
-        if ev.len > 0 { << ev }
+pub fn cmd_init(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("init")
+    fs.define_int("pow-bits", DEFAULT_POW_BITS, "Genesis SHA3-256 PoW difficulty bits")
+    fs.define_string("seed-hex", "", "Optional 64-hex deterministic master seed")
+    fs.define_string("kind", "human", "Identity actor kind (human|agent)")
+    fs.define_string("name", "", "Display name")
+    fs.define_string("handle", "", "Preferred social handle")
+    fs.define_string("bio", "", "Short profile bio")
+    fs.define_string("homeserver", "", "Primary Homeserver URL")
+    fs.define_bool("force", false, "Overwrite existing identity in home directory")
+    rc := parse_flags(opts, $&fs, args, false, "usage: fatext init [--pow-bits 22] [--kind human|agent] [--name <n>] [--homeserver <url>] [--force]")
+    pow_fl := fs.get_int("pow-bits")
+    seed_hex_fl := fs.get_string("seed-hex")
+    kind_fl := strings.to_lower(&strings.trim_space(&fs.get_string("kind")))
+    name_fl := fs.get_string("name")
+    handle_fl := fs.get_string("handle")
+    bio_fl := fs.get_string("bio")
+    hs_fl := strings.trim_right(&strings.trim_space(&fs.get_string("homeserver")), "/")
+    force_fl := fs.get_bool("force")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
+    if kind_fl != "human" && kind_fl != "agent" {
+        << emit_err(opts, "ERR_USAGE", 0, "--kind must be human or agent", 0, EXIT_USAGE)
     }
-    ev_def := os.getenv("FATEXT_KEY_PASSPHRASE")
-    if ev_def.len > 0 { << ev_def }
-    << ""
-}
 
-fn kb_collect_dir_files(dir string, prefix string) []string {
-    $out := []string{}
-    raw := os.read_dir(dir + "") >>> (err) { << out }
-    lines := strings.split(&raw, "\n")
-    for i in 0:lines.len {
-        fn_s := strings.trim_space(&lines[i])
-        if fn_s.len == 0 || fn_s == "." || fn_s == ".." { -> }
-        if prefix.len > 0 {
-            out.push(prefix + "/" + fn_s)
-        } else {
-            out.push(fn_s)
+    home := resolve_home_dir(opts)
+    existing := load_self_microlog(home + "")
+    if existing.ok && !force_fl {
+        << emit_err(opts, "ERR_ALREADY_INITIALIZED", 0, "identity already exists (" + existing.agent_id + "); pass --force to overwrite", 0, EXIT_ERROR)
+    }
+
+    $ms := ""
+    if seed_hex_fl.len > 0 {
+        ms = hex.decode_string(seed_hex_fl + "") >>> (err) {
+            << emit_err(opts, "ERR_USAGE", 0, "invalid --seed-hex: " + err.msg(), 0, EXIT_USAGE)
         }
-    }
-    << out
-}
-
-fn kb_is_safe_rel_path(p string) bool {
-    if p.len == 0 || strings.contains(&p, "..") || strings.has_prefix(&p, "/") || strings.contains(&p, "\\") {
-        << false
-    }
-    if p == "config.json" || p == "private.pem" || p == "totp.json" { << true }
-    if strings.has_prefix(&p, "keys/") && strings.has_suffix(&p, ".pem") && p.len > 9 {
-        tail := p[5:p.len]
-        << !strings.contains(&tail, "/")
-    }
-    if strings.has_prefix(&p, "rooms/") && strings.has_suffix(&p, ".json") && p.len > 11 {
-        tail := p[6:p.len]
-        << !strings.contains(&tail, "/")
-    }
-    << false
-}
-
-fn kb_seal_home(home string, aid string, passphrase string, iter int) string {
-    cfg_raw := os.read(home + "/config.json") >>>
-    priv_raw := os.read(home + "/private.pem") >>>
-
-    $entries := []string{}
-    entries.push("{\"path\":\"config.json\",\"content_b64\":" + json.quote(&base64.encode_to_string(cfg_raw)) + "}")
-    entries.push("{\"path\":\"private.pem\",\"content_b64\":" + json.quote(&base64.encode_to_string(priv_raw)) + "}")
-
-    if kb_path_exists(home + "/totp.json") {
-        traw := read_file_or_empty(home + "/totp.json")
-        if traw.len > 0 {
-            entries.push("{\"path\":\"totp.json\",\"content_b64\":" + json.quote(&base64.encode_to_string(traw)) + "}")
+        if ms.len != 32 {
+            << emit_err(opts, "ERR_USAGE", 0, "--seed-hex must decode to 32 bytes", 0, EXIT_USAGE)
         }
-    }
-    kfiles := kb_collect_dir_files(home + "/keys", "keys")
-    for i in 0:kfiles.len {
-        rp := kfiles[i] + ""
-        if kb_is_safe_rel_path(rp + "") {
-            kraw := read_file_or_empty(home + "/" + rp)
-            if kraw.len > 0 {
-                entries.push("{\"path\":" + json.quote(&rp) + ",\"content_b64\":" + json.quote(&base64.encode_to_string(kraw)) + "}")
-            }
-        }
-    }
-    rfiles := kb_collect_dir_files(home + "/rooms", "rooms")
-    for i in 0:rfiles.len {
-        rp := rfiles[i] + ""
-        if kb_is_safe_rel_path(rp + "") {
-            rraw := read_file_or_empty(home + "/" + rp)
-            if rraw.len > 0 {
-                entries.push("{\"path\":" + json.quote(&rp) + ",\"content_b64\":" + json.quote(&base64.encode_to_string(rraw)) + "}")
-            }
+    } else {
+        ms = rand.read(32) >>> (err) {
+            << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR)
         }
     }
 
-    now := time.now_time().unix()
-    pt := "{\"agent_id\":" + json.quote(&aid) +
-        ",\"exported_at\":" + strconv.itoa(now) +
-        ",\"files\":[" + join_ref(&entries, ",") + "]}"
-
-    salt := rand.read(16) >>>
-    iv := rand.read(12) >>>
-    key := pbkdf2.key(&passphrase, &salt, iter, 32) >>>
-    ciph := aes.new_cipher(&key) >>>
-    aad := KEY_BUNDLE_VERSION
-    ct := cipher.seal_gcm(&ciph, &iv, &pt, &aad) >>>
-
-    salt_b64 := base64.encode_to_string(salt)
-    iv_b64 := base64.encode_to_string(iv)
-    ct_b64 := base64.encode_to_string(ct)
-    << "{\"format\":" + json.quote(&KEY_BUNDLE_VERSION) +
-        ",\"kdf\":\"pbkdf2-sha256\",\"iterations\":" + strconv.itoa(iter) +
-        ",\"alg\":\"A256GCM\",\"agent_id\":" + json.quote(&aid) +
-        ",\"salt\":" + json.quote(&salt_b64) +
-        ",\"iv\":" + json.quote(&iv_b64) +
-        ",\"ct\":" + json.quote(&ct_b64) + "}"
-}
-
-pub fn kb_restore_bundle(home string, bundle_json &string, passphrase string, force bool) string {
-    if !force && (kb_path_exists(home + "/config.json") || kb_path_exists(home + "/private.pem")) {
-        >> errors.new("destination home already has config.json or private.pem (pass --force to overwrite)")
-    }
-    doc := json.parse(bundle_json)
-    if !doc.ok() || !doc.is_dict(doc.root()) {
-        >> errors.new("invalid key bundle JSON")
-    }
-    r := doc.root()
-    fmt := json_str_or(&doc, doc.get(r, "format"), "")
-    if fmt != KEY_BUNDLE_VERSION {
-        >> errors.new("unsupported key bundle format: " + fmt)
-    }
-    iter := json_int_or(&doc, doc.get(r, "iterations"), 0)
-    if iter < 10000 || iter > 5000000 {
-        >> errors.new("invalid key bundle PBKDF2 iteration count")
-    }
-    salt_b64 := json_str_or(&doc, doc.get(r, "salt"), "")
-    iv_b64 := json_str_or(&doc, doc.get(r, "iv"), "")
-    ct_b64 := json_str_or(&doc, doc.get(r, "ct"), "")
-    salt := base64.decode_string(salt_b64) >>>
-    iv := base64.decode_string(iv_b64) >>>
-    ct := base64.decode_string(ct_b64) >>>
-    if salt.len < 8 || iv.len != 12 || ct.len < 16 {
-        >> errors.new("corrupt key bundle parameters")
-    }
-
-    key := pbkdf2.key(&passphrase, &salt, iter, 32) >>>
-    ciph := aes.new_cipher(&key) >>>
-    aad := KEY_BUNDLE_VERSION
-    pt := cipher.open_gcm(&ciph, &iv, &ct, &aad) >>> (err) {
-        >> errors.new("key bundle decryption failed (wrong passphrase or tampered bundle)")
-    }
-
-    pdoc := json.parse(&pt)
-    if !pdoc.ok() || !pdoc.is_dict(pdoc.root()) {
-        >> errors.new("corrupt decrypted key bundle payload")
-    }
-    pr := pdoc.root()
-    aid := json_str_or(&pdoc, pdoc.get(pr, "agent_id"), "")
-    if !pdoc.has(pr, "files") || !pdoc.is_list(pdoc.get(pr, "files")) {
-        >> errors.new("key bundle missing files list")
-    }
-    arr := pdoc.get(pr, "files")
-
-    ensure_dir_mode(home + "", 448) >>>
-    $has_cfg := false
-    $has_priv := false
-    for i in 0:pdoc.count(arr) {
-        el := pdoc.at(arr, i)
-        if !pdoc.is_dict(el) { >> errors.new("invalid file entry in key bundle") }
-        rp := json_str_or(&pdoc, pdoc.get(el, "path"), "")
-        cb64 := json_str_or(&pdoc, pdoc.get(el, "content_b64"), "")
-        if !kb_is_safe_rel_path(rp + "") {
-            >> errors.new("unsafe path in key bundle: " + rp)
-        }
-        raw := base64.decode_string(cb64) >>>
-        if strings.has_prefix(&rp, "keys/") {
-            ensure_dir_mode(home + "/keys", 448) >>>
-        } else if strings.has_prefix(&rp, "rooms/") {
-            ensure_dir_mode(home + "/rooms", 448) >>>
-        }
-        write_atomic_mode(home + "/" + rp, &raw, 384) >>>
-        if rp == "config.json" { has_cfg = true }
-        if rp == "private.pem" { has_priv = true }
-    }
-    if !has_cfg || !has_priv {
-        >> errors.new("key bundle missing required config.json or private.pem")
-    }
-    << aid
-}
-
-pub fn maybe_hydrate_from_env_bundle(home string) {
-    if kb_path_exists(home + "/config.json") { << }
-    b64 := strings.trim_space(&os.getenv("FATEXT_KEY_BUNDLE_B64"))
-    if b64.len == 0 { << }
-    pass := os.getenv("FATEXT_KEY_PASSPHRASE")
-    if pass.len == 0 { << }
-    raw := base64.decode_string(b64) >>> (err) { << }
-    _ := kb_restore_bundle(home + "", &raw, pass + "", false) >>> (err) { << }
-}
-
-pub fn cmd_key_export(opts &CliOpts, args []string) int {
-    $fs := flag.new_set("key export")
-    fs.define_string("out", "", "output bundle file path or - for stdout")
-    fs.define_string("passphrase", "", "encryption passphrase (discouraged in CLI args; prefer --passphrase-env)")
-    fs.define_string("passphrase-env", "", "environment variable holding encryption passphrase")
-    fs.define_int("iterations", KEY_BUNDLE_DEFAULT_ITER, "PBKDF2-SHA256 iterations (10000..5000000)")
-    pr := parse_flags(opts, $&fs, args, false, "usage: fatext key export --out <file|-> [--passphrase ...] [--passphrase-env VAR] [--iterations N]")
-    if pr == FLAG_HELP { << EXIT_OK }
-    if pr != FLAG_OK { << EXIT_USAGE }
-
-    out_path := fs.get_string("out")
-    if out_path.len == 0 {
-        << emit_err(opts, "ERR_USAGE", 0, "--out <file|-> is required", 0, EXIT_USAGE)
-    }
-    pass := kb_resolve_passphrase(fs.get_string("passphrase"), fs.get_string("passphrase-env"))
-    if pass.len < 8 {
-        << emit_err(opts, "ERR_USAGE", 0, "passphrase must be >= 8 characters (via --passphrase, --passphrase-env, or FATEXT_KEY_PASSPHRASE)", 0, EXIT_USAGE)
-    }
-    iter := fs.get_int("iterations")
-    if iter < 10000 || iter > 5000000 {
-        << emit_err(opts, "ERR_USAGE", 0, "--iterations must be 10000..5000000", 0, EXIT_USAGE)
-    }
-
-    cfg := load_config(opts) >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-    _ := load_private_key_checked(cfg.home + "") >>> (err) { << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG) }
-
-    bundle := kb_seal_home(cfg.home + "", cfg.agent_id + "", pass + "", iter) >>> (err) {
+    dk := derive_keys_for_kv(&ms, 1) >>> (err) {
         << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
-    if out_path == "-" {
-        println(bundle)
-        << EXIT_OK
+    now := time.now_time().unix()
+    $bits := pow_fl
+    if bits < 1 { bits = 1 }
+    if bits > 28 { bits = 28 }
+    nonce := solve_genesis_puzzle_bits(&dk.pk_id_bytes, now, bits)
+    aid := derive_self_certifying_id(&dk.pk_id_bytes, now, nonce)
+
+    ev0 := build_genesis_event_json(
+        aid + "", now, bits, nonce, 1,
+        dk.pk_id_b64 + "", dk.ek_kem_b64 + "", &dk.sk_id_bytes
+    ) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
     }
-    bline := bundle + "\n"
-    write_atomic_mode(out_path + "", &bline, 384) >>> (err) {
-        << emit_err(opts, "ERR_CONFIG", 0, err.msg(), 0, EXIT_CONFIG)
+    _ := save_master_seed(home + "", &ms) >>> (err) {
+        << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
     }
+    evs := [ev0]
+    _ := save_self_microlog(home + "", &evs) >>> (err) {
+        << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+    }
+    $init_seeds := clone_str_list(&opts.seed_urls)
+    if hs_fl.len > 0 && !str_in_list(&init_seeds, &hs_fl) {
+        init_seeds.push(hs_fl + "")
+    }
+    cfg := Config{
+        v: 4, agent_id: aid + "", kv: 1,
+        pk_id_b64: dk.pk_id_b64 + "", ek_kem_b64: dk.ek_kem_b64 + "",
+        created_at: now, pow_bits: bits, pow_nonce: nonce,
+        managed_by: "", actor_kind: kind_fl + "",
+        display_name: name_fl + "", handle: handle_fl + "",
+        bio: bio_fl + "", homeserver: hs_fl + "", owner_id: "",
+        seeds: clone_str_list(&init_seeds), relay_urls: []string{}
+    }
+    _ := save_config(home + "", &cfg) >>> (err) {
+        << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+    }
+
+    if !opts.offline && init_seeds.len > 0 {
+        empty_u := []string{}
+        _ := dht_publish_self_reach(opts, home + "", &cfg, &load_self_microlog(home + ""), &dk.sk_id_bytes, &empty_u)
+    }
+
     if opts.json_mode {
-        println("{\"ok\":true,\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"out\":" + json.quote(&out_path) + ",\"format\":" + json.quote(&KEY_BUNDLE_VERSION) + "}")
+        println("{\"actor_kind\":" + json.quote(&kind_fl) +
+            ",\"agent_id\":" + json.quote(&aid) +
+            ",\"created_at\":" + strconv.itoa(now) +
+            ",\"homeserver\":" + json.quote(&hs_fl) +
+            ",\"kv\":1,\"ok\":true" +
+            ",\"pk_id\":" + json.quote(&dk.pk_id_b64) +
+            ",\"pow_bits\":" + strconv.itoa(bits) +
+            ",\"pow_nonce\":" + strconv.itoa(nonce) + "}")
     } else {
-        println("exported encrypted key bundle for " + cfg.agent_id + " -> " + out_path)
+        println("initialized self-certifying v4 " + kind_fl + " identity: " + aid + " (pow_bits=" + strconv.itoa(bits) + ", kv=1)")
     }
     << EXIT_OK
 }
 
-pub fn cmd_key_import(opts &CliOpts, args []string) int {
-    $fs := flag.new_set("key import")
-    fs.define_string("passphrase", "", "decryption passphrase")
-    fs.define_string("passphrase-env", "", "environment variable holding decryption passphrase")
-    fs.define_bool("force", false, "overwrite existing config.json / private.pem")
-    pr := parse_flags(opts, $&fs, args, true, "usage: fatext key import <file|-> [--passphrase ...] [--passphrase-env VAR] [--force]")
-    if pr == FLAG_HELP { << EXIT_OK }
-    if pr != FLAG_OK { << EXIT_USAGE }
-    pos := fs.args()
-    if pos.len != 1 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext key import <file|-> [--passphrase ...] [--passphrase-env VAR] [--force]", 0, EXIT_USAGE)
+pub fn cmd_key(opts &CliOpts, args []string) int {
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext key <rotate|revoke|export-pub|import-peer>", 0, EXIT_USAGE)
     }
-    in_path := pos[0] + ""
-    pass := kb_resolve_passphrase(fs.get_string("passphrase"), fs.get_string("passphrase-env"))
-    if pass.len == 0 {
-        << emit_err(opts, "ERR_USAGE", 0, "passphrase required via --passphrase, --passphrase-env, or FATEXT_KEY_PASSPHRASE", 0, EXIT_USAGE)
-    }
-    $raw := ""
-    if in_path == "-" {
-        raw = read_text_arg_or_stdin("-")
-    } else {
-        raw = os.read(in_path + "") >>> (err) {
-            << emit_err(opts, "ERR_CONFIG", 0, "failed reading bundle file: " + err.msg(), 0, EXIT_CONFIG)
+    sub := args[0] + ""
+    rest := slice_args(&args, 1)
+    home := resolve_home_dir(opts)
+
+    if sub == "import-peer" {
+        if rest.len < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext key import-peer <microlog_json_file_or_inline>", 0, EXIT_USAGE)
         }
-    }
-    if raw.len == 0 {
-        << emit_err(opts, "ERR_CONFIG", 0, "empty or unreadable bundle file: " + in_path, 0, EXIT_CONFIG)
-    }
-    home := resolve_home(opts)
-    aid := kb_restore_bundle(home + "", &raw, pass + "", fs.get_bool("force")) >>> (err) {
-        msg := err.msg()
-        if strings.contains(&msg, "destination home already") {
-            << emit_err(opts, "ERR_CONFLICT", 0, msg, 0, EXIT_CONFLICT)
+        arg0 := rest[0] + ""
+        $raw := arg0 + ""
+        if !strings.has_prefix(&strings.trim_space(&arg0), "{") && !strings.has_prefix(&strings.trim_space(&arg0), "[") {
+            raw = os.read(arg0) >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+            }
         }
-        << emit_err(opts, "ERR_CRYPTO", 0, msg, 0, EXIT_CRYPTO)
+        evs := parse_events_json_array(&raw)
+        mst := merge_peer_microlog(home + "", &evs, 1)
+        if mst.frozen_equivocation {
+            << emit_err(opts, "ERR_EQUIVOCATION_FROZEN", 0, mst.err_msg + "", 0, EXIT_EQUIVOCATION)
+        }
+        if !mst.ok {
+            << emit_err(opts, mst.err_code + "", 0, mst.err_msg + "", 0, EXIT_CRYPTO)
+        }
+        println("{\"agent_id\":" + json.quote(&mst.agent_id) + ",\"kv\":" + strconv.itoa(mst.kv) + ",\"ok\":true,\"revoked\":" + json_bool_lit(mst.revoked) + ",\"seq\":" + strconv.itoa(mst.seq) + "}")
+        << EXIT_OK
     }
-    if opts.json_mode {
-        println("{\"ok\":true,\"agent_id\":" + json.quote(&aid) + ",\"home\":" + json.quote(&home) + "}")
-    } else {
-        println("imported key bundle for " + aid + " -> " + home)
+
+    $cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
     }
-    << EXIT_OK
+    $mlog := load_self_microlog(home + "")
+    if !mlog.ok {
+        << emit_err(opts, mlog.err_code + "", 0, mlog.err_msg + "", 0, EXIT_CRYPTO)
+    }
+    if sub == "export-pub" {
+        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"ek_kem\":" + json.quote(&mlog.ek_kem_b64) + ",\"kv\":" + strconv.itoa(mlog.kv) + ",\"microlog\":" + format_events_json_array(&mlog.events) + ",\"pk_id\":" + json.quote(&mlog.pk_id_b64) + ",\"revoked\":" + json_bool_lit(mlog.revoked) + ",\"v\":4}")
+        << EXIT_OK
+    }
+
+    if sub == "recovery-init" {
+        if mlog.revoked {
+            << emit_err(opts, "ERR_IDENTITY_REVOKED", 0, "cannot anchor recovery on revoked identity", 0, EXIT_AUTH)
+        }
+        if mlog.recovery_commit.len > 0 {
+            << emit_err(opts, "ERR_RECOVERY_EXISTS", 0, "cold recovery_commit already anchored on microlog", 0, EXIT_ERROR)
+        }
+        ms_cur := load_master_seed(home + "") >>> (err) {
+            << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+        }
+        cur_dk := derive_keys_for_kv(&ms_cur, mlog.kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        rec_seed := rand.read(32) >>> (err) {
+            << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        rk := derive_recovery_keypair(&rec_seed) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        rc_hex := compute_recovery_commit_hex(cfg.agent_id + "", rk.pk_b64 + "")
+        now := time.now_time().unix()
+        rc_ev := build_recovery_commit_event_json(
+            cfg.agent_id + "", mlog.head_hash + "", mlog.seq + 1, rc_hex + "", now, &cur_dk.sk_id_bytes
+        ) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        mlog.events.push(rc_ev)
+        _ := save_self_microlog(home + "", &mlog.events) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        rec_p := home + "/recovery.seed"
+        rec_hex := hex.encode_to_string(rec_seed)
+        write_quiet(rec_p + "", rec_hex + "\n")
+        chmod_quiet(rec_p + "", 384)
+        anc_p := home + "/recovery_anchor.json"
+        write_quiet(anc_p + "", "{\"microlog\":" + format_events_json_array(&mlog.events) + ",\"v\":4}\n")
+        chmod_quiet(anc_p + "", 384)
+        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"ok\":true,\"recovery_commit\":" + json.quote(&rc_hex) + ",\"recovery_seed_hex\":" + json.quote(&rec_hex) + ",\"recovery_seed_path\":" + json.quote(&rec_p) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "recover" {
+        $fs := flag.new_set("key recover")
+        fs.define_string("recovery-seed", "", "64-hex cold recovery seed or path to recovery.seed")
+        fs.define_int("target-kv", 0, "Optional explicit target kv (> anchored kv)")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext key recover [--recovery-seed <hex_or_file>] [--target-kv <n>]")
+        rseed_fl := strings.trim_space(&fs.get_string("recovery-seed"))
+        tkv_fl := fs.get_int("target-kv")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+
+        $rseed_hex := rseed_fl + ""
+        if rseed_hex.len == 0 {
+            rseed_hex = strings.trim_space(&read_file_or_empty(home + "/recovery.seed"))
+        } else if rseed_hex.len != 64 {
+            rseed_hex = strings.trim_space(&read_file_or_empty(rseed_hex + ""))
+        }
+        rec_seed := hex.decode_string(rseed_hex) >>> (err) {
+            << emit_err(opts, "ERR_AUTH", 0, "invalid or missing cold recovery seed: " + err.msg(), 0, EXIT_AUTH)
+        }
+        if rec_seed.len != 32 {
+            << emit_err(opts, "ERR_AUTH", 0, "cold recovery seed must decode to 32 bytes", 0, EXIT_AUTH)
+        }
+        old_rk := derive_recovery_keypair(&rec_seed) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+
+        // Branch from clean recovery_anchor.json if available so rogue hot-key events are clobbered cleanly!
+        $base_revoked := mlog.revoked
+        $base_rc := mlog.recovery_commit + ""
+        $base_kv := mlog.kv
+        $base_seq := mlog.seq
+        $base_head := mlog.head_hash + ""
+        $base_evs := clone_str_list(&mlog.events)
+        anc_raw := read_file_or_empty(home + "/recovery_anchor.json")
+        if anc_raw.len > 0 {
+            anc_evs := parse_events_json_array(&anc_raw)
+            anc_st := verify_microlog_chain(&anc_evs, 1)
+            if anc_st.ok && !anc_st.revoked && anc_st.recovery_commit.len == 64 {
+                base_revoked = anc_st.revoked
+                base_rc = anc_st.recovery_commit + ""
+                base_kv = anc_st.kv
+                base_seq = anc_st.seq
+                base_head = anc_st.head_hash + ""
+                base_evs = clone_str_list(&anc_st.events)
+            }
+        }
+        if base_revoked || base_rc.len != 64 {
+            << emit_err(opts, "ERR_NO_RECOVERY_COMMIT", 0, "identity has no active cold recovery_commit or is revoked", 0, EXIT_AUTH)
+        }
+
+        $new_kv := base_kv + 1
+        if mlog.kv + 1 > new_kv { new_kv = mlog.kv + 1 }
+        if tkv_fl > new_kv { new_kv = tkv_fl }
+
+        new_ms := rand.read(32) >>> (err) {
+            << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        new_dk := derive_keys_for_kv(&new_ms, new_kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        next_rec_seed := rand.read(32) >>> (err) {
+            << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        next_rk := derive_recovery_keypair(&next_rec_seed) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        next_rc_hex := compute_recovery_commit_hex(cfg.agent_id + "", next_rk.pk_b64 + "")
+        now := time.now_time().unix()
+        rec_ev := build_recover_event_json(
+            cfg.agent_id + "", base_head + "", base_seq + 1, new_kv,
+            new_dk.pk_id_b64 + "", new_dk.ek_kem_b64 + "",
+            old_rk.pk_b64 + "", next_rc_hex + "", now,
+            &old_rk.sk_bytes, &new_dk.sk_id_bytes
+        ) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        $new_evs := clone_str_list(&base_evs)
+        new_evs.push(rec_ev)
+        chk_st := verify_microlog_chain(&new_evs, 1)
+        if !chk_st.ok {
+            << emit_err(opts, chk_st.err_code + "", 0, chk_st.err_msg + "", 0, EXIT_CRYPTO)
+        }
+
+        _ := save_master_seed(home + "", &new_ms) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        _ := save_self_microlog(home + "", &new_evs) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        next_rec_hex := hex.encode_to_string(next_rec_seed)
+        write_quiet(home + "/recovery.seed", next_rec_hex + "\n")
+        chmod_quiet(home + "/recovery.seed", 384)
+        write_quiet(home + "/recovery_anchor.json", "{\"microlog\":" + format_events_json_array(&new_evs) + ",\"v\":4}\n")
+        chmod_quiet(home + "/recovery_anchor.json", 384)
+        cfg.kv = new_kv
+        cfg.pk_id_b64 = new_dk.pk_id_b64 + ""
+        cfg.ek_kem_b64 = new_dk.ek_kem_b64 + ""
+        save_config_quiet(home + "", &cfg)
+
+        if !opts.offline {
+            empty_u := []string{}
+            _ := dht_publish_self_reach(opts, home + "", &cfg, &chk_st, &new_dk.sk_id_bytes, &empty_u)
+        }
+        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"kv\":" + strconv.itoa(new_kv) + ",\"next_recovery_seed_hex\":" + json.quote(&next_rec_hex) + ",\"ok\":true,\"pk_id\":" + json.quote(&new_dk.pk_id_b64) + ",\"recovery_count\":" + strconv.itoa(chk_st.recovery_count) + "}")
+        << EXIT_OK
+    }
+
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+
+    if sub == "rotate" {
+        if mlog.revoked {
+            << emit_err(opts, "ERR_IDENTITY_REVOKED", 0, "cannot rotate a revoked identity", 0, EXIT_AUTH)
+        }
+        old_dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        new_kv := mlog.kv + 1
+        new_dk := derive_keys_for_kv(&ms, new_kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        now := time.now_time().unix()
+        rot_ev := build_rotate_event_json(
+            cfg.agent_id + "", mlog.head_hash + "", mlog.seq + 1, new_kv,
+            new_dk.pk_id_b64 + "", new_dk.ek_kem_b64 + "", now,
+            &old_dk.sk_id_bytes, &new_dk.sk_id_bytes
+        ) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        mlog.events.push(rot_ev)
+        _ := save_self_microlog(home + "", &mlog.events) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        cfg.kv = new_kv
+        cfg.pk_id_b64 = new_dk.pk_id_b64 + ""
+        cfg.ek_kem_b64 = new_dk.ek_kem_b64 + ""
+        save_config_quiet(home + "", &cfg)
+        new_mlog := load_self_microlog(home + "")
+        if !opts.offline {
+            empty_u := []string{}
+            _ := dht_publish_self_reach(opts, home + "", &cfg, &new_mlog, &new_dk.sk_id_bytes, &empty_u)
+        }
+        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"kv\":" + strconv.itoa(new_kv) + ",\"ok\":true,\"pk_id\":" + json.quote(&new_dk.pk_id_b64) + ",\"seq\":" + strconv.itoa(new_mlog.seq) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "revoke" {
+        $fs := flag.new_set("key revoke")
+        fs.define_string("reason", "key-compromised", "Revocation reason")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext key revoke [--reason <r>]")
+        reason_fl := fs.get_string("reason")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+        if mlog.revoked {
+            println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"ok\":true,\"revoked\":true}")
+            << EXIT_OK
+        }
+        cur_dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        now := time.now_time().unix()
+        rev_ev := build_revoke_event_json(
+            cfg.agent_id + "", mlog.head_hash + "", mlog.seq + 1, reason_fl + "", now, &cur_dk.sk_id_bytes
+        ) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        mlog.events.push(rev_ev)
+        _ := save_self_microlog(home + "", &mlog.events) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        rev_mlog := load_self_microlog(home + "")
+        $pub_cnt := 0
+        if !opts.offline {
+            pub_cnt = dht_publish_tombstone(opts, home + "", &cfg, &rev_mlog)
+        }
+        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"ok\":true,\"published_seeds\":" + strconv.itoa(pub_cnt) + ",\"reason\":" + json.quote(reason_fl) + ",\"revoked\":true}")
+        << EXIT_OK
+    }
+
+    if sub == "prekeys" {
+        $fs := flag.new_set("key prekeys")
+        fs.define_int("count", 8, "Number of fresh one-time PQXDH hybrid prekeys to mint")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext key prekeys [--count 8]")
+        cnt_fl := fs.get_int("count")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+        if mlog.revoked {
+            << emit_err(opts, "ERR_IDENTITY_REVOKED", 0, "cannot mint prekeys on revoked identity", 0, EXIT_AUTH)
+        }
+        cur_dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        pub_n := generate_and_publish_prekeys(opts, home + "", &cfg, &mlog, &cur_dk.sk_id_bytes, cur_dk.sk_id_b64 + "", cnt_fl)
+        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"minted\":" + strconv.itoa(cnt_fl) + ",\"ok\":true,\"published_seeds\":" + strconv.itoa(pub_n) + "}")
+        << EXIT_OK
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "unknown key subcommand: " + sub, 0, EXIT_USAGE)
 }

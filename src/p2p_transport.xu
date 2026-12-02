@@ -1,7 +1,6 @@
 @main
 
 #crypto/rand
-#crypto/rsa
 #net
 #time
 
@@ -58,7 +57,7 @@ pub struct P2PTransport {
     pub relay P2PRelayHandle
     pub relay_url string
     pub relay_agent_id string
-    pub relay_priv_pem string
+    pub relay_sk_b64 string
     pub relay_pending bool
     pub relay_ready_ch chan int
     pub relay_grace_until_ns int
@@ -74,18 +73,6 @@ pub struct P2PTransport {
 
 fn tr_rand8() string {
     << rand.read(8) >>> (err) { << "" }
-}
-
-pub fn p2p_dummy_priv() rsa.PrivateKey {
-    << rsa.PrivateKey{public: rsa.PublicKey{n: big_zero(), e: 65537}, d: big_zero(), p: big_zero(), q: big_zero()}
-}
-
-pub fn p2p_encode_priv_q(priv &rsa.PrivateKey) string {
-    << encode_rsa_private_pem(priv) >>> (err) { << "" }
-}
-
-pub fn p2p_decode_priv_q(pem_str &string) rsa.PrivateKey {
-    << decode_rsa_private_pem(pem_str) >>> (err) { << p2p_dummy_priv() }
 }
 
 pub fn make_p2p_transport(session string, peer_id string, init_addr &net.UDPAddr) P2PTransport {
@@ -128,7 +115,7 @@ pub fn make_p2p_transport(session string, peer_id string, init_addr &net.UDPAddr
         relay: empty_p2p_relay_handle(),
         relay_url: "",
         relay_agent_id: "",
-        relay_priv_pem: "",
+        relay_sk_b64: "",
         relay_pending: false,
         relay_ready_ch: chan int{cap: 1},
         relay_grace_until_ns: 0,
@@ -143,7 +130,7 @@ pub fn make_p2p_transport(session string, peer_id string, init_addr &net.UDPAddr
     }
 }
 
-pub fn p2p_tr_set_ha(tr $&P2PTransport, cands &[]net.UDPAddr, relay_url string, agent_id string, priv &rsa.PrivateKey) {
+pub fn p2p_tr_set_ha(tr $&P2PTransport, cands &[]net.UDPAddr, relay_url string, agent_id string, sk_id_b64 string) {
     $cp := []net.UDPAddr{}
     for i in 0:cands.len {
         cp.push(net.UDPAddr{ip: cands[i].ip + "", port: cands[i].port, zone: cands[i].zone + ""})
@@ -152,9 +139,9 @@ pub fn p2p_tr_set_ha(tr $&P2PTransport, cands &[]net.UDPAddr, relay_url string, 
     tr.relay_url = relay_url + ""
     tr.relay_agent_id = agent_id + ""
     if relay_url.len > 0 {
-        tr.relay_priv_pem = p2p_encode_priv_q(priv)
+        tr.relay_sk_b64 = sk_id_b64 + ""
     } else {
-        tr.relay_priv_pem = ""
+        tr.relay_sk_b64 = ""
     }
 }
 
@@ -292,18 +279,14 @@ fn p2p_tr_drain_pending_relay(tr $&P2PTransport) {
 }
 
 fn p2p_tr_failover_to_relay(tr $&P2PTransport, sock $&P2PNetSock, ciph $&P2PCiphers, now int) bool {
-    if tr.relay_url.len == 0 || tr.relay_priv_pem.len == 0 { << false }
+    if tr.relay_url.len == 0 || tr.relay_sk_b64.len == 0 { << false }
     if now < tr.relay_retry_after_ns { << false }
     p2p_tr_drain_pending_relay(tr)
     if !tr.relay.active {
         if tr.relay_pending {
             << false
         }
-        priv := decode_rsa_private_pem(&tr.relay_priv_pem) >>> (err) {
-            tr.relay_retry_after_ns = now + 2000000000
-            << false
-        }
-        rh := p2p_relay_connect(tr.relay_url + "", tr.relay_agent_id + "", &priv, tr.session + "", tr.peer_id + "", 5000000000)
+        rh := p2p_relay_connect(tr.relay_url + "", tr.relay_agent_id + "", tr.relay_sk_b64 + "", tr.session + "", tr.peer_id + "", 5000000000)
         if !rh.active {
             tr.relay_retry_after_ns = now + 2000000000
             << false
@@ -949,11 +932,11 @@ pub fn p2p_punch_handshake(
     cands &[]net.UDPAddr,
     relay_url string,
     agent_id string,
-    priv &rsa.PrivateKey,
+    sk_id_b64 string,
     tr $&P2PTransport
 ) bool {
     empty := ""
-    p2p_tr_set_ha(tr, cands, relay_url + "", agent_id + "", priv)
+    p2p_tr_set_ha(tr, cands, relay_url + "", agent_id + "", sk_id_b64 + "")
     if cands.len == 0 && relay_url.len == 0 {
         p2p_log(opts, "failed", session + "", peer_id + "", "\"reason\":\"punch_timeout\"")
         << false
@@ -981,7 +964,7 @@ pub fn p2p_punch_handshake(
             $rem_tmo := punch_timeout_ns - (now_r - t_start_ns)
             if rem_tmo < 2000000000 { rem_tmo = 2000000000 }
             tr.relay_ready_ch = chan int{cap: 1}
-            tr.relay = p2p_relay_connect_async(relay_url + "", agent_id + "", tr.relay_priv_pem + "", session + "", peer_id + "", rem_tmo, tr.relay_ready_ch)
+            tr.relay = p2p_relay_connect_async(relay_url + "", agent_id + "", tr.relay_sk_b64 + "", session + "", peer_id + "", rem_tmo, tr.relay_ready_ch)
         }
         p2p_tr_drain_pending_relay(tr)
         if tr.relay.active && (last_relay_punch_ns == 0 || now_r - last_relay_punch_ns >= 200000000) {

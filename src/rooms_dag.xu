@@ -1,0 +1,340 @@
+@main
+
+#crypto/rand
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#flag
+#os
+#strconv
+#strings
+#time
+
+pub struct RoomState {
+    pub ok bool
+    pub room_id string
+    pub host_server string
+    pub admins []string
+    pub epoch int
+    pub last_commit_hash string
+    pub room_key_b64 string
+    pub member_ids []string
+    pub member_pks []string
+    pub member_eks []string
+    pub tree_eks []string
+    pub node_secrets_b64 []string
+    pub prev_node_secrets_b64 []string
+    pub head_hashes []string
+}
+
+fn room_path(home string, room_id string) string {
+    << home + "/rooms/" + room_id + ".json"
+}
+
+pub fn save_room_state(home string, rs &RoomState) int {
+    _ := ensure_home_dirs(home + "") >>>
+    body := "{\"admins\":" + format_str_array_json(&rs.admins) +
+        ",\"epoch\":" + strconv.itoa(rs.epoch) +
+        ",\"head_hashes\":" + format_str_array_json(&rs.head_hashes) +
+        ",\"host_server\":" + json.quote(&rs.host_server) +
+        ",\"last_commit_hash\":" + json.quote(&rs.last_commit_hash) +
+        ",\"member_eks\":" + format_str_array_json(&rs.member_eks) +
+        ",\"member_ids\":" + format_str_array_json(&rs.member_ids) +
+        ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
+        ",\"node_secrets\":" + format_str_array_json(&rs.node_secrets_b64) +
+        ",\"prev_node_secrets\":" + format_str_array_json(&rs.prev_node_secrets_b64) +
+        ",\"room_id\":" + json.quote(&rs.room_id) +
+        ",\"room_key\":" + json.quote(&rs.room_key_b64) +
+        ",\"tree_eks\":" + format_str_array_json(&rs.tree_eks) +
+        ",\"v\":4}\n"
+    _ := os.write(room_path(home + "", rs.room_id + ""), body) >>>
+    chmod_quiet(room_path(home + "", rs.room_id + ""), 384)
+    << 0
+}
+
+fn make_fail_room(room_id string) RoomState {
+    << RoomState{
+        ok: false, room_id: room_id + "", host_server: "", admins: []string{},
+        epoch: 0, last_commit_hash: "", room_key_b64: "",
+        member_ids: []string{}, member_pks: []string{}, member_eks: []string{},
+        tree_eks: []string{}, node_secrets_b64: []string{}, prev_node_secrets_b64: []string{}, head_hashes: []string{}
+    }
+}
+
+pub fn save_room_state_quiet(home string, rs &RoomState) {
+    _ := save_room_state(home, rs) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn load_room_state(home string, room_id string) RoomState {
+    raw := os.read(room_path(home + "", room_id + "")) >>> (err) { << make_fail_room(room_id + "") }
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << make_fail_room(room_id + "") }
+    rt := doc.root()
+    << RoomState{
+        ok: true,
+        room_id: json_str_or(&doc, doc.get(rt, "room_id"), room_id + ""),
+        host_server: json_str_or(&doc, doc.get(rt, "host_server"), ""),
+        admins: json_str_list(&doc, doc.get(rt, "admins")),
+        epoch: json_int_or(&doc, doc.get(rt, "epoch"), 1),
+        last_commit_hash: json_str_or(&doc, doc.get(rt, "last_commit_hash"), ""),
+        room_key_b64: json_str_or(&doc, doc.get(rt, "room_key"), ""),
+        member_ids: json_str_list(&doc, doc.get(rt, "member_ids")),
+        member_pks: json_str_list(&doc, doc.get(rt, "member_pks")),
+        member_eks: json_str_list(&doc, doc.get(rt, "member_eks")),
+        tree_eks: json_str_list(&doc, doc.get(rt, "tree_eks")),
+        node_secrets_b64: json_str_list(&doc, doc.get(rt, "node_secrets")),
+        prev_node_secrets_b64: json_str_list(&doc, doc.get(rt, "prev_node_secrets")),
+        head_hashes: json_str_list(&doc, doc.get(rt, "head_hashes"))
+    }
+}
+
+pub fn build_room_key_boxes_json(epoch int, room_id string, room_key32 &string, member_ids &[]string, member_eks &[]string) string {
+    rk_b64 := base64.encode_to_string(room_key32 + "")
+    $boxes := []string{}
+    ctx := "room-key:" + room_id + ":" + strconv.itoa(epoch)
+    for i in 0:member_ids.len {
+        if i >= member_eks.len || member_eks[i].len == 0 { -> }
+        env := seal_kem_envelope(member_eks[i] + "", 1, ctx + "", &rk_b64) >>> (err) { -> }
+        boxes.push("{\"env\":" + env + ",\"member_id\":" + json.quote(&member_ids[i]) + "}")
+    }
+    << "[" + strings.join(boxes, ",") + "]"
+}
+
+pub fn cmd_room(opts &CliOpts, args []string) int {
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room <create|invite|accept|update|kick|send|pull>", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    rest := slice_args(&args, 1)
+    home := resolve_home_dir(opts)
+    if !check_local_agent_scope(home + "", "room") {
+        << emit_err(opts, "ERR_SCOPE_DENIED", 403, "agent delegation lacks 'room' scope", 0, EXIT_AUTH)
+    }
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self identity invalid or revoked", 0, EXIT_AUTH)
+    }
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+
+    if sub == "create" {
+        $fs := flag.new_set("room create")
+        fs.define_string("host-server", "", "Authoritative Host Server URL serializing PQ-TreeKEM epochs")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext room create [--host-server <url>]")
+        hs_fl := strings.trim_right(&strings.trim_space(&fs.get_string("host-server")), "/")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        $host_srv := hs_fl + ""
+        if host_srv.len == 0 && opts.seed_urls.len > 0 { host_srv = opts.seed_urls[0] + "" }
+        if host_srv.len == 0 && cfg.homeserver.len > 0 { host_srv = cfg.homeserver + "" }
+        if host_srv.len == 0 && seeds.len > 0 { host_srv = seeds[0] + "" }
+
+        rk := rand.read(32) >>> (err) { << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR) }
+        rid_dig := sha3.sum256_bytes("fatext-v4-room-id\n" + cfg.agent_id + "\n" + rk)
+        rid_sub := rid_dig[0:10]
+        rid := "rm_" + crockford_encode_20(&rid_sub)[0:16]
+        admins := [cfg.agent_id + ""]
+        mids := [cfg.agent_id + ""]
+        mpks := [mlog.pk_id_b64 + ""]
+        meks := [mlog.ek_kem_b64 + ""]
+        rs := RoomState{
+            ok: true, room_id: rid + "", host_server: host_srv + "", admins: admins,
+            epoch: 1, last_commit_hash: "",
+            room_key_b64: base64.encode_to_string(rk),
+            member_ids: mids,
+            member_pks: mpks,
+            member_eks: meks,
+            tree_eks: []string{},
+            node_secrets_b64: []string{},
+            prev_node_secrets_b64: []string{},
+            head_hashes: []string{}
+        }
+        if !opts.offline && host_srv.len > 0 {
+            u_init := "{\"admins\":" + format_str_array_json(&rs.admins) +
+                ",\"creator_id\":" + json.quote(&cfg.agent_id) +
+                ",\"creator_pk\":" + json.quote(&mlog.pk_id_b64) +
+                ",\"epoch\":1,\"member_ids\":" + format_str_array_json(&rs.member_ids) +
+                ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
+                ",\"room_id\":" + json.quote(&rid) + ",\"type\":\"init\",\"v\":4}"
+            pre_i := "fatext-v4-room-init\n" + u_init
+            sig_i := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &pre_i) >>> (err) {
+                << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+            })
+            init_ev := "{\"admins\":" + format_str_array_json(&rs.admins) +
+                ",\"creator_id\":" + json.quote(&cfg.agent_id) +
+                ",\"creator_pk\":" + json.quote(&mlog.pk_id_b64) +
+                ",\"epoch\":1,\"member_ids\":" + format_str_array_json(&rs.member_ids) +
+                ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
+                ",\"room_id\":" + json.quote(&rid) +
+                ",\"sig\":" + json.quote(&sig_i) +
+                ",\"type\":\"init\",\"v\":4}"
+            ir := http_call_anon(host_srv + "", opts.timeout_sec, "POST", "/v4/rooms/" + rid, &init_ev, "")
+            if !ir.ok && ir.status == 403 {
+                << emit_err(opts, "ERR_SCOPE_DENIED", 403, "host server rejected room creation", 0, EXIT_AUTH)
+            }
+        }
+        _ := save_room_state(home + "", &rs) >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        println("{\"admins\":" + format_str_array_json(&rs.admins) + ",\"epoch\":1,\"host_server\":" + json.quote(&host_srv) + ",\"ok\":true,\"room_id\":" + json.quote(&rid) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "invite" {
+        $fs := flag.new_set("room invite")
+        fs.define_string("target-homeserver", "", "Target peer Homeserver URL for cross-server invite")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext room invite <room_id> <peer_id> [--target-homeserver <url>]")
+        ths_fl := strings.trim_right(&strings.trim_space(&fs.get_string("target-homeserver")), "/")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK || fs.narg() < 2 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room invite <room_id> <peer_id> [--target-homeserver <url>]", 0, EXIT_USAGE)
+        }
+        rid := fs.arg(0)
+        pid := fs.arg(1)
+        $rs := load_room_state(home + "", rid + "")
+        if !rs.ok { << emit_err(opts, "ERR_NOT_FOUND", 0, "room not found: " + rid, 0, EXIT_NOT_FOUND) }
+        if rs.admins.len > 0 && !str_in_list(&rs.admins, &cfg.agent_id) {
+            << emit_err(opts, "ERR_NOT_ROOM_ADMIN", 403, "only room admin can invite members", 0, EXIT_AUTH)
+        }
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        $rd := dht_resolve_peer(opts, home + "", &cfg, pid + "")
+        if !rd.ok && ths_fl.len > 0 {
+            rd = fed_resolve_peer_remote(&seeds, ths_fl + "", opts.timeout_sec, home + "", pid + "")
+        }
+        if !rd.ok { << emit_err(opts, "ERR_NOT_FOUND", 404, "cannot resolve peer ReachDescriptor: " + pid, 0, EXIT_NOT_FOUND) }
+        if rs.admins.len == 0 {
+            rs.admins.push(cfg.agent_id + "")
+        }
+        if !str_in_list(&rs.member_ids, &pid) {
+            rs.member_ids.push(pid + "")
+            rs.member_pks.push(rd.pk_id_b64 + "")
+            rs.member_eks.push(rd.ek_kem_b64 + "")
+            rs.tree_eks = []string{}
+            rs.node_secrets_b64 = []string{}
+            rs.prev_node_secrets_b64 = []string{}
+            save_room_state_quiet(home + "", &rs)
+        }
+        inv_plain := "{\"admins\":" + format_str_array_json(&rs.admins) +
+            ",\"epoch\":" + strconv.itoa(rs.epoch) +
+            ",\"host_server\":" + json.quote(&rs.host_server) +
+            ",\"last_commit_hash\":" + json.quote(&rs.last_commit_hash) +
+            ",\"member_eks\":" + format_str_array_json(&rs.member_eks) +
+            ",\"member_ids\":" + format_str_array_json(&rs.member_ids) +
+            ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
+            ",\"room_id\":" + json.quote(&rid) +
+            ",\"room_key\":" + json.quote(&rs.room_key_b64) +
+            ",\"tree_eks\":" + format_str_array_json(&rs.tree_eks) +
+            ",\"type\":\"room_invite\",\"v\":4}"
+        env := seal_kem_envelope(rd.ek_kem_b64 + "", rd.kv, "dropbox:" + pid, &inv_plain) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        $sent := 0
+        if ths_fl.len > 0 && seeds.len > 0 && ths_fl != seeds[0] {
+            fbody := "{\"envelope\":" + env +
+                ",\"target_homeserver\":" + json.quote(&ths_fl) +
+                ",\"target_id\":" + json.quote(&pid) + ",\"v\":4}"
+            mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+            fr := http_call_v4(seeds[0] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/federation/relay-dm", &fbody, "X-Microlog-B64: " + mb64 + "\r\n")
+            if fr.ok { sent += 1 }
+        }
+        if sent == 0 {
+            $dsts := clone_str_list(&seeds)
+            if ths_fl.len > 0 && !str_in_list(&dsts, &ths_fl) { dsts.push(ths_fl + "") }
+            for i in 0:rd.home_relays.len {
+                if !str_in_list(&dsts, &rd.home_relays[i]) { dsts.push(rd.home_relays[i] + "") }
+            }
+            for i in 0:dsts.len {
+                r := http_call_v4(dsts[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + pid, &env, "")
+                if r.ok { sent += 1 }
+            }
+        }
+        if !opts.offline {
+            $hs_t := rs.host_server + ""
+            if hs_t.len == 0 && seeds.len > 0 { hs_t = seeds[0] + "" }
+            if hs_t.len > 0 {
+                u_sync := "{\"actor_id\":" + json.quote(&cfg.agent_id) +
+                    ",\"actor_pk\":" + json.quote(&mlog.pk_id_b64) +
+                    ",\"admins\":" + format_str_array_json(&rs.admins) +
+                    ",\"epoch\":" + strconv.itoa(rs.epoch) +
+                    ",\"member_ids\":" + format_str_array_json(&rs.member_ids) +
+                    ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
+                    ",\"room_id\":" + json.quote(&rid) + ",\"type\":\"admin_sync\",\"v\":4}"
+                pre_s := "fatext-v4-room-admin-sync\n" + u_sync
+                sig_s := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &pre_s) >>> (err) {
+                    << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+                })
+                sync_ev := "{\"actor_id\":" + json.quote(&cfg.agent_id) +
+                    ",\"actor_pk\":" + json.quote(&mlog.pk_id_b64) +
+                    ",\"admins\":" + format_str_array_json(&rs.admins) +
+                    ",\"epoch\":" + strconv.itoa(rs.epoch) +
+                    ",\"member_ids\":" + format_str_array_json(&rs.member_ids) +
+                    ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
+                    ",\"room_id\":" + json.quote(&rid) +
+                    ",\"sig\":" + json.quote(&sig_s) +
+                    ",\"type\":\"admin_sync\",\"v\":4}"
+                _ := http_call_anon(hs_t + "", opts.timeout_sec, "POST", "/v4/rooms/" + rid, &sync_ev, "")
+            }
+        }
+        println("{\"delivered_seeds\":" + strconv.itoa(sent) + ",\"epoch\":" + strconv.itoa(rs.epoch) + ",\"host_server\":" + json.quote(&rs.host_server) + ",\"ok\":true,\"peer_id\":" + json.quote(&pid) + ",\"room_id\":" + json.quote(&rid) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "accept" {
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        empty := ""
+        $accepted := 0
+        $last_rid := ""
+        for i in 0:seeds.len {
+            r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "GET", "/v4/dropbox/" + cfg.agent_id, &empty, "")
+            if !r.ok { -> }
+            doc := json.parse(&r.body)
+            if !doc.ok() || !doc.has(doc.root(), "items") { -> }
+            arr := doc.get(doc.root(), "items")
+            for k in 0:doc.count(arr) {
+                it := doc.at(arr, k)
+                env_s := json_stringify_node(&doc, doc.get(it, "envelope"))
+                pt := open_kem_envelope(&dk.dk_kem, 0, "dropbox:" + cfg.agent_id, &env_s) >>> (err) { -> }
+                pd := json.parse(&pt)
+                if pd.ok() && json_str_or(&pd, pd.get(pd.root(), "type"), "") == "room_invite" {
+                    prt := pd.root()
+                    rid := json_str_or(&pd, pd.get(prt, "room_id"), "")
+                    rs := RoomState{
+                        ok: true, room_id: rid + "",
+                        host_server: json_str_or(&pd, pd.get(prt, "host_server"), ""),
+                        admins: json_str_list(&pd, pd.get(prt, "admins")),
+                        epoch: json_int_or(&pd, pd.get(prt, "epoch"), 1),
+                        last_commit_hash: json_str_or(&pd, pd.get(prt, "last_commit_hash"), ""),
+                        room_key_b64: json_str_or(&pd, pd.get(prt, "room_key"), ""),
+                        member_ids: json_str_list(&pd, pd.get(prt, "member_ids")),
+                        member_pks: json_str_list(&pd, pd.get(prt, "member_pks")),
+                        member_eks: json_str_list(&pd, pd.get(prt, "member_eks")),
+                        tree_eks: json_str_list(&pd, pd.get(prt, "tree_eks")),
+                        node_secrets_b64: []string{},
+                        prev_node_secrets_b64: []string{},
+                        head_hashes: []string{}
+                    }
+                    save_room_state_quiet(home + "", &rs)
+                    accepted += 1
+                    last_rid = rid + ""
+                }
+            }
+        }
+        println("{\"accepted\":" + strconv.itoa(accepted) + ",\"ok\":true,\"room_id\":" + json.quote(&last_rid) + "}")
+        << EXIT_OK
+    }
+
+    << cmd_room_msg_ops(opts, sub + "", rest, home + "", &cfg, &mlog, &dk, &ms)
+}

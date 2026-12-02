@@ -1,0 +1,423 @@
+@main
+
+#crypto/kem
+#crypto/rand
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#flag
+#net
+#strconv
+#strings
+#time
+
+fn p2p_default_relay_ws(seeds &[]string, relay_override string) string {
+    ov := strings.trim_space(&relay_override)
+    if ov.len > 0 { << ov }
+    for i in 0:seeds.len {
+        w := p2p_relay_url_from_api(seeds[i] + "")
+        if w.len > 0 { << w }
+    }
+    << ""
+}
+
+fn p2p_exchange_mux_msg(
+    sock $&P2PNetSock,
+    ciph $&P2PCiphers,
+    tr $&P2PTransport,
+    tx_msg string,
+    is_initiator bool,
+    timeout_sec int
+) string {
+    $mp := make_mux_parser()
+    if is_initiator {
+        fr := mux_encode(MUX_MSG, 1, &tx_msg)
+        p2p_tr_enqueue(tr, &fr)
+    }
+    $got_msg := ""
+    $replied := is_initiator
+    $sent_fin := false
+    $tmo := timeout_sec
+    if tmo < 3 { tmo = 10 }
+    deadline := time.now() + tmo * 1000000000
+
+    while time.now() < deadline && !tr.failed {
+        if !p2p_tr_flush_tx(tr, sock, ciph) { <- }
+        p2p_tr_poll(tr, sock, ciph, 15000000, 16)
+        chunk := p2p_tr_take_rx(tr)
+        if chunk.len > 0 {
+            frames := mux_parser_feed($&mp, &chunk)
+            for i in 0:frames.len {
+                if frames[i].ftype == MUX_MSG && got_msg.len == 0 {
+                    got_msg = frames[i].payload + ""
+                    if !replied {
+                        replied = true
+                        rfr := mux_encode(MUX_MSG, 1, &tx_msg)
+                        p2p_tr_enqueue(tr, &rfr)
+                    }
+                }
+            }
+        }
+        if got_msg.len > 0 && replied && p2p_tr_tx_pending(tr) == 0 && !sent_fin {
+            sent_fin = true
+            p2p_tr_send_fin(tr, sock, ciph)
+        }
+        if sent_fin && tr.remote_fin {
+            _ := p2p_tr_flush_tx(tr, sock, ciph)
+            <-
+        }
+    }
+    << got_msg
+}
+
+struct QadProbe {
+    ip string
+    rtt_ms int
+}
+
+fn p2p_discover_qad_ip_and_rtt(seeds &[]string, timeout_sec int) QadProbe {
+    empty := ""
+    for i in 0:seeds.len {
+        t0 := time.now()
+        r := http_call_anon(seeds[i] + "", timeout_sec, "GET", "/v4/status", &empty, "")
+        rtt_ms := (time.now() - t0) / 1000000
+        if !r.ok { -> }
+        doc := json.parse(&r.body)
+        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
+        obs := strings.trim_space(&json_str_or(&doc, doc.get(doc.root(), "observed_addr"), ""))
+        if obs.len == 0 { << QadProbe{ip: "", rtt_ms: rtt_ms} }
+        $ip_part := obs + ""
+        if strings.has_prefix(&obs, "[") {
+            rb := strings.index_of(&obs, "]")
+            if rb > 1 { ip_part = obs[1:rb] }
+        } else {
+            col := strings.last_index(&obs, ":")
+            if col > 0 { ip_part = obs[0:col] }
+        }
+        << QadProbe{ip: ip_part, rtt_ms: rtt_ms}
+    }
+    << QadProbe{ip: "", rtt_ms: 0}
+}
+
+pub fn cmd_p2p(opts &CliOpts, args []string) int {
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext p2p <dial|accept> <peer_id> [flags]", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    rest := slice_args(&args, 1)
+
+    $fs := flag.new_set("p2p " + sub)
+    fs.define_string("msg", "ping-v5", "Payload message to transmit over fatext-p2p-v5 mux stream")
+    fs.define_string("relay", "", "Explicit WebSocket relay URL override (/v4/relay)")
+    fs.define_bool("relay-only", false, "Force zero-plaintext WebSocket relay transport")
+    fs.define_string("session", "", "Optional explicit session ID")
+    rc := parse_flags(opts, $&fs, rest, true, "usage: fatext p2p <dial|accept> <peer_id> [--msg <txt>] [--relay-only]")
+    msg_fl := fs.get_string("msg")
+    relay_fl := fs.get_string("relay")
+    relay_only_fl := fs.get_bool("relay-only")
+    sess_fl := fs.get_string("session")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
+    if fs.narg() < 1 {
+        << emit_err(opts, "ERR_USAGE", 0, "missing <peer_id>", 0, EXIT_USAGE)
+    }
+    peer_id := fs.arg(0)
+
+    home := resolve_home_dir(opts)
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self identity invalid or revoked", 0, EXIT_AUTH)
+    }
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+
+    rd := dht_resolve_peer(opts, home + "", &cfg, peer_id + "")
+    pst := load_peer_state(home + "", peer_id + "")
+    if pst.frozen_equivocation {
+        << emit_err(opts, "ERR_EQUIVOCATION_FROZEN", 0, pst.err_msg + "", 0, EXIT_EQUIVOCATION)
+    }
+    if pst.revoked {
+        << emit_err(opts, "ERR_IDENTITY_REVOKED", 0, "peer identity revoked", 0, EXIT_AUTH)
+    }
+    $peer_ek := rd.ek_kem_b64 + ""
+    $peer_kv := rd.kv
+    if !rd.ok {
+        if !pst.ok {
+            << emit_err(opts, "ERR_NOT_FOUND", 404, "peer not found in DHT: " + peer_id, 0, EXIT_NOT_FOUND)
+        }
+        peer_ek = pst.ek_kem_b64 + ""
+        peer_kv = pst.kv
+    }
+
+    seeds := resolve_seed_urls(opts, &cfg, home + "")
+    relay_ws := p2p_default_relay_ws(&seeds, relay_fl + "")
+    mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+    xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+
+    $sock := p2p_open_net_sock() >>> (err) {
+        << emit_err(opts, "ERR_NETWORK", 0, err.msg(), 0, EXIT_NETWORK)
+    }
+    lport4 := p2p_sock_local_port4(&sock)
+    lport6 := p2p_sock_local_port6(&sock)
+    $my_cands_jcs := "[]"
+    qad := p2p_discover_qad_ip_and_rtt(&seeds, opts.timeout_sec)
+    qad_ip := qad.ip + ""
+    seed_rtt_ms := qad.rtt_ms
+    if !relay_only_fl {
+        my_cands_jcs = build_candidates_json_dual(lport4, lport6, qad_ip + "", true)
+    }
+
+    if sub == "dial" {
+        $sid := sess_fl + ""
+        if sid.len == 0 {
+            sb := rand.read(12) >>> (err) {
+                p2p_close_net_sock($&sock)
+                << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+            }
+            sid = "s_" + hex.encode_to_string(sb)
+        }
+        dk_eph := kem.generate_key() >>> (err) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        ek_eph_b64 := base64.encode_to_string(dk_eph.encapsulation_key().bytes())
+        now_s := strconv.itoa(time.now_time().unix())
+        t_offer := "fatext-p2p-v5-offer\n" + sid + "\n" + cfg.agent_id + "\n" + peer_id + "\n" + ek_eph_b64 + "\n" + my_cands_jcs + "\n" + now_s
+        sig_offer := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &t_offer) >>> (err) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        offer_plain := "{\"candidates\":" + my_cands_jcs +
+            ",\"ek_eph\":" + json.quote(&ek_eph_b64) +
+            ",\"from\":" + json.quote(&cfg.agent_id) +
+            ",\"microlog\":" + format_events_json_array(&mlog.events) +
+            ",\"relay_ws\":" + json.quote(&relay_ws) +
+            ",\"sid\":" + json.quote(&sid) +
+            ",\"sig\":" + json.quote(&sig_offer) +
+            ",\"to\":" + json.quote(&peer_id) +
+            ",\"ts\":" + now_s +
+            ",\"type\":\"p2p_offer\",\"v\":5}"
+        offer_env := seal_kem_envelope(peer_ek, peer_kv, "dropbox:" + peer_id, &offer_plain) >>> (err) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        for si in 0:seeds.len {
+            _ := http_call_v4(seeds[si] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + peer_id, &offer_env, xhdr + "")
+        }
+
+        // Poll Drop-Box for p2p_answer matching sid
+        t_offer_hex := hex.encode_to_string(sha3.sum256_bytes(t_offer + ""))
+        deadline := time.now() + opts.timeout_sec * 1000000000
+        $got_ans := false
+        $t_answer := ""
+        $ss_eph := ""
+        $peer_cands := []net.UDPAddr{}
+        $use_relay := relay_ws + ""
+        empty := ""
+        while time.now() < deadline && !got_ans {
+            for si in 0:seeds.len {
+                r := http_call_v4(seeds[si] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "GET", "/v4/dropbox/" + cfg.agent_id, &empty, xhdr + "")
+                if !r.ok { -> }
+                doc := json.parse(&r.body)
+                if !doc.ok() || !doc.has(doc.root(), "items") { -> }
+                arr := doc.get(doc.root(), "items")
+                for k in 0:doc.count(arr) {
+                    it := doc.at(arr, k)
+                    eid := json_str_or(&doc, doc.get(it, "id"), "")
+                    env_s := json_stringify_node(&doc, doc.get(it, "envelope"))
+                    pt := open_kem_envelope(&dk.dk_kem, 0, "dropbox:" + cfg.agent_id, &env_s) >>> (err) { -> }
+                    pd := json.parse(&pt)
+                    if !pd.ok() || json_str_or(&pd, pd.get(pd.root(), "type"), "") != "p2p_answer" { -> }
+                    prt := pd.root()
+                    if json_str_or(&pd, pd.get(prt, "sid"), "") != sid { -> }
+                    evs := parse_events_json_array(&pt)
+                    mst := merge_peer_microlog(home + "", &evs, 1)
+                    if !mst.ok || mst.revoked || mst.frozen_equivocation || mst.agent_id != peer_id { -> }
+                    kct_b64 := json_str_or(&pd, pd.get(prt, "kem_ct_eph"), "")
+                    cands_n := pd.get(prt, "candidates")
+                    cands_s := json_stringify_node(&pd, cands_n)
+                    ans_ts := strconv.itoa(json_int_or(&pd, pd.get(prt, "ts"), 0))
+                    ans_sig := json_str_or(&pd, pd.get(prt, "sig"), "")
+                    cand_ta := "fatext-p2p-v5-answer\n" + sid + "\n" + t_offer_hex + "\n" + kct_b64 + "\n" + cands_s + "\n" + ans_ts
+                    pk_r := base64.decode_string(mst.pk_id_b64 + "") >>> (err) { -> }
+                    sg_r := base64.decode_string(ans_sig) >>> (err) { -> }
+                    if !schnorr_verify_bytes(&pk_r, &cand_ta, &sg_r) { -> }
+                    kct_raw := base64.decode_string(kct_b64) >>> (err) { -> }
+                    ss_eph = dk_eph.decapsulate(&kct_raw) >>> (err) { -> }
+                    t_answer = cand_ta
+                    if !relay_only_fl {
+                        peer_cands = extract_candidate_addrs(&pd, cands_n)
+                    }
+                    prw := json_str_or(&pd, pd.get(prt, "relay_ws"), "")
+                    if use_relay.len == 0 && prw.len > 0 { use_relay = prw }
+                    ack_b := "{\"id\":" + json.quote(&eid) + "}"
+                    _ := http_call_v4(seeds[si] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + cfg.agent_id + "/ack", &ack_b, xhdr + "")
+                    got_ans = true
+                    <-
+                }
+                if got_ans { <- }
+            }
+            if !got_ans { time.sleep(100000000) }
+        }
+        if !got_ans {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_TIMEOUT", 504, "timed out waiting for p2p_answer", 0, EXIT_NETWORK)
+        }
+
+        th := sha3.sum256_bytes(t_offer + "\n" + t_answer)
+        kdf_in := "fatext-p2p-v5-kdf\n" + ss_eph + th
+        okm64 := sha3.shake_sum256(&kdf_in, 64)
+        k_i2r := okm64[0:32]
+        k_r2i := okm64[32:64]
+        $ciph := make_p2p_ciphers(&k_i2r, &k_r2i) >>> (err) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        $tr := make_p2p_transport(sid + "", peer_id + "", &net.UDPAddr{ip: "", port: 0, zone: ""})
+        if !relay_only_fl && seed_rtt_ms > 2 && seed_rtt_ms < 2000 {
+            time.sleep((seed_rtt_ms / 2) * 1000000)
+        }
+        if !p2p_punch_handshake(opts, $&sock, $&ciph, sid + "", peer_id + "", &peer_cands, use_relay + "", cfg.agent_id + "", dk.sk_id_b64 + "", $&tr) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_P2P_HANDSHAKE", 0, "p2p transport punch/relay handshake failed", 0, EXIT_NETWORK)
+        }
+        rx_msg := p2p_exchange_mux_msg($&sock, $&ciph, $&tr, msg_fl + "", true, opts.timeout_sec)
+        apath := tr.active_path + ""
+        p2p_tr_close($&tr)
+        p2p_close_net_sock($&sock)
+        println("{\"active_path\":" + json.quote(&apath) + ",\"observed_ip\":" + json.quote(&qad_ip) + ",\"ok\":true,\"peer\":" + json.quote(&peer_id) + ",\"pqc_kem\":\"X25519-MLKEM768\",\"proto\":\"fatext-p2p-v5\",\"rx_msg\":" + json.quote(&rx_msg) + ",\"session\":" + json.quote(&sid) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "accept" {
+        deadline := time.now() + opts.timeout_sec * 1000000000
+        $got_off := false
+        $sid := ""
+        $t_offer := ""
+        $ek_eph_b64 := ""
+        $peer_cands := []net.UDPAddr{}
+        $use_relay := relay_ws + ""
+        empty := ""
+        while time.now() < deadline && !got_off {
+            for si in 0:seeds.len {
+                r := http_call_v4(seeds[si] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "GET", "/v4/dropbox/" + cfg.agent_id, &empty, xhdr + "")
+                if !r.ok { -> }
+                doc := json.parse(&r.body)
+                if !doc.ok() || !doc.has(doc.root(), "items") { -> }
+                arr := doc.get(doc.root(), "items")
+                for k in 0:doc.count(arr) {
+                    it := doc.at(arr, k)
+                    eid := json_str_or(&doc, doc.get(it, "id"), "")
+                    env_s := json_stringify_node(&doc, doc.get(it, "envelope"))
+                    pt := open_kem_envelope(&dk.dk_kem, 0, "dropbox:" + cfg.agent_id, &env_s) >>> (err) { -> }
+                    pd := json.parse(&pt)
+                    if !pd.ok() || json_str_or(&pd, pd.get(pd.root(), "type"), "") != "p2p_offer" { -> }
+                    prt := pd.root()
+                    if json_str_or(&pd, pd.get(prt, "from"), "") != peer_id { -> }
+                    cand_sid := json_str_or(&pd, pd.get(prt, "sid"), "")
+                    if sess_fl.len > 0 && cand_sid != sess_fl { -> }
+                    evs := parse_events_json_array(&pt)
+                    mst := merge_peer_microlog(home + "", &evs, 1)
+                    if !mst.ok || mst.revoked || mst.frozen_equivocation || mst.agent_id != peer_id { -> }
+                    ek_b := json_str_or(&pd, pd.get(prt, "ek_eph"), "")
+                    cands_n := pd.get(prt, "candidates")
+                    cands_s := json_stringify_node(&pd, cands_n)
+                    off_ts := strconv.itoa(json_int_or(&pd, pd.get(prt, "ts"), 0))
+                    off_sig := json_str_or(&pd, pd.get(prt, "sig"), "")
+                    cand_to := "fatext-p2p-v5-offer\n" + cand_sid + "\n" + peer_id + "\n" + cfg.agent_id + "\n" + ek_b + "\n" + cands_s + "\n" + off_ts
+                    pk_r := base64.decode_string(mst.pk_id_b64 + "") >>> (err) { -> }
+                    sg_r := base64.decode_string(off_sig) >>> (err) { -> }
+                    if !schnorr_verify_bytes(&pk_r, &cand_to, &sg_r) { -> }
+                    sid = cand_sid
+                    t_offer = cand_to
+                    ek_eph_b64 = ek_b
+                    if !relay_only_fl {
+                        peer_cands = extract_candidate_addrs(&pd, cands_n)
+                    }
+                    prw := json_str_or(&pd, pd.get(prt, "relay_ws"), "")
+                    if use_relay.len == 0 && prw.len > 0 { use_relay = prw }
+                    ack_b := "{\"id\":" + json.quote(&eid) + "}"
+                    _ := http_call_v4(seeds[si] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + cfg.agent_id + "/ack", &ack_b, xhdr + "")
+                    got_off = true
+                    <-
+                }
+                if got_off { <- }
+            }
+            if !got_off { time.sleep(100000000) }
+        }
+        if !got_off {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_TIMEOUT", 504, "timed out waiting for p2p_offer", 0, EXIT_NETWORK)
+        }
+
+        ek_eph_raw := base64.decode_string(ek_eph_b64) >>> (err) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        ek_eph := kem.new_encapsulation_key(&ek_eph_raw) >>> (err) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        enc := ek_eph.encapsulate() >>> (err) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        kct_b64 := base64.encode_to_string(enc.ciphertext)
+        t_offer_hex := hex.encode_to_string(sha3.sum256_bytes(t_offer + ""))
+        now_s := strconv.itoa(time.now_time().unix())
+        t_answer := "fatext-p2p-v5-answer\n" + sid + "\n" + t_offer_hex + "\n" + kct_b64 + "\n" + my_cands_jcs + "\n" + now_s
+        sig_ans := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &t_answer) >>> (err) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        ans_plain := "{\"candidates\":" + my_cands_jcs +
+            ",\"from\":" + json.quote(&cfg.agent_id) +
+            ",\"kem_ct_eph\":" + json.quote(&kct_b64) +
+            ",\"microlog\":" + format_events_json_array(&mlog.events) +
+            ",\"relay_ws\":" + json.quote(&use_relay) +
+            ",\"sid\":" + json.quote(&sid) +
+            ",\"sig\":" + json.quote(&sig_ans) +
+            ",\"to\":" + json.quote(&peer_id) +
+            ",\"ts\":" + now_s +
+            ",\"type\":\"p2p_answer\",\"v\":5}"
+        ans_env := seal_kem_envelope(peer_ek, peer_kv, "dropbox:" + peer_id, &ans_plain) >>> (err) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        for si in 0:seeds.len {
+            _ := http_call_v4(seeds[si] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + peer_id, &ans_env, xhdr + "")
+        }
+
+        th := sha3.sum256_bytes(t_offer + "\n" + t_answer)
+        kdf_in := "fatext-p2p-v5-kdf\n" + enc.shared_key + th
+        okm64 := sha3.shake_sum256(&kdf_in, 64)
+        k_i2r := okm64[0:32]
+        k_r2i := okm64[32:64]
+        $ciph := make_p2p_ciphers(&k_r2i, &k_i2r) >>> (err) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        $tr := make_p2p_transport(sid + "", peer_id + "", &net.UDPAddr{ip: "", port: 0, zone: ""})
+        if !p2p_punch_handshake(opts, $&sock, $&ciph, sid + "", peer_id + "", &peer_cands, use_relay + "", cfg.agent_id + "", dk.sk_id_b64 + "", $&tr) {
+            p2p_close_net_sock($&sock)
+            << emit_err(opts, "ERR_P2P_HANDSHAKE", 0, "p2p transport punch/relay handshake failed", 0, EXIT_NETWORK)
+        }
+        rx_msg := p2p_exchange_mux_msg($&sock, $&ciph, $&tr, msg_fl + "", false, opts.timeout_sec)
+        apath := tr.active_path + ""
+        p2p_tr_close($&tr)
+        p2p_close_net_sock($&sock)
+        println("{\"active_path\":" + json.quote(&apath) + ",\"ok\":true,\"peer\":" + json.quote(&peer_id) + ",\"pqc_kem\":\"X25519-MLKEM768\",\"proto\":\"fatext-p2p-v5\",\"rx_msg\":" + json.quote(&rx_msg) + ",\"session\":" + json.quote(&sid) + "}")
+        << EXIT_OK
+    }
+
+    p2p_close_net_sock($&sock)
+    << emit_err(opts, "ERR_USAGE", 0, "unknown p2p subcommand: " + sub, 0, EXIT_USAGE)
+}

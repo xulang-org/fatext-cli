@@ -1,0 +1,333 @@
+@main
+
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#flag
+#net/url
+#os
+#strconv
+#strings
+#time
+
+pub struct SendDmResult {
+    pub rc int
+    pub json string
+}
+
+pub fn build_blind_quota_headers(
+    seed_url string,
+    timeout_sec int,
+    home string,
+    sk_id_b64 string,
+    self_pk_b64 string,
+    self_mlog_events &[]string,
+    relay_id string,
+    window_sec int,
+    slot_override int,
+    ring_csv string,
+    body &string
+) string {
+    $ring_pks := []string{}
+    s_list := [seed_url + ""]
+    if ring_csv.len > 0 {
+        admit_self_to_seed_ring_pools(&s_list, timeout_sec, self_mlog_events)
+        $parts := strings.split(&ring_csv, ",")
+        parts.push(self_pk_b64 + "")
+        ring_pks = sort_unique_pks_b64(&parts)
+    } else {
+        ring_pks = sample_seed_canonical_ring_b64(&s_list, timeout_sec, home + "", self_pk_b64 + "", self_mlog_events, 16)
+    }
+    if ring_pks.len < 2 { << "" }
+    $w := window_sec
+    if w <= 0 { w = 600 }
+    $slot := time.now_time().unix() / w
+    if slot_override >= 0 { slot = slot_override }
+    sc := "fatext-relay-quota-v4\n" + relay_id + "\n" + strconv.itoa(slot)
+    body_h := hex.encode_to_string(sha3.sum256_bytes(body + ""))
+    ls := ring_sign_lsag_b64(sk_id_b64 + "", &ring_pks, sc + "", &body_h) >>> (err) { << "" }
+    << "X-Ring-Sig: " + ls.sig_b64 + "\r\n" +
+        "X-Ring-Pks: " + join_ref(&ring_pks, ",") + "\r\n" +
+        "X-Ring-Slot: " + strconv.itoa(slot) + "\r\n"
+}
+
+pub fn fed_resolve_peer_remote(
+    sender_seeds &[]string,
+    target_hs string,
+    timeout_sec int,
+    home string,
+    pid string
+) ReachDescriptor {
+    ths := strings.trim_right(&strings.trim_space(&target_hs), "/")
+    empty := ""
+    if sender_seeds.len > 0 && ths.len > 0 {
+        r := http_call_anon(sender_seeds[0] + "", timeout_sec, "GET", "/v4/federation/resolve/" + url.query_escape(&pid) + "?homeserver=" + url.query_escape(&ths), &empty, "")
+        if r.ok {
+            doc := json.parse(&r.body)
+            if doc.ok() && doc.has(doc.root(), "reach") && !doc.is_null(doc.get(doc.root(), "reach")) {
+                rs := json_stringify_node(&doc, doc.get(doc.root(), "reach"))
+                cand := verify_reach_descriptor(&rs, 1)
+                if cand.ok && cand.agent_id == pid {
+                    mst := merge_peer_microlog(home + "", &cand.microlog, 1)
+                    if mst.ok && !mst.revoked && !mst.frozen_equivocation {
+                        << cand
+                    }
+                }
+            }
+        }
+    }
+    if ths.len > 0 {
+        dr := http_call_anon(ths + "", timeout_sec, "GET", "/v4/dht/get?key=" + dht_reach_key_hex(pid + ""), &empty, "")
+        if dr.ok {
+            dd := json.parse(&dr.body)
+            if dd.ok() && dd.has(dd.root(), "record") {
+                rs := json_stringify_node(&dd, dd.get(dd.root(), "record"))
+                cand := verify_reach_descriptor(&rs, 1)
+                if cand.ok && cand.agent_id == pid {
+                    mst := merge_peer_microlog(home + "", &cand.microlog, 1)
+                    if mst.ok && !mst.revoked && !mst.frozen_equivocation {
+                        << cand
+                    }
+                }
+            }
+        }
+    }
+    << ReachDescriptor{
+        ok: false, agent_id: pid + "", kv: 0, pk_id_b64: "", ek_kem_b64: "",
+        udp_endpoints: []string{}, home_relays: []string{},
+        issued_at: 0, expires_at: 0, microlog: []string{}, raw_json: ""
+    }
+}
+
+pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
+    $fs := flag.new_set("send")
+    fs.define_string("text", "", "Plaintext DM message")
+    fs.define_bool("blind-quota", false, "Authenticate to relay using Scoped bLSAG blind ring quota")
+    fs.define_bool("blind-mailbox", false, "Deliver to recipient ristretto255-blinded daily mailbox (mbx_)")
+    fs.define_string("onion-via", "", "Entry Seed HTTP URL for 2-hop X25519+ML-KEM-768 onion forwarding")
+    fs.define_string("target-homeserver", "", "Target recipient Homeserver URL for cross-server S2S delivery")
+    fs.define_bool("via-homeserver", false, "Relay DM envelope through sender Homeserver S2S /v4/federation/relay-dm")
+    fs.define_string("relay-id", "", "Target seed relay_id for blind quota scope")
+    fs.define_int("slot", -1, "Optional time window slot override for blind quota")
+    fs.define_string("ring", "", "Optional decoy ring pk_id CSV")
+    rc := fs.parse(args) >>> (err) {
+        << SendDmResult{rc: EXIT_USAGE, json: format_err_json("ERR_USAGE", 0, err.msg(), 0)}
+    }
+    txt_fl := fs.get_string("text")
+    blind_fl := fs.get_bool("blind-quota")
+    bmbx_fl := fs.get_bool("blind-mailbox")
+    onion_fl := strings.trim_right(&strings.trim_space(&fs.get_string("onion-via")), "/")
+    target_hs_fl := strings.trim_right(&strings.trim_space(&fs.get_string("target-homeserver")), "/")
+    via_hs_fl := fs.get_bool("via-homeserver")
+    relay_id_fl := fs.get_string("relay-id")
+    slot_fl := fs.get_int("slot")
+    ring_fl := fs.get_string("ring")
+    if rc == 1 { << SendDmResult{rc: EXIT_OK, json: "{\"ok\":true}"} }
+    if fs.narg() < 1 {
+        << SendDmResult{rc: EXIT_USAGE, json: format_err_json("ERR_USAGE", 0, "missing <peer_id>", 0)}
+    }
+    pid := fs.arg(0)
+    txt := txt_fl + ""
+    if txt.len == 0 {
+        << SendDmResult{rc: EXIT_USAGE, json: format_err_json("ERR_USAGE", 0, "--text cannot be empty", 0)}
+    }
+
+    home := resolve_home_dir(opts)
+    if !check_local_agent_scope(home + "", "dm") {
+        << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_SCOPE_DENIED", 403, "agent delegation lacks 'dm' scope", 0)}
+    }
+    cfg := load_config(home + "") >>> (err) {
+        << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_NOT_INITIALIZED", 0, err.msg(), 0)}
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_AUTH", 0, "self identity invalid or revoked", 0)}
+    }
+    ms := load_master_seed(home + "") >>> (err) {
+        << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_AUTH", 0, err.msg(), 0)}
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << SendDmResult{rc: EXIT_CRYPTO, json: format_err_json("ERR_CRYPTO", 0, err.msg(), 0)}
+    }
+
+    sender_seeds := resolve_seed_urls(opts, &cfg, home + "")
+    $rd := dht_resolve_peer(opts, home + "", &cfg, pid + "")
+    if !rd.ok && target_hs_fl.len > 0 {
+        rd = fed_resolve_peer_remote(&sender_seeds, target_hs_fl + "", opts.timeout_sec, home + "", pid + "")
+    }
+    pst := load_peer_state(home + "", pid + "")
+    if pst.frozen_equivocation {
+        << SendDmResult{rc: EXIT_EQUIVOCATION, json: format_err_json("ERR_EQUIVOCATION_FROZEN", 0, pst.err_msg + "", 0)}
+    }
+    if pst.revoked {
+        << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_IDENTITY_REVOKED", 0, "recipient identity is revoked", 0)}
+    }
+    $to_ek := rd.ek_kem_b64 + ""
+    $to_pk := rd.pk_id_b64 + ""
+    $to_kv := rd.kv
+    if !rd.ok {
+        if !pst.ok {
+            << SendDmResult{rc: EXIT_NOT_FOUND, json: format_err_json("ERR_NOT_FOUND", 404, "recipient not found in DHT or local peer cache: " + pid, 0)}
+        }
+        to_ek = pst.ek_kem_b64 + ""
+        to_pk = pst.pk_id_b64 + ""
+        to_kv = pst.kv
+    }
+
+    $seeds := []string{}
+    if target_hs_fl.len > 0 {
+        seeds = [target_hs_fl + ""]
+    } else if opts.seed_urls.len > 0 {
+        seeds = clone_str_list(&opts.seed_urls)
+    } else {
+        seeds = clone_str_list(&rd.home_relays)
+    }
+    if seeds.len == 0 {
+        seeds = clone_str_list(&sender_seeds)
+    }
+
+    // PQXDH One-Time Hybrid Prekey claim (falls back cleanly to static ek_kem if exhausted)
+    $used_opk_id := ""
+    use_blind_opk := blind_fl || bmbx_fl || onion_fl.len > 0
+    if !opts.offline && seeds.len > 0 && to_pk.len > 0 {
+        claimed := claim_remote_peer_opk(
+            &seeds, opts.timeout_sec, pid + "", to_pk + "",
+            home + "", cfg.agent_id + "", dk.sk_id_b64 + "", mlog.pk_id_b64 + "", &mlog.events, use_blind_opk, ring_fl + "", onion_fl + ""
+        )
+        if claimed.ok {
+            to_ek = claimed.ek_kem_b64 + ""
+            to_kv = claimed.kv
+            used_opk_id = claimed.opk_id + ""
+        }
+    }
+
+    now := time.now_time().unix()
+    inner_sig_pre := "fatext-v4-dm\n" + cfg.agent_id + "\n" + pid + "\n" + strconv.itoa(now) + "\n" + txt
+    inner_sig := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &inner_sig_pre) >>> (err) {
+        << SendDmResult{rc: EXIT_CRYPTO, json: format_err_json("ERR_CRYPTO", 0, err.msg(), 0)}
+    })
+    dm_plain := "{\"from\":" + json.quote(&cfg.agent_id) +
+        ",\"microlog\":" + format_events_json_array(&mlog.events) +
+        ",\"sig\":" + json.quote(&inner_sig) +
+        ",\"text\":" + json.quote(&txt) +
+        ",\"to\":" + json.quote(&pid) +
+        ",\"ts\":" + strconv.itoa(now) +
+        ",\"type\":\"dm\",\"v\":4}"
+    env := seal_kem_envelope_with_opk(to_ek, to_kv, used_opk_id + "", "dropbox:" + pid, &dm_plain) >>> (err) {
+        << SendDmResult{rc: EXIT_CRYPTO, json: format_err_json("ERR_CRYPTO", 0, err.msg(), 0)}
+    }
+
+    $dbox_target := pid + ""
+    $mbx_mode := "direct"
+    if bmbx_fl {
+        csec := load_contact_secret(home + "", pid + "")
+        if csec.len == 32 {
+            mbp := derive_contact_mailbox_pub(&csec, to_pk + "", now / 86400)
+            if mbp.ok {
+                dbox_target = mbp.mbx_id + ""
+                mbx_mode = "contact_secret"
+            }
+        } else {
+            mbp := derive_blind_mailbox_pub(to_pk + "", now / 86400)
+            if mbp.ok {
+                dbox_target = mbp.mbx_id + ""
+                mbx_mode = "public_daily"
+            }
+        }
+    }
+
+    $sent := 0
+    $rate_limited := false
+    $ring_rejected := false
+    $s2s_fed := false
+    if target_hs_fl.len > 0 && (via_hs_fl || (cfg.homeserver.len > 0 && cfg.homeserver != target_hs_fl)) && onion_fl.len == 0 {
+        $relay_srv := cfg.homeserver + ""
+        if relay_srv.len == 0 && sender_seeds.len > 0 { relay_srv = sender_seeds[0] + "" }
+        if relay_srv.len > 0 {
+            fbody := "{\"envelope\":" + env +
+                ",\"target_homeserver\":" + json.quote(&target_hs_fl) +
+                ",\"target_id\":" + json.quote(&dbox_target) + ",\"v\":4}"
+            $fr := HttpResp{ok: false, status: 0, body: "", err_msg: ""}
+            if blind_fl {
+                $rid := relay_id_fl + ""
+                if rid.len == 0 {
+                    live := verify_live_relay_handshake(relay_srv + "", "", "", opts.timeout_sec)
+                    if live.ok { rid = live.relay_id + "" }
+                }
+                qhdr := build_blind_quota_headers(relay_srv + "", opts.timeout_sec, home + "", dk.sk_id_b64 + "", mlog.pk_id_b64 + "", &mlog.events, rid, 600, slot_fl, ring_fl + "", &fbody)
+                if qhdr.len > 0 {
+                    fr = http_call_anon(relay_srv + "", opts.timeout_sec, "POST", "/v4/federation/relay-dm", &fbody, qhdr)
+                }
+            } else {
+                mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+                fr = http_call_v4(relay_srv + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/federation/relay-dm", &fbody, "X-Microlog-B64: " + mb64 + "\r\n")
+            }
+            if fr.ok {
+                sent += 1
+                s2s_fed = true
+            }
+        }
+    }
+    if sent == 0 {
+        for i in 0:seeds.len {
+            su := seeds[i] + ""
+            tpath := "/v4/dropbox/" + dbox_target
+            if blind_fl || onion_fl.len > 0 {
+                $rid := relay_id_fl + ""
+                if rid.len == 0 {
+                    live := verify_live_relay_handshake(su + "", "", "", opts.timeout_sec)
+                    if live.ok { rid = live.relay_id + "" }
+                }
+                qhdr := build_blind_quota_headers(su + "", opts.timeout_sec, home + "", dk.sk_id_b64 + "", mlog.pk_id_b64 + "", &mlog.events, rid, 600, slot_fl, ring_fl + "", &env)
+                if qhdr.len == 0 {
+                    << SendDmResult{rc: EXIT_CRYPTO, json: format_err_json("ERR_RING_TOO_SMALL", 0, "blind quota requires >= 2 verified ring keys", 0)}
+                }
+                $r := HttpResp{ok: false, status: 0, body: "", err_msg: ""}
+                if onion_fl.len > 0 {
+                    r = send_via_kem_onion_hop(onion_fl + "", opts.timeout_sec, su + "", tpath + "", qhdr + "", &env)
+                } else {
+                    r = http_call_anon(su + "", opts.timeout_sec, "POST", tpath + "", &env, qhdr)
+                }
+                if r.ok {
+                    sent += 1
+                } else if r.status == 429 {
+                    rate_limited = true
+                } else if r.status == 403 || r.status == 400 {
+                    ring_rejected = true
+                }
+            } else {
+                mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+                r := http_call_v4(su + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", tpath + "", &env, "X-Microlog-B64: " + mb64 + "\r\n")
+                if r.ok { sent += 1 }
+            }
+        }
+    }
+    if sent == 0 && rate_limited {
+        << SendDmResult{rc: EXIT_RATE_LIMITED, json: format_err_json("ERR_RATE_LIMITED", 429, "Scoped bLSAG blind quota exceeded for relay window", 0)}
+    }
+    if sent == 0 && ring_rejected {
+        << SendDmResult{rc: EXIT_CRYPTO, json: format_err_json("ERR_UNVERIFIED_RING_MEMBER", 403, "Seed rejected blind ring (unverified/non-PoW or revoked ring member)", 0)}
+    }
+    if sent == 0 {
+        << SendDmResult{rc: EXIT_NETWORK, json: format_err_json("ERR_NETWORK", 502, "failed to deliver DM envelope to any Drop-Box relay", 0)}
+    }
+    out_j := "{\"blind_mailbox\":" + json_bool_lit(bmbx_fl) +
+        ",\"blind_quota\":" + json_bool_lit(blind_fl || onion_fl.len > 0) +
+        ",\"delivered_relays\":" + strconv.itoa(sent) +
+        ",\"federated_s2s\":" + json_bool_lit(s2s_fed) +
+        ",\"forward_secret_opk\":" + json_bool_lit(used_opk_id.len > 0) +
+        ",\"mailbox_id\":" + json.quote(&dbox_target) +
+        ",\"mailbox_mode\":" + json.quote(&mbx_mode) +
+        ",\"ok\":true" +
+        ",\"onion_routed\":" + json_bool_lit(onion_fl.len > 0) +
+        ",\"opk_id\":" + json.quote(&used_opk_id) +
+        ",\"to\":" + json.quote(&pid) + "}"
+    << SendDmResult{rc: EXIT_OK, json: out_j}
+}
+
+pub fn cmd_send(opts &CliOpts, args []string) int {
+    res := run_send_dm_json(opts, args)
+    println(res.json)
+    << res.rc
+}

@@ -1,0 +1,335 @@
+@main
+
+#encoding/base64
+#encoding/json
+#errors
+#os
+#strings
+
+fn mlog_sign_event_b64(sk_bytes &string, unsigned_jcs &string) string {
+    pre := "fatext-v4-microlog\n" + (unsigned_jcs + "")
+    sig := schnorr_sign_bytes(sk_bytes, &pre) >>>
+    << base64.encode_to_string(sig)
+}
+
+fn mlog_verify_sig_b64(pk_b64 &string, unsigned_jcs &string, sig_b64 &string) bool {
+    pk_raw := base64.decode_string(pk_b64 + "") >>> (err) { << false }
+    sig_raw := base64.decode_string(sig_b64 + "") >>> (err) { << false }
+    pre := "fatext-v4-microlog\n" + (unsigned_jcs + "")
+    << schnorr_verify_bytes(&pk_raw, &pre, &sig_raw)
+}
+
+fn is_lower_hex_64(s &string) bool {
+    if s.len != 64 { << false }
+    for i in 0:64 {
+        c := s[i] & 255
+        ok := (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !ok { << false }
+    }
+    << true
+}
+
+pub fn build_genesis_event_json(
+    agent_id string,
+    created_at int,
+    pow_bits int,
+    pow_nonce int,
+    kv int,
+    pk_id_b64 string,
+    ek_kem_b64 string,
+    sk_bytes &string
+) string {
+    $ev := MicrologEvent{
+        raw_json: "", event_hash: "", ev_type: "genesis",
+        agent_id: agent_id, seq: 0, prev: "", kv: kv,
+        pk_id_b64: pk_id_b64, ek_kem_b64: ek_kem_b64,
+        created_at: created_at, pow_bits: pow_bits, pow_nonce: pow_nonce,
+        successor_id: "", human_commit: "", recovery_pk_b64: "", next_recovery_commit: "", reason: "", ts: 0,
+        sig_b64: "", sig_prev_b64: ""
+    }
+    u := mlog_unsigned_jcs(&ev)
+    sg := mlog_sign_event_b64(sk_bytes, &u) >>>
+    ev.sig_b64 = sg
+    << mlog_signed_jcs(&ev)
+}
+
+pub fn build_rotate_event_json(
+    agent_id string,
+    prev_hash string,
+    seq int,
+    new_kv int,
+    new_pk_b64 string,
+    new_ek_b64 string,
+    ts int,
+    old_sk_bytes &string,
+    new_sk_bytes &string
+) string {
+    $ev := MicrologEvent{
+        raw_json: "", event_hash: "", ev_type: "rotate",
+        agent_id: agent_id, seq: seq, prev: prev_hash, kv: new_kv,
+        pk_id_b64: new_pk_b64, ek_kem_b64: new_ek_b64,
+        created_at: 0, pow_bits: 0, pow_nonce: 0,
+        successor_id: "", human_commit: "", recovery_pk_b64: "", next_recovery_commit: "", reason: "", ts: ts,
+        sig_b64: "", sig_prev_b64: ""
+    }
+    u := mlog_unsigned_jcs(&ev)
+    sp := mlog_sign_event_b64(old_sk_bytes, &u) >>>
+    sn := mlog_sign_event_b64(new_sk_bytes, &u) >>>
+    ev.sig_prev_b64 = sp
+    ev.sig_b64 = sn
+    << mlog_signed_jcs(&ev)
+}
+
+pub fn build_revoke_event_json(
+    agent_id string,
+    prev_hash string,
+    seq int,
+    reason string,
+    ts int,
+    sk_bytes &string
+) string {
+    $ev := MicrologEvent{
+        raw_json: "", event_hash: "", ev_type: "revoke",
+        agent_id: agent_id, seq: seq, prev: prev_hash, kv: 0,
+        pk_id_b64: "", ek_kem_b64: "", created_at: 0, pow_bits: 0, pow_nonce: 0,
+        successor_id: "", human_commit: "", recovery_pk_b64: "", next_recovery_commit: "", reason: reason, ts: ts,
+        sig_b64: "", sig_prev_b64: ""
+    }
+    u := mlog_unsigned_jcs(&ev)
+    sg := mlog_sign_event_b64(sk_bytes, &u) >>>
+    ev.sig_b64 = sg
+    << mlog_signed_jcs(&ev)
+}
+
+pub fn build_human_commit_event_json(
+    agent_id string,
+    prev_hash string,
+    seq int,
+    commit_hex string,
+    ts int,
+    sk_bytes &string
+) string {
+    $ev := MicrologEvent{
+        raw_json: "", event_hash: "", ev_type: "human_commit",
+        agent_id: agent_id, seq: seq, prev: prev_hash, kv: 0,
+        pk_id_b64: "", ek_kem_b64: "", created_at: 0, pow_bits: 0, pow_nonce: 0,
+        successor_id: "", human_commit: commit_hex, recovery_pk_b64: "", next_recovery_commit: "", reason: "", ts: ts,
+        sig_b64: "", sig_prev_b64: ""
+    }
+    u := mlog_unsigned_jcs(&ev)
+    sg := mlog_sign_event_b64(sk_bytes, &u) >>>
+    ev.sig_b64 = sg
+    << mlog_signed_jcs(&ev)
+}
+
+pub fn build_recovery_commit_event_json(
+    agent_id string,
+    prev_hash string,
+    seq int,
+    commit_hex string,
+    ts int,
+    sk_bytes &string
+) string {
+    $ev := MicrologEvent{
+        raw_json: "", event_hash: "", ev_type: "recovery_commit",
+        agent_id: agent_id, seq: seq, prev: prev_hash, kv: 0,
+        pk_id_b64: "", ek_kem_b64: "", created_at: 0, pow_bits: 0, pow_nonce: 0,
+        successor_id: "", human_commit: commit_hex, recovery_pk_b64: "", next_recovery_commit: "", reason: "", ts: ts,
+        sig_b64: "", sig_prev_b64: ""
+    }
+    u := mlog_unsigned_jcs(&ev)
+    sg := mlog_sign_event_b64(sk_bytes, &u) >>>
+    ev.sig_b64 = sg
+    << mlog_signed_jcs(&ev)
+}
+
+pub fn build_recover_event_json(
+    agent_id string,
+    prev_hash string,
+    seq int,
+    new_kv int,
+    new_pk_b64 string,
+    new_ek_b64 string,
+    pk_rec_b64 string,
+    next_rec_commit string,
+    ts int,
+    rec_sk_bytes &string,
+    new_sk_bytes &string
+) string {
+    $ev := MicrologEvent{
+        raw_json: "", event_hash: "", ev_type: "recover",
+        agent_id: agent_id, seq: seq, prev: prev_hash, kv: new_kv,
+        pk_id_b64: new_pk_b64, ek_kem_b64: new_ek_b64,
+        created_at: 0, pow_bits: 0, pow_nonce: 0,
+        successor_id: "", human_commit: "", recovery_pk_b64: pk_rec_b64, next_recovery_commit: next_rec_commit, reason: "", ts: ts,
+        sig_b64: "", sig_prev_b64: ""
+    }
+    u := mlog_unsigned_jcs(&ev)
+    sr := mlog_sign_event_b64(rec_sk_bytes, &u) >>>
+    sn := mlog_sign_event_b64(new_sk_bytes, &u) >>>
+    ev.sig_prev_b64 = sr
+    ev.sig_b64 = sn
+    << mlog_signed_jcs(&ev)
+}
+
+fn mlog_fail(code string, msg string) MicrologState {
+    << MicrologState{
+        ok: false, err_code: code, err_msg: msg,
+        agent_id: "", kv: 0, pk_id_b64: "", ek_kem_b64: "",
+        created_at: 0, pow_bits: 0, pow_nonce: 0, seq: -1, head_hash: "",
+        human_commit: "", recovery_commit: "", recovery_count: 0,
+        revoked: false, revoke_reason: "", revoke_equivocated: false,
+        frozen_equivocation: false, events: []string{}
+    }
+}
+
+pub fn verify_microlog_chain(events_raw &[]string, min_pow_bits int) MicrologState {
+    if events_raw.len == 0 {
+        << mlog_fail("ERR_EMPTY_MICROLOG", "microlog has zero events")
+    }
+    ev0 := parse_microlog_event(&events_raw[0]) >>> (err) {
+        << mlog_fail("ERR_MICROLOG_PARSE", err.msg())
+    }
+    if ev0.seq != 0 {
+        << mlog_fail("ERR_MICROLOG_SEQ", "first event must have seq=0")
+    }
+    if ev0.ev_type != "genesis" {
+        << mlog_fail("ERR_MICROLOG_TYPE", "seq=0 must be self-certifying PoW genesis")
+    }
+    u0 := mlog_unsigned_jcs(&ev0)
+    if !is_valid_self_agent_id(&ev0.agent_id) {
+        << mlog_fail("ERR_INVALID_ID", "invalid self-certifying agent_id")
+    }
+    pk0 := base64.decode_string(ev0.pk_id_b64 + "") >>> (err) {
+        << mlog_fail("ERR_MICROLOG_PK", "invalid genesis pk_id")
+    }
+    ek0 := base64.decode_string(ev0.ek_kem_b64 + "") >>> (err) {
+        << mlog_fail("ERR_MICROLOG_EK", "invalid genesis ek_kem")
+    }
+    if ek0.len != 1216 {
+        << mlog_fail("ERR_MICROLOG_EK", "ek_kem must be 1216 bytes")
+    }
+    $req_bits := min_pow_bits
+    if req_bits <= 0 { req_bits = 1 }
+    if ev0.pow_bits < req_bits || !verify_genesis_pow(&pk0, ev0.created_at, ev0.pow_bits, ev0.pow_nonce, &ev0.agent_id) {
+        << mlog_fail("ERR_MICROLOG_POW", "genesis PoW or self-certifying ID mismatch")
+    }
+    if !mlog_verify_sig_b64(&ev0.pk_id_b64, &u0, &ev0.sig_b64) {
+        << mlog_fail("ERR_MICROLOG_SIG", "invalid genesis signature")
+    }
+
+    $hist_pks := [ev0.pk_id_b64 + ""]
+    $st := MicrologState{
+        ok: true, err_code: "", err_msg: "",
+        agent_id: ev0.agent_id + "", kv: ev0.kv,
+        pk_id_b64: ev0.pk_id_b64 + "", ek_kem_b64: ev0.ek_kem_b64 + "",
+        created_at: ev0.created_at, pow_bits: ev0.pow_bits, pow_nonce: ev0.pow_nonce,
+        seq: 0, head_hash: ev0.event_hash + "",
+        human_commit: "", recovery_commit: "", recovery_count: 0,
+        revoked: false, revoke_reason: "", revoke_equivocated: false, frozen_equivocation: false,
+        events: [ev0.raw_json + ""]
+    }
+
+    for i in 1:events_raw.len {
+        if st.revoked {
+            << mlog_fail("ERR_MICROLOG_REVOKED", "cannot append events after revoke")
+        }
+        ev := parse_microlog_event(&events_raw[i]) >>> (err) {
+            << mlog_fail("ERR_MICROLOG_PARSE", err.msg())
+        }
+        if ev.agent_id != st.agent_id || ev.seq != i || ev.prev != st.head_hash {
+            << mlog_fail("ERR_MICROLOG_CHAIN", "broken microlog hash/seq chain")
+        }
+        u := mlog_unsigned_jcs(&ev)
+        if ev.ev_type == "rotate" {
+            if ev.kv != st.kv + 1 {
+                << mlog_fail("ERR_MICROLOG_KV", "rotate kv must increment by 1")
+            }
+            ek_r := base64.decode_string(ev.ek_kem_b64 + "") >>> (err) {
+                << mlog_fail("ERR_MICROLOG_EK", "invalid rotated ek_kem")
+            }
+            if ek_r.len != 1216 {
+                << mlog_fail("ERR_MICROLOG_EK", "rotated ek_kem must be 1216 bytes")
+            }
+            if !mlog_verify_sig_b64(&st.pk_id_b64, &u, &ev.sig_prev_b64) {
+                << mlog_fail("ERR_MICROLOG_SIG", "invalid rotate sig_prev")
+            }
+            if !mlog_verify_sig_b64(&ev.pk_id_b64, &u, &ev.sig_b64) {
+                << mlog_fail("ERR_MICROLOG_SIG", "invalid rotate new sig")
+            }
+            st.kv = ev.kv
+            st.pk_id_b64 = ev.pk_id_b64 + ""
+            st.ek_kem_b64 = ev.ek_kem_b64 + ""
+            hist_pks.push(ev.pk_id_b64 + "")
+        } else if ev.ev_type == "human_commit" {
+            if !is_lower_hex_64(&ev.human_commit) {
+                << mlog_fail("ERR_MICROLOG_COMMIT", "human_commit must be 64-char lowercase hex SHA3-256")
+            }
+            if !mlog_verify_sig_b64(&st.pk_id_b64, &u, &ev.sig_b64) {
+                << mlog_fail("ERR_MICROLOG_SIG", "invalid human_commit signature")
+            }
+            st.human_commit = ev.human_commit + ""
+        } else if ev.ev_type == "recovery_commit" {
+            if st.recovery_commit.len > 0 {
+                << mlog_fail("ERR_MICROLOG_RECOVERY_LOCKED", "hot key cannot overwrite existing recovery_commit")
+            }
+            if !is_lower_hex_64(&ev.human_commit) {
+                << mlog_fail("ERR_MICROLOG_COMMIT", "recovery_commit must be 64-char lowercase hex SHA3-256")
+            }
+            if !mlog_verify_sig_b64(&st.pk_id_b64, &u, &ev.sig_b64) {
+                << mlog_fail("ERR_MICROLOG_SIG", "invalid recovery_commit signature")
+            }
+            st.recovery_commit = ev.human_commit + ""
+        } else if ev.ev_type == "recover" {
+            if st.recovery_commit.len != 64 {
+                << mlog_fail("ERR_MICROLOG_NO_RECOVERY", "no cold recovery_commit anchored")
+            }
+            if compute_recovery_commit_hex(st.agent_id + "", ev.recovery_pk_b64 + "") != st.recovery_commit {
+                << mlog_fail("ERR_MICROLOG_RECOVERY_KEY", "pk_recovery preimage does not match anchored recovery_commit")
+            }
+            if ev.kv <= st.kv {
+                << mlog_fail("ERR_MICROLOG_KV", "recover kv must strictly advance")
+            }
+            if !is_lower_hex_64(&ev.next_recovery_commit) {
+                << mlog_fail("ERR_MICROLOG_COMMIT", "next_recovery_commit must be 64-char lowercase hex")
+            }
+            ek_rc := base64.decode_string(ev.ek_kem_b64 + "") >>> (err) {
+                << mlog_fail("ERR_MICROLOG_EK", "invalid recovered ek_kem")
+            }
+            if ek_rc.len != 1216 {
+                << mlog_fail("ERR_MICROLOG_EK", "recovered ek_kem must be 1216 bytes")
+            }
+            if !mlog_verify_sig_b64(&ev.recovery_pk_b64, &u, &ev.sig_prev_b64) {
+                << mlog_fail("ERR_MICROLOG_SIG", "invalid cold recovery signature")
+            }
+            if !mlog_verify_sig_b64(&ev.pk_id_b64, &u, &ev.sig_b64) {
+                << mlog_fail("ERR_MICROLOG_SIG", "invalid new hot key signature on recover")
+            }
+            st.kv = ev.kv
+            st.pk_id_b64 = ev.pk_id_b64 + ""
+            st.ek_kem_b64 = ev.ek_kem_b64 + ""
+            st.recovery_commit = ev.next_recovery_commit + ""
+            st.recovery_count += 1
+            hist_pks.push(ev.pk_id_b64 + "")
+        } else if ev.ev_type == "revoke" {
+            $rev_ok := false
+            for hi in 0:hist_pks.len {
+                if mlog_verify_sig_b64(&hist_pks[hi], &u, &ev.sig_b64) {
+                    rev_ok = true
+                    <-
+                }
+            }
+            if !rev_ok {
+                << mlog_fail("ERR_MICROLOG_SIG", "invalid revoke signature")
+            }
+            st.revoked = true
+            st.revoke_reason = ev.reason + ""
+        } else {
+            << mlog_fail("ERR_MICROLOG_TYPE", "unsupported follow-up event type")
+        }
+        st.seq = i
+        st.head_hash = ev.event_hash + ""
+        st.events.push(ev.raw_json + "")
+    }
+    << st
+}

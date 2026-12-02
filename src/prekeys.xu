@@ -1,0 +1,437 @@
+@main
+
+#crypto/kem
+#crypto/rand
+#crypto/ristretto255
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#errors
+#os
+#strconv
+#strings
+#time
+
+pub struct ClaimedOpk {
+    pub ok bool
+    pub opk_id string
+    pub ek_kem_b64 string
+    pub kv int
+}
+
+pub struct BlindMailboxPub {
+    pub ok bool
+    pub mbx_id string
+    pub mbx_pk_b64 string
+    pub day_slot int
+}
+
+pub struct BlindMailboxKeypair {
+    pub ok bool
+    pub mbx_id string
+    pub mbx_pk_b64 string
+    pub mbx_sk_b64 string
+    pub day_slot int
+}
+
+struct LocalOpkEntry {
+    opk_id string
+    seed_hex string
+    ek_kem_b64 string
+    created_at int
+}
+
+fn prekeys_vault_path(home string) string {
+    << home + "/prekeys.json"
+}
+
+fn load_local_opks(home string) []LocalOpkEntry {
+    $out := []LocalOpkEntry{}
+    raw := os.read(prekeys_vault_path(home + "")) >>> (err) { << out }
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << out }
+    arr := doc.get(doc.root(), "opks")
+    if !doc.is_list(arr) { << out }
+    for i in 0:doc.count(arr) {
+        it := doc.at(arr, i)
+        oid := json_str_or(&doc, doc.get(it, "opk_id"), "")
+        shx := json_str_or(&doc, doc.get(it, "seed_hex"), "")
+        ekb := json_str_or(&doc, doc.get(it, "ek_kem"), "")
+        cat := json_int_or(&doc, doc.get(it, "created_at"), 0)
+        if oid.len > 0 && shx.len == 192 && ekb.len > 0 {
+            out.push(LocalOpkEntry{opk_id: oid, seed_hex: shx, ek_kem_b64: ekb, created_at: cat})
+        }
+    }
+    << out
+}
+
+fn save_local_opks(home string, items &[]LocalOpkEntry) {
+    _ := ensure_home_dirs(home + "") >>> (err) {
+        _ := err
+        <<
+    }
+    $parts := []string{}
+    for i in 0:items.len {
+        parts.push("{\"created_at\":" + strconv.itoa(items[i].created_at) +
+            ",\"ek_kem\":" + json.quote(&items[i].ek_kem_b64) +
+            ",\"opk_id\":" + json.quote(&items[i].opk_id) +
+            ",\"seed_hex\":" + json.quote(&items[i].seed_hex) + "}")
+    }
+    p := prekeys_vault_path(home + "")
+    write_quiet(p + "", "{\"opks\":[" + strings.join(parts, ",") + "],\"v\":4}\n")
+    chmod_quiet(p + "", 384)
+}
+
+pub fn generate_and_publish_prekeys(
+    opts &CliOpts,
+    home string,
+    cfg &Config,
+    mlog &MicrologState,
+    sk_id_bytes &string,
+    sk_id_b64 string,
+    count int
+) int {
+    $n := count
+    if n < 1 { n = 1 }
+    if n > 16 { n = 16 }
+    $local_items := load_local_opks(home + "")
+    if local_items.len > 64 {
+        $trimmed := []LocalOpkEntry{}
+        start_idx := local_items.len - 64
+        for i in start_idx:local_items.len {
+            trimmed.push(LocalOpkEntry{
+                opk_id: local_items[i].opk_id + "",
+                seed_hex: local_items[i].seed_hex + "",
+                ek_kem_b64: local_items[i].ek_kem_b64 + "",
+                created_at: local_items[i].created_at
+            })
+        }
+        local_items = trimmed
+    }
+
+    now := time.now_time().unix()
+    $seeds := []string{}
+    if !opts.offline {
+        seeds = resolve_seed_urls(opts, cfg, home + "")
+    }
+    $batches := seeds.len
+    if batches < 1 { batches = 1 }
+
+    mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+    xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+    $ok_seeds := 0
+
+    // Mint strictly disjoint one-time prekey sets per Seed so two independent relays never pop the same opk_id!
+    for bi in 0:batches {
+        $pub_items := []string{}
+        for i in 0:n {
+            seed96 := rand.read(96) >>> (err) { -> }
+            dk := kem.new_decapsulation_key(&seed96) >>> (err) { -> }
+            ek_b64 := base64.encode_to_string(dk.encapsulation_key().bytes())
+            id_dig := sha3.sum256_bytes("fatext-v4-opk-id\n" + ek_b64)
+            id_sub := id_dig[0:10]
+            oid := "opk_" + crockford_encode_20(&id_sub)[0:16]
+            sig_pre := "fatext-v4-opk\n" + cfg.agent_id + "\n" + strconv.itoa(mlog.kv) + "\n" + oid + "\n" + ek_b64
+            sig_raw := schnorr_sign_bytes(sk_id_bytes, &sig_pre) >>> (err) { -> }
+            sig_b64 := base64.encode_to_string(sig_raw)
+            local_items.push(LocalOpkEntry{
+                opk_id: oid + "",
+                seed_hex: hex.encode_to_string(seed96),
+                ek_kem_b64: ek_b64 + "",
+                created_at: now
+            })
+            pub_items.push("{\"ek_kem\":" + json.quote(&ek_b64) +
+                ",\"kv\":" + strconv.itoa(mlog.kv) +
+                ",\"opk_id\":" + json.quote(&oid) +
+                ",\"sig\":" + json.quote(&sig_b64) + "}")
+        }
+        if !opts.offline && bi < seeds.len && pub_items.len > 0 {
+            body := "{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"opks\":[" + join_ref(&pub_items, ",") + "],\"v\":4}"
+            r := http_call_v4(seeds[bi] + "", opts.timeout_sec, cfg.agent_id + "", sk_id_b64 + "", "POST", "/v4/prekeys/" + cfg.agent_id, &body, xhdr + "")
+            if r.ok { ok_seeds += 1 }
+        }
+    }
+    save_local_opks(home + "", &local_items)
+    << ok_seeds
+}
+
+pub fn claim_remote_peer_opk(
+    seeds &[]string,
+    timeout_sec int,
+    target_id string,
+    target_pk_b64 string,
+    home string,
+    caller_id string,
+    sk_id_b64 string,
+    self_pk_b64 string,
+    self_mlog_events &[]string,
+    use_blind bool,
+    ring_csv string,
+    onion_via string
+) ClaimedOpk {
+    fail_opk := ClaimedOpk{ok: false, opk_id: "", ek_kem_b64: "", kv: 0}
+    pk_raw := base64.decode_string(target_pk_b64 + "") >>> (err) { << fail_opk }
+    empty := "{}"
+    mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(self_mlog_events) + "}")
+    xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+    for i in 0:seeds.len {
+        su := seeds[i] + ""
+        $r := HttpResp{ok: false, status: 0, body: "", err_msg: ""}
+        if use_blind || onion_via.len > 0 {
+            $rid := ""
+            live := verify_live_relay_handshake(su + "", "", "", timeout_sec)
+            if live.ok { rid = live.relay_id + "" }
+            if rid.len > 0 {
+                qhdr := build_blind_quota_headers(su + "", timeout_sec, home + "", sk_id_b64 + "", self_pk_b64 + "", self_mlog_events, rid, 600, -1, ring_csv + "", &empty)
+                if qhdr.len > 0 {
+                    if onion_via.len > 0 {
+                        r = send_via_kem_onion_hop(onion_via + "", timeout_sec, su + "", "/v4/prekeys/" + target_id + "/claim", qhdr, &empty)
+                    } else {
+                        r = http_call_anon(su + "", timeout_sec, "POST", "/v4/prekeys/" + target_id + "/claim", &empty, qhdr)
+                    }
+                }
+            }
+        } else {
+            r = http_call_v4(su + "", timeout_sec, caller_id + "", sk_id_b64 + "", "POST", "/v4/prekeys/" + target_id + "/claim", &empty, xhdr + "")
+        }
+        if !r.ok { -> }
+        doc := json.parse(&r.body)
+        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
+        $on := -1
+        if doc.has(doc.root(), "opk") {
+            on = doc.get(doc.root(), "opk")
+        } else if doc.has(doc.root(), "body") {
+            bn := doc.get(doc.root(), "body")
+            if doc.is_dict(bn) && doc.has(bn, "opk") {
+                on = doc.get(bn, "opk")
+            }
+        }
+        if on < 0 || !doc.valid_node(on) { -> }
+        oid := json_str_or(&doc, doc.get(on, "opk_id"), "")
+        ek_b64 := json_str_or(&doc, doc.get(on, "ek_kem"), "")
+        kv := json_int_or(&doc, doc.get(on, "kv"), 1)
+        sig_b64 := json_str_or(&doc, doc.get(on, "sig"), "")
+        ek_raw := base64.decode_string(ek_b64 + "") >>> (err) { -> }
+        sig_raw := base64.decode_string(sig_b64) >>> (err) { -> }
+        if ek_raw.len != 1216 || oid.len == 0 { -> }
+        pre := "fatext-v4-opk\n" + target_id + "\n" + strconv.itoa(kv) + "\n" + oid + "\n" + ek_b64
+        if schnorr_verify_bytes(&pk_raw, &pre, &sig_raw) {
+            << ClaimedOpk{ok: true, opk_id: oid, ek_kem_b64: ek_b64, kv: kv}
+        }
+    }
+    << fail_opk
+}
+
+pub fn decrypt_with_local_opk(home string, opk_id string, context string, env_json &string) string {
+    if opk_id.len == 0 { << "" }
+    items := load_local_opks(home + "")
+    for i in 0:items.len {
+        if items[i].opk_id == opk_id {
+            seed96 := hex.decode_string(items[i].seed_hex + "") >>> (err) { << "" }
+            dk := kem.new_decapsulation_key(&seed96) >>> (err) { << "" }
+            << open_kem_envelope_or_empty(&dk, 0, context, env_json)
+        }
+    }
+    << ""
+}
+
+pub fn burn_local_opks(home string, consumed_ids &[]string) {
+    if consumed_ids.len == 0 { << }
+    items := load_local_opks(home + "")
+    $rem := []LocalOpkEntry{}
+    for i in 0:items.len {
+        if !str_in_list(consumed_ids, &items[i].opk_id) {
+            rem.push(LocalOpkEntry{
+                opk_id: items[i].opk_id + "",
+                seed_hex: items[i].seed_hex + "",
+                ek_kem_b64: items[i].ek_kem_b64 + "",
+                created_at: items[i].created_at
+            })
+        }
+    }
+    save_local_opks(home + "", &rem)
+}
+
+pub fn consume_local_opk_decrypt(home string, opk_id string, context string, env_json &string) string {
+    pt := decrypt_with_local_opk(home + "", opk_id + "", context + "", env_json)
+    if pt.len > 0 {
+        ids := [opk_id + ""]
+        burn_local_opks(home + "", &ids)
+    }
+    << pt
+}
+
+pub fn compute_mbx_id_from_pk_raw(mbx_pk_raw &string) string {
+    dig := sha3.sum256_bytes("fatext-v4-mbx-id\n" + (mbx_pk_raw + ""))
+    sub := dig[0:13]
+    << "mbx_" + crockford_encode_20(&sub)
+}
+
+pub fn verify_blind_mailbox_pk(mbx_id string, mbx_pk_b64 string) bool {
+    if !strings.has_prefix(&mbx_id, "mbx_") || mbx_id.len != 24 { << false }
+    pk_raw := base64.decode_string(mbx_pk_b64 + "") >>> (err) { << false }
+    if pk_raw.len != 32 { << false }
+    pt := ristretto255.decode_element(&pk_raw) >>> (err) { << false }
+    if pt.equal(&ristretto255.identity()) { << false }
+    << compute_mbx_id_from_pk_raw(&pk_raw) == mbx_id
+}
+
+pub fn derive_blind_mailbox_pub(pk_id_b64 string, day_slot int) BlindMailboxPub {
+    fail_m := BlindMailboxPub{ok: false, mbx_id: "", mbx_pk_b64: "", day_slot: day_slot}
+    pk_raw := base64.decode_string(pk_id_b64 + "") >>> (err) { << fail_m }
+    pk_pt := ristretto255.decode_element(&pk_raw) >>> (err) { << fail_m }
+    tw_pre := "fatext-v4-mbx-tweak\n" + pk_raw + u64_be_bytes(day_slot)
+    tw_wide := sha3.shake_sum256(&tw_pre, 64)
+    tw_sc := ristretto255.scalar_from_wide_bytes(&tw_wide) >>> (err) { << fail_m }
+    tw_pt := ristretto255.scalar_base_mult(&tw_sc) >>> (err) { << fail_m }
+    mbx_pt := ristretto255.element_add(&pk_pt, &tw_pt)
+    mbx_raw := mbx_pt.encode()
+    << BlindMailboxPub{
+        ok: true,
+        mbx_id: compute_mbx_id_from_pk_raw(&mbx_raw),
+        mbx_pk_b64: base64.encode_to_string(mbx_raw),
+        day_slot: day_slot
+    }
+}
+
+pub fn derive_blind_mailbox_keypair(sk_id_bytes &string, pk_id_bytes &string, day_slot int) BlindMailboxKeypair {
+    fail_k := BlindMailboxKeypair{ok: false, mbx_id: "", mbx_pk_b64: "", mbx_sk_b64: "", day_slot: day_slot}
+    sk_sc := ristretto255.decode_scalar(sk_id_bytes) >>> (err) { << fail_k }
+    tw_pre := "fatext-v4-mbx-tweak\n" + (pk_id_bytes + "") + u64_be_bytes(day_slot)
+    tw_wide := sha3.shake_sum256(&tw_pre, 64)
+    tw_sc := ristretto255.scalar_from_wide_bytes(&tw_wide) >>> (err) { << fail_k }
+    mbx_sc := ristretto255.scalar_add(&sk_sc, &tw_sc)
+    mbx_pt := ristretto255.scalar_base_mult(&mbx_sc) >>> (err) { << fail_k }
+    mbx_pk_raw := mbx_pt.encode()
+    << BlindMailboxKeypair{
+        ok: true,
+        mbx_id: compute_mbx_id_from_pk_raw(&mbx_pk_raw),
+        mbx_pk_b64: base64.encode_to_string(mbx_pk_raw),
+        mbx_sk_b64: base64.encode_to_string(mbx_sc.encode()),
+        day_slot: day_slot
+    }
+}
+
+pub fn derive_contact_mailbox_pub(contact_secret32 &string, pk_id_b64 string, day_slot int) BlindMailboxPub {
+    fail_m := BlindMailboxPub{ok: false, mbx_id: "", mbx_pk_b64: "", day_slot: day_slot}
+    if contact_secret32.len != 32 { << fail_m }
+    pk_raw := base64.decode_string(pk_id_b64 + "") >>> (err) { << fail_m }
+    pk_pt := ristretto255.decode_element(&pk_raw) >>> (err) { << fail_m }
+    tw_pre := "fatext-v4-mbx-contact-tweak\n" + (contact_secret32 + "") + pk_raw + u64_be_bytes(day_slot)
+    tw_wide := sha3.shake_sum256(&tw_pre, 64)
+    tw_sc := ristretto255.scalar_from_wide_bytes(&tw_wide) >>> (err) { << fail_m }
+    tw_pt := ristretto255.scalar_base_mult(&tw_sc) >>> (err) { << fail_m }
+    mbx_pt := ristretto255.element_add(&pk_pt, &tw_pt)
+    mbx_raw := mbx_pt.encode()
+    << BlindMailboxPub{
+        ok: true,
+        mbx_id: compute_mbx_id_from_pk_raw(&mbx_raw),
+        mbx_pk_b64: base64.encode_to_string(mbx_raw),
+        day_slot: day_slot
+    }
+}
+
+pub fn derive_contact_mailbox_keypair(contact_secret32 &string, sk_id_bytes &string, pk_id_bytes &string, day_slot int) BlindMailboxKeypair {
+    fail_k := BlindMailboxKeypair{ok: false, mbx_id: "", mbx_pk_b64: "", mbx_sk_b64: "", day_slot: day_slot}
+    if contact_secret32.len != 32 { << fail_k }
+    sk_sc := ristretto255.decode_scalar(sk_id_bytes) >>> (err) { << fail_k }
+    tw_pre := "fatext-v4-mbx-contact-tweak\n" + (contact_secret32 + "") + (pk_id_bytes + "") + u64_be_bytes(day_slot)
+    tw_wide := sha3.shake_sum256(&tw_pre, 64)
+    tw_sc := ristretto255.scalar_from_wide_bytes(&tw_wide) >>> (err) { << fail_k }
+    mbx_sc := ristretto255.scalar_add(&sk_sc, &tw_sc)
+    mbx_pt := ristretto255.scalar_base_mult(&mbx_sc) >>> (err) { << fail_k }
+    mbx_pk_raw := mbx_pt.encode()
+    << BlindMailboxKeypair{
+        ok: true,
+        mbx_id: compute_mbx_id_from_pk_raw(&mbx_pk_raw),
+        mbx_pk_b64: base64.encode_to_string(mbx_pk_raw),
+        mbx_sk_b64: base64.encode_to_string(mbx_sc.encode()),
+        day_slot: day_slot
+    }
+}
+
+pub fn save_contact_secret(home string, peer_id string, secret32 &string) {
+    if secret32.len != 32 || peer_id.len == 0 { << }
+    mkdir_all_quiet(home + "/contacts")
+    chmod_quiet(home + "/contacts", 448)
+    shx := hex.encode_to_string(secret32 + "")
+    body := "{\"paired_at\":" + strconv.itoa(time.now_time().unix()) +
+        ",\"peer_id\":" + json.quote(&peer_id) +
+        ",\"secret_hex\":" + json.quote(&shx) +
+        ",\"v\":4}\n"
+    p := home + "/contacts/" + peer_id + ".json"
+    write_quiet(p + "", body)
+    chmod_quiet(p + "", 384)
+}
+
+pub fn load_contact_secret(home string, peer_id string) string {
+    if peer_id.len == 0 { << "" }
+    raw := os.read(home + "/contacts/" + peer_id + ".json") >>> (err) { << "" }
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << "" }
+    shx := json_str_or(&doc, doc.get(doc.root(), "secret_hex"), "")
+    if shx.len != 64 { << "" }
+    sec := hex.decode_string(shx) >>> (err) { << "" }
+    if sec.len != 32 { << "" }
+    << sec
+}
+
+pub fn list_contact_ids(home string) []string {
+    $out := []string{}
+    ents := os.entries(home + "/contacts") >>> (err) { << out }
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        if ents[i].is_dir || !strings.has_suffix(&nm, ".json") { -> }
+        pid := nm[0:(nm.len - 5)]
+        if is_valid_self_agent_id(&pid) {
+            out.push(pid)
+        }
+    }
+    << out
+}
+
+pub fn clone_mbx_keypair(m &BlindMailboxKeypair) BlindMailboxKeypair {
+    << BlindMailboxKeypair{
+        ok: m.ok,
+        mbx_id: m.mbx_id + "",
+        mbx_pk_b64: m.mbx_pk_b64 + "",
+        mbx_sk_b64: m.mbx_sk_b64 + "",
+        day_slot: m.day_slot
+    }
+}
+
+pub fn send_via_kem_onion_hop(
+    entry_seed_url string,
+    timeout_sec int,
+    next_seed_url string,
+    target_path string,
+    inner_headers string,
+    inner_body &string
+) HttpResp {
+    empty := ""
+    st_r := http_call_anon(entry_seed_url + "", timeout_sec, "GET", "/v4/status", &empty, "")
+    if !st_r.ok { << st_r }
+    evs := parse_events_json_array(&st_r.body)
+    mst := verify_microlog_chain(&evs, 1)
+    if !mst.ok || mst.revoked || mst.ek_kem_b64.len == 0 {
+        << HttpResp{ok: false, status: 502, body: "", err_msg: "entry seed microlog/ek_kem invalid"}
+    }
+    hop_plain := "{\"body\":" + json.quote(inner_body) +
+        ",\"headers\":" + json.quote(&inner_headers) +
+        ",\"next_url\":" + json.quote(&next_seed_url) +
+        ",\"path\":" + json.quote(&target_path) +
+        ",\"v\":4}"
+    outer_env := seal_kem_envelope(mst.ek_kem_b64 + "", mst.kv, "onion:" + mst.agent_id, &hop_plain) >>> (err) {
+        << HttpResp{ok: false, status: 500, body: "", err_msg: err.msg()}
+    }
+    or_res := http_call_anon(entry_seed_url + "", timeout_sec, "POST", "/v4/onion", &outer_env, "")
+    if !or_res.ok { << or_res }
+    odoc := json.parse(&or_res.body)
+    if odoc.ok() && odoc.is_dict(odoc.root()) {
+        f_st := json_int_or(&odoc, odoc.get(odoc.root(), "forwarded_status"), 200)
+        f_ok := json_bool_or(&odoc, odoc.get(odoc.root(), "ok"), false)
+        << HttpResp{ok: f_ok, status: f_st, body: or_res.body + "", err_msg: ""}
+    }
+    << or_res
+}

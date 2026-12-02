@@ -1,0 +1,371 @@
+@main
+
+#crypto/rand
+#encoding/base64
+#encoding/hex
+#encoding/json
+#flag
+#os
+#strconv
+#strings
+#time
+
+pub fn is_registry_equivocation_frozen(home string) bool {
+    if home.len == 0 { << false }
+    _ := os.stat(home + "/relays.equivocation.json") >>> (err) { << false }
+    << true
+}
+
+pub fn record_registry_equivocation(
+    home string,
+    epoch int,
+    local_hash string,
+    remote_hash string,
+    remote_entry_sig string,
+    source string
+) {
+    if home.len == 0 { << }
+    mkdir_all_quiet(home + "")
+    fraud := "{\"epoch\":" + strconv.itoa(epoch) +
+        ",\"local_registry_hash\":" + json.quote(&local_hash) +
+        ",\"remote_entry_sig\":" + json.quote(&remote_entry_sig) +
+        ",\"remote_registry_hash\":" + json.quote(&remote_hash) +
+        ",\"source\":" + json.quote(&source) +
+        ",\"ts\":" + strconv.itoa(time.now_time().unix()) +
+        ",\"v\":4}\n"
+    write_quiet(home + "/relays.equivocation.json", fraud)
+}
+
+pub fn load_local_registry_head(home string) RegistryHead {
+    def_h := RegistryHead{
+        epoch: BUILTIN_REGISTRY_EPOCH,
+        prev_hash: BUILTIN_REGISTRY_PREV_HASH,
+        registry_hash: BUILTIN_REGISTRY_HASH,
+        entry_sig: BUILTIN_REGISTRY_ENTRY_SIG
+    }
+    if home.len == 0 { << def_h }
+    raw := os.read(home + "/relays_head.json") >>> (err) {
+        ep_only := load_local_registry_epoch_legacy(home + "")
+        if ep_only > BUILTIN_REGISTRY_EPOCH {
+            << RegistryHead{epoch: ep_only, prev_hash: "", registry_hash: "", entry_sig: ""}
+        }
+        << def_h
+    }
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << def_h }
+    rt := doc.root()
+    ep := json_int_or(&doc, doc.get(rt, "epoch"), BUILTIN_REGISTRY_EPOCH)
+    ph := json_str_or(&doc, doc.get(rt, "prev_registry_hash"), BUILTIN_REGISTRY_PREV_HASH)
+    rh := json_str_or(&doc, doc.get(rt, "registry_hash"), BUILTIN_REGISTRY_HASH)
+    es := json_str_or(&doc, doc.get(rt, "entry_sig"), BUILTIN_REGISTRY_ENTRY_SIG)
+    if ep < BUILTIN_REGISTRY_EPOCH { << def_h }
+    << RegistryHead{epoch: ep, prev_hash: ph, registry_hash: rh, entry_sig: es}
+}
+
+fn load_local_registry_epoch_legacy(home string) int {
+    raw := os.read(home + "/relays_epoch.txt") >>> (err) { << BUILTIN_REGISTRY_EPOCH }
+    v := strconv.atoi(&strings.trim_space(&raw)) >>> (err) { << BUILTIN_REGISTRY_EPOCH }
+    if v < BUILTIN_REGISTRY_EPOCH { << BUILTIN_REGISTRY_EPOCH }
+    << v
+}
+
+pub fn load_local_registry_epoch(home string) int {
+    hd := load_local_registry_head(home + "")
+    << hd.epoch
+}
+
+pub fn lookup_hash_in_local_chain(home string, target_epoch int) string {
+    if target_epoch == BUILTIN_REGISTRY_EPOCH {
+        << BUILTIN_REGISTRY_HASH
+    }
+    hd := load_local_registry_head(home + "")
+    if target_epoch == hd.epoch && hd.registry_hash.len == 64 {
+        << hd.registry_hash
+    }
+    if home.len == 0 { << "" }
+    raw_c := os.read(home + "/relays-chain.json") >>> (err) { << "" }
+    doc := json.parse(&raw_c)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << "" }
+    arr := doc.get(doc.root(), "entries")
+    if !doc.is_list(arr) { << "" }
+    for i in 0:doc.count(arr) {
+        en := doc.at(arr, i)
+        if json_int_or(&doc, doc.get(en, "epoch"), -1) == target_epoch {
+            << json_str_or(&doc, doc.get(en, "registry_hash"), "")
+        }
+    }
+    << ""
+}
+
+// Returns: 0 = consistent/unknown, 8 = invalid peer sig, 9 = split-view equivocation proven!
+pub fn check_gossip_registry_head(
+    home string,
+    peer_epoch int,
+    peer_hash string,
+    peer_entry_sig string,
+    source string
+) int {
+    if peer_epoch <= 0 || peer_hash.len == 0 || peer_entry_sig.len == 0 { << 0 }
+    if !verify_registry_entry_sig_b64(peer_hash + "", peer_entry_sig + "") {
+        << 8
+    }
+    known_h := lookup_hash_in_local_chain(home + "", peer_epoch)
+    if known_h.len == 64 && known_h != peer_hash {
+        record_registry_equivocation(home + "", peer_epoch, known_h, peer_hash + "", peer_entry_sig + "", source + "")
+        << 9
+    }
+    << 0
+}
+
+pub fn verify_live_relay_handshake(http_base string, expected_relay_id string, expected_pk_b64 string, timeout_sec int) RelayLiveRes {
+    << verify_live_relay_handshake_with_home("", http_base, expected_relay_id, expected_pk_b64, timeout_sec)
+}
+
+pub fn verify_live_relay_handshake_with_home(
+    home string,
+    http_base string,
+    expected_relay_id string,
+    expected_pk_b64 string,
+    timeout_sec int
+) RelayLiveRes {
+    if home.len > 0 && is_registry_equivocation_frozen(home + "") {
+        << RelayLiveRes{ok: false, equivocation: true, err_code: "ERR_REGISTRY_EQUIVOCATION_FROZEN", err_msg: "local relay registry frozen due to prior split-view equivocation", relay_id: "", pk_id_b64: "", tier: "", region: ""}
+    }
+    ch_bytes := rand.read(16) >>> (err) {
+        << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_RNG", err_msg: err.msg(), relay_id: "", pk_id_b64: "", tier: "", region: ""}
+    }
+    ch_hex := hex.encode_to_string(ch_bytes)
+    empty := ""
+    r := http_call_anon(http_base + "", timeout_sec, "GET", "/v4/status?challenge=" + ch_hex, &empty, "")
+    if !r.ok {
+        << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_NETWORK", err_msg: "status request failed: " + r.err_msg, relay_id: "", pk_id_b64: "", tier: "", region: ""}
+    }
+    doc := json.parse(&r.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_PROTO", err_msg: "invalid status json", relay_id: "", pk_id_b64: "", tier: "", region: ""}
+    }
+    rt := doc.root()
+    rid := json_str_or(&doc, doc.get(rt, "relay_id"), "")
+    pk_b64 := json_str_or(&doc, doc.get(rt, "pk_id"), "")
+    ts := json_int_or(&doc, doc.get(rt, "ts"), 0)
+    sig_b64 := json_str_or(&doc, doc.get(rt, "challenge_sig"), "")
+    tier := json_str_or(&doc, doc.get(rt, "tier"), "seed")
+    region := json_str_or(&doc, doc.get(rt, "region"), "local")
+
+    if expected_relay_id.len > 0 && rid != expected_relay_id {
+        << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_RELAY_ID_MISMATCH", err_msg: "relay_id mismatch against registry", relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
+    }
+    if expected_pk_b64.len > 0 && pk_b64 != expected_pk_b64 {
+        << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_RELAY_KEY_MISMATCH", err_msg: "live relay pk_id does not match registered microlog key", relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
+    }
+    if expected_pk_b64.len == 0 {
+        evs := parse_events_json_array(&r.body)
+        mst := verify_microlog_chain(&evs, 1)
+        if !mst.ok || mst.revoked || mst.agent_id != rid || mst.pk_id_b64 != pk_b64 {
+            << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_RELAY_MICROLOG", err_msg: "unpinned seed failed microlog verification", relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
+        }
+    }
+    now := time.now_time().unix()
+    $skew := now - ts
+    if skew < 0 { skew = -skew }
+    if skew > 300 {
+        << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_CLOCK_SKEW", err_msg: "relay status timestamp out of window", relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
+    }
+    pk_raw := base64.decode_string(pk_b64 + "") >>> (err) {
+        << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_RELAY_HANDSHAKE_SIG", err_msg: "invalid pk_id base64", relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
+    }
+    sig_raw := base64.decode_string(sig_b64) >>> (err) {
+        << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_RELAY_HANDSHAKE_SIG", err_msg: "invalid challenge_sig base64", relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
+    }
+    pre := "fatext-v4-relay-hello\n" + rid + "\n" + ch_hex + "\n" + strconv.itoa(ts)
+    if !schnorr_verify_bytes(&pk_raw, &pre, &sig_raw) {
+        << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_RELAY_HANDSHAKE_SIG", err_msg: "live relay challenge Schnorr signature failed", relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
+    }
+
+    // Cross-check gossiped registry_head if advertised by seed!
+    if doc.has(rt, "registry_head") {
+        rh_n := doc.get(rt, "registry_head")
+        if doc.is_dict(rh_n) {
+            p_ep := json_int_or(&doc, doc.get(rh_n, "epoch"), 0)
+            p_hash := json_str_or(&doc, doc.get(rh_n, "registry_hash"), "")
+            p_esig := json_str_or(&doc, doc.get(rh_n, "entry_sig"), "")
+            g_rc := check_gossip_registry_head(home + "", p_ep, p_hash, p_esig, http_base + "")
+            if g_rc == 9 {
+                << RelayLiveRes{ok: false, equivocation: true, err_code: "ERR_REGISTRY_EQUIVOCATION", err_msg: "live seed gossiped conflicting cold-key-signed registry_hash at epoch " + strconv.itoa(p_ep), relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
+            }
+            if g_rc == 8 {
+                << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_RELAY_REGISTRY_HEAD_SIG", err_msg: "live seed advertised forged registry_head signature", relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
+            }
+        }
+    }
+
+    << RelayLiveRes{ok: true, equivocation: false, err_code: "", err_msg: "", relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
+}
+
+pub fn load_active_relays(home string) []RelayEntry {
+    if is_registry_equivocation_frozen(home + "") {
+        << builtin_public_relays()
+    }
+    raw_j := os.read(home + "/relays.json") >>> (err) { << builtin_public_relays() }
+    raw_s := os.read(home + "/relays.json.sig") >>> (err) { << builtin_public_relays() }
+    res := verify_relays_registry_blob(&raw_j, raw_s, BUILTIN_REGISTRY_EPOCH, BUILTIN_REGISTRY_HASH, 0)
+    if res.ok && res.relays.len > 0 {
+        << clone_relay_list(&res.relays)
+    }
+    << builtin_public_relays()
+}
+
+fn companion_chain_target(src string) string {
+    if strings.has_suffix(&src, "relays.json") {
+        << src[0:(src.len - 11)] + "relays-chain.json"
+    }
+    sl := strings.last_index(&src, "/")
+    if sl >= 0 {
+        << src[0:(sl + 1)] + "relays-chain.json"
+    }
+    << "relays-chain.json"
+}
+
+pub fn sync_relay_registry(opts &CliOpts, home string, src_override string, now_override int) RegistryVerifyRes {
+    if is_registry_equivocation_frozen(home + "") {
+        << RegistryVerifyRes{
+            ok: false, equivocation: true, err_code: "ERR_REGISTRY_EQUIVOCATION_FROZEN",
+            err_msg: "local relay registry is frozen due to prior split-view equivocation proof",
+            epoch: 0, prev_hash: "", state_hash: "", registry_hash: "", entry_sig: "",
+            generated_at: 0, expires_at: 0, relays: []RelayEntry{}, revoked_ids: []string{}
+        }
+    }
+
+    $src := strings.trim_space(&src_override)
+    if src.len == 0 { src = strings.trim_space(&opts.relay_registry_url) }
+    if src.len == 0 { src = default_static_site_url() + "/.well-known/relays.json" }
+
+    $relays_json := ""
+    $sig_b64 := ""
+    $chain_json := ""
+    $chain_sig_b64 := ""
+    $is_local := false
+    $local_fpath := ""
+
+    f_pref := "file" + ":" + "//"
+    if strings.has_prefix(&src, f_pref + "") {
+        is_local = true
+        local_fpath = src[f_pref.len:src.len]
+    } else if strings.has_prefix(&src, "/") || strings.has_prefix(&src, "./") || strings.has_prefix(&src, "../") {
+        is_local = true
+        local_fpath = src + ""
+    }
+
+    if is_local {
+        relays_json = os.read(local_fpath + "") >>> (err) {
+            << RegistryVerifyRes{ok: false, equivocation: false, err_code: "ERR_IO", err_msg: err.msg(), epoch: 0, prev_hash: "", state_hash: "", registry_hash: "", entry_sig: "", generated_at: 0, expires_at: 0, relays: []RelayEntry{}, revoked_ids: []string{}}
+        }
+        sig_b64 = os.read(local_fpath + ".sig") >>> (err) {
+            << RegistryVerifyRes{ok: false, equivocation: false, err_code: "ERR_IO", err_msg: err.msg(), epoch: 0, prev_hash: "", state_hash: "", registry_hash: "", entry_sig: "", generated_at: 0, expires_at: 0, relays: []RelayEntry{}, revoked_ids: []string{}}
+        }
+    } else {
+        $base := src + ""
+        $path := "/.well-known/relays.json"
+        wk := strings.index_of(&src, "/.well-known/")
+        if wk > 0 {
+            base = src[0:wk]
+            path = src[wk:src.len]
+        }
+        empty := ""
+        rj := http_call_anon(base + "", opts.timeout_sec, "GET", path + "", &empty, "")
+        rs := http_call_anon(base + "", opts.timeout_sec, "GET", path + ".sig", &empty, "")
+        if !rj.ok || !rs.ok {
+            << RegistryVerifyRes{ok: false, equivocation: false, err_code: "ERR_NETWORK", err_msg: "failed to fetch relays.json or .sig", epoch: 0, prev_hash: "", state_hash: "", registry_hash: "", entry_sig: "", generated_at: 0, expires_at: 0, relays: []RelayEntry{}, revoked_ids: []string{}}
+        }
+        relays_json = rj.body + ""
+        sig_b64 = rs.body + ""
+    }
+
+    local_hd := load_local_registry_head(home + "")
+    $now_ts := now_override
+    if now_ts <= 0 { now_ts = time.now_time().unix() }
+
+    // Pre-check if incoming relays.json equivocates against ANY historical epoch in our local chain!
+    pre_doc := json.parse(&relays_json)
+    if pre_doc.ok() && pre_doc.is_dict(pre_doc.root()) {
+        prt := pre_doc.root()
+        in_ep := json_int_or(&pre_doc, pre_doc.get(prt, "registry_epoch"), -1)
+        in_rh := json_str_or(&pre_doc, pre_doc.get(prt, "registry_hash"), "")
+        in_es := json_str_or(&pre_doc, pre_doc.get(prt, "entry_sig"), "")
+        g_rc := check_gossip_registry_head(home + "", in_ep, in_rh + "", in_es + "", src + "")
+        if g_rc == 9 {
+            << RegistryVerifyRes{
+                ok: false, equivocation: true, err_code: "ERR_REGISTRY_EQUIVOCATION",
+                err_msg: "split-view equivocation detected at epoch " + strconv.itoa(in_ep),
+                epoch: in_ep, prev_hash: "", state_hash: "", registry_hash: in_rh, entry_sig: in_es,
+                generated_at: 0, expires_at: 0, relays: []RelayEntry{}, revoked_ids: []string{}
+            }
+        }
+    }
+
+    res := verify_relays_registry_blob(&relays_json, sig_b64 + "", local_hd.epoch, local_hd.registry_hash + "", now_ts)
+    if !res.ok {
+        if res.equivocation {
+            record_registry_equivocation(home + "", res.epoch, local_hd.registry_hash + "", res.registry_hash + "", res.entry_sig + "", src + "")
+        }
+        << res
+    }
+
+    // Fetch & strictly verify companion relays-chain.json + .sig from Genesis (epoch 1 -> res.epoch)!
+    if is_local {
+        cpath := companion_chain_target(local_fpath + "")
+        chain_json = os.read(cpath + "") >>> (err) {
+            << RegistryVerifyRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_MISSING", err_msg: "missing companion relays-chain.json: " + err.msg(), epoch: res.epoch, prev_hash: "", state_hash: "", registry_hash: "", entry_sig: "", generated_at: 0, expires_at: 0, relays: []RelayEntry{}, revoked_ids: []string{}}
+        }
+        chain_sig_b64 = os.read(cpath + ".sig") >>> (err) {
+            << RegistryVerifyRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_MISSING", err_msg: "missing companion relays-chain.json.sig: " + err.msg(), epoch: res.epoch, prev_hash: "", state_hash: "", registry_hash: "", entry_sig: "", generated_at: 0, expires_at: 0, relays: []RelayEntry{}, revoked_ids: []string{}}
+        }
+    } else {
+        $base := src + ""
+        $cpath := "/.well-known/relays-chain.json"
+        wk := strings.index_of(&src, "/.well-known/")
+        if wk > 0 {
+            base = src[0:wk]
+            cpath = companion_chain_target(src[wk:src.len])
+        }
+        empty := ""
+        cj := http_call_anon(base + "", opts.timeout_sec, "GET", cpath + "", &empty, "")
+        cs := http_call_anon(base + "", opts.timeout_sec, "GET", cpath + ".sig", &empty, "")
+        if !cj.ok || !cs.ok {
+            << RegistryVerifyRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_NETWORK", err_msg: "failed to fetch relays-chain.json or .sig", epoch: res.epoch, prev_hash: "", state_hash: "", registry_hash: "", entry_sig: "", generated_at: 0, expires_at: 0, relays: []RelayEntry{}, revoked_ids: []string{}}
+        }
+        chain_json = cj.body + ""
+        chain_sig_b64 = cs.body + ""
+    }
+
+    cres := verify_relays_chain_blob(&chain_json, chain_sig_b64 + "", local_hd.epoch, local_hd.registry_hash + "", res.epoch, res.registry_hash + "")
+    if !cres.ok {
+        if cres.equivocation {
+            record_registry_equivocation(home + "", cres.head_epoch, local_hd.registry_hash + "", cres.head_hash + "", res.entry_sig + "", src + "")
+        }
+        << RegistryVerifyRes{
+            ok: false, equivocation: cres.equivocation, err_code: cres.err_code, err_msg: cres.err_msg,
+            epoch: res.epoch, prev_hash: res.prev_hash, state_hash: res.state_hash,
+            registry_hash: res.registry_hash, entry_sig: res.entry_sig,
+            generated_at: res.generated_at, expires_at: res.expires_at,
+            relays: []RelayEntry{}, revoked_ids: []string{}
+        }
+    }
+
+    mkdir_all_quiet(home + "")
+    write_quiet(home + "/relays.json", relays_json + "")
+    write_quiet(home + "/relays.json.sig", sig_b64 + "")
+    write_quiet(home + "/relays-chain.json", chain_json + "")
+    write_quiet(home + "/relays-chain.json.sig", chain_sig_b64 + "")
+    write_quiet(home + "/relays_epoch.txt", strconv.itoa(res.epoch) + "\n")
+    head_doc := "{\"entry_sig\":" + json.quote(&res.entry_sig) +
+        ",\"epoch\":" + strconv.itoa(res.epoch) +
+        ",\"prev_registry_hash\":" + json.quote(&res.prev_hash) +
+        ",\"registry_hash\":" + json.quote(&res.registry_hash) +
+        ",\"v\":4}\n"
+    write_quiet(home + "/relays_head.json", head_doc)
+    for i in 0:res.revoked_ids.len {
+        remove_quiet(home + "/peers/" + res.revoked_ids[i] + ".json")
+    }
+    << res
+}

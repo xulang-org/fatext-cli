@@ -1,0 +1,875 @@
+@main
+
+#crypto/kem
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#net/http
+#strconv
+#strings
+#time
+
+struct OnionHdrRes {
+    ok bool
+    cleaned string
+}
+
+fn onion_path_is_safe(tpath &string) bool {
+    if tpath.len == 0 || tpath.len > 512 { << false }
+    if strings.contains(tpath, "..") || strings.contains(tpath, "?") || strings.contains(tpath, "#") {
+        << false
+    }
+    for i in 0:tpath.len {
+        b := tpath[i] & 255
+        ok_ch := (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 47 || b == 95 || b == 45 || b == 46
+        if !ok_ch { << false }
+    }
+    if strings.has_prefix(tpath, "/v4/dropbox/") || strings.has_prefix(tpath, "/v4/topics/") || strings.has_prefix(tpath, "/v4/rooms/") {
+        << true
+    }
+    << strings.has_prefix(tpath, "/v4/prekeys/") && strings.has_suffix(tpath, "/claim")
+}
+
+fn onion_whitelist_headers(raw &string) OnionHdrRes {
+    if raw.len == 0 { << OnionHdrRes{ok: true, cleaned: ""} }
+    allowed := ["x-ring-sig", "x-ring-pks", "x-ring-slot", "x-agent-id", "x-timestamp", "x-signature", "x-microlog-b64", "x-mbx-pk"]
+    lines := strings.split(raw, "\n")
+    $out := ""
+    for i in 0:lines.len {
+        $ln := lines[i] + ""
+        if strings.has_suffix(&ln, "\r") {
+            ln = ln[0:(ln.len - 1)]
+        }
+        if strings.contains(&ln, "\r") {
+            << OnionHdrRes{ok: false, cleaned: ""}
+        }
+        for j in 0:ln.len {
+            b := ln[j] & 255
+            if b < 32 || b == 127 {
+                << OnionHdrRes{ok: false, cleaned: ""}
+            }
+        }
+        if strings.trim_space(&ln).len == 0 { -> }
+        col := strings.index_of(&ln, ":")
+        if col <= 0 {
+            << OnionHdrRes{ok: false, cleaned: ""}
+        }
+        hname := strings.to_lower(&strings.trim_space(&ln[0:col]))
+        hval := strings.trim_space(&ln[(col + 1):ln.len])
+        if !str_in_list(&allowed, &hname) {
+            << OnionHdrRes{ok: false, cleaned: ""}
+        }
+        out = out + hname + ": " + hval + "\r\n"
+    }
+    << OnionHdrRes{ok: true, cleaned: out}
+}
+
+fn seed_verify_blind_mbx_schnorr(c &http.Context, mbx_id string, body &string) bool {
+    mpk := strings.trim_space(&c.header("x-mbx-pk"))
+    ts_s := strings.trim_space(&c.header("x-timestamp"))
+    sig := strings.trim_space(&c.header("x-signature"))
+    if mpk.len == 0 || ts_s.len == 0 || sig.len == 0 { << false }
+    if !verify_blind_mailbox_pk(mbx_id + "", mpk + "") { << false }
+    ts := strconv.atoi(&ts_s) >>> (err) { << false }
+    now := time.now_time().unix()
+    $skew := now - ts
+    if skew < 0 { skew = -skew }
+    if skew > 300 { << false }
+    << verify_http_v4(mpk, c.method(), c.raw_path(), ts_s, body, sig)
+}
+
+pub fn handle_room_post_body(st &SeedState, c http.Context, rid string, body &string) {
+    doc := json.parse(body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+        <<
+    }
+    rt := doc.root()
+    ep := json_int_or(&doc, doc.get(rt, "epoch"), 1)
+    tp := json_str_or(&doc, doc.get(rt, "type"), "")
+    $ring_canon := ""
+
+    if tp == "init" {
+        cid := json_str_or(&doc, doc.get(rt, "creator_id"), "")
+        cpk := json_str_or(&doc, doc.get(rt, "creator_pk"), "")
+        admins := json_str_list(&doc, doc.get(rt, "admins"))
+        mids := json_str_list(&doc, doc.get(rt, "member_ids"))
+        mpks := json_str_list(&doc, doc.get(rt, "member_pks"))
+        sig_s := json_str_or(&doc, doc.get(rt, "sig"), "")
+        u_init := "{\"admins\":" + format_str_array_json(&admins) +
+            ",\"creator_id\":" + json.quote(&cid) +
+            ",\"creator_pk\":" + json.quote(&cpk) +
+            ",\"epoch\":1,\"member_ids\":" + format_str_array_json(&mids) +
+            ",\"member_pks\":" + format_str_array_json(&mpks) +
+            ",\"room_id\":" + json.quote(&rid) + ",\"type\":\"init\",\"v\":4}"
+        pre_i := "fatext-v4-room-init\n" + u_init
+        pk_r := base64.decode_string(cpk + "") >>> (err) {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+            <<
+        }
+        sg_r := base64.decode_string(sig_s + "") >>> (err) {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+            <<
+        }
+        if !schnorr_verify_bytes(&pk_r, &pre_i, &sg_r) {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+            <<
+        }
+        if !seed_check_agent_scope(st, cid + "", "room") {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+            <<
+        }
+        sorted := sort_unique_pks_b64(&mpks)
+        ring_canon = format_str_array_json(&sorted)
+        rep := seed_store_call(st, STORE_ROOM_INIT, rid, ring_canon, body + "", 1)
+        seed_reply_json(c, rep.code, rep.body)
+        <<
+    }
+
+    if tp == "admin_sync" {
+        aid := json_str_or(&doc, doc.get(rt, "actor_id"), "")
+        apk := json_str_or(&doc, doc.get(rt, "actor_pk"), "")
+        admins := json_str_list(&doc, doc.get(rt, "admins"))
+        mids := json_str_list(&doc, doc.get(rt, "member_ids"))
+        mpks := json_str_list(&doc, doc.get(rt, "member_pks"))
+        sig_s := json_str_or(&doc, doc.get(rt, "sig"), "")
+        u_sync := "{\"actor_id\":" + json.quote(&aid) +
+            ",\"actor_pk\":" + json.quote(&apk) +
+            ",\"admins\":" + format_str_array_json(&admins) +
+            ",\"epoch\":" + strconv.itoa(ep) +
+            ",\"member_ids\":" + format_str_array_json(&mids) +
+            ",\"member_pks\":" + format_str_array_json(&mpks) +
+            ",\"room_id\":" + json.quote(&rid) + ",\"type\":\"admin_sync\",\"v\":4}"
+        pre_s := "fatext-v4-room-admin-sync\n" + u_sync
+        pk_r := base64.decode_string(apk + "") >>> (err) {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+            <<
+        }
+        sg_r := base64.decode_string(sig_s + "") >>> (err) {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+            <<
+        }
+        if !schnorr_verify_bytes(&pk_r, &pre_s, &sg_r) {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+            <<
+        }
+        if !seed_check_agent_scope(st, aid + "", "room") {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+            <<
+        }
+        sorted := sort_unique_pks_b64(&mpks)
+        ring_canon = format_str_array_json(&sorted)
+        rep := seed_store_call(st, STORE_ROOM_ADMIN_SYNC, rid, ring_canon, body + "", ep)
+        seed_reply_json(c, rep.code, rep.body)
+        <<
+    }
+
+    if tp == "rekey" {
+        cid := json_str_or(&doc, doc.get(rt, "committer_id"), "")
+        cpk := json_str_or(&doc, doc.get(rt, "committer_pk"), "")
+        mids := json_str_list(&doc, doc.get(rt, "member_ids"))
+        mpks := json_str_list(&doc, doc.get(rt, "member_pks"))
+        meks := json_str_list(&doc, doc.get(rt, "member_eks"))
+        par_ch := json_str_or(&doc, doc.get(rt, "parent_commit"), "")
+        teks := json_str_list(&doc, doc.get(rt, "tree_eks"))
+        tboxes := json_stringify_node(&doc, doc.get(rt, "tree_boxes"))
+        ch := json_str_or(&doc, doc.get(rt, "commit_hash"), "")
+        csig := json_str_or(&doc, doc.get(rt, "sig"), "")
+        unsigned_rekey := "{\"committer_id\":" + json.quote(&cid) +
+            ",\"committer_pk\":" + json.quote(&cpk) +
+            ",\"epoch\":" + strconv.itoa(ep) +
+            ",\"member_eks\":" + format_str_array_json(&meks) +
+            ",\"member_ids\":" + format_str_array_json(&mids) +
+            ",\"member_pks\":" + format_str_array_json(&mpks) +
+            ",\"parent_commit\":" + json.quote(&par_ch) +
+            ",\"proto\":\"PQ-TreeKEM-v4\"" +
+            ",\"room_id\":" + json.quote(&rid) +
+            ",\"tree_boxes\":" + tboxes +
+            ",\"tree_eks\":" + format_str_array_json(&teks) +
+            ",\"type\":\"rekey\",\"v\":4}"
+        exp_ch := hex.encode_to_string(sha3.sum256_bytes(unsigned_rekey + ""))
+        if ch.len != 64 || exp_ch != ch {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_REKEY_HASH\",\"ok\":false}")
+            <<
+        }
+        pk_c := base64.decode_string(cpk + "") >>> (err) {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_REKEY_SIG\",\"ok\":false}")
+            <<
+        }
+        sg_c := base64.decode_string(csig + "") >>> (err) {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_REKEY_SIG\",\"ok\":false}")
+            <<
+        }
+        spre := "fatext-v4-room-rekey\n" + ch
+        if !schnorr_verify_bytes(&pk_c, &spre, &sg_c) {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_REKEY_SIG\",\"ok\":false}")
+            <<
+        }
+        if !seed_check_agent_scope(st, cid + "", "room") {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+            <<
+        }
+        sorted := sort_unique_pks_b64(&mpks)
+        ring_canon = format_str_array_json(&sorted)
+    } else if tp == "msg" {
+        auth_m := json_str_or(&doc, doc.get(rt, "auth"), "")
+        env_s := json_stringify_node(&doc, doc.get(rt, "envelope"))
+        env_h := hex.encode_to_string(sha3.sum256_bytes(env_s))
+        sig_s := json_str_or(&doc, doc.get(rt, "sig"), "")
+        if auth_m == "ring_lsag" {
+            rb64 := json_str_list(&doc, doc.get(rt, "ring"))
+            ring_canon = format_str_array_json(&rb64)
+            sl := json_str_or(&doc, doc.get(rt, "slot"), "0")
+            sc := scope_room_anon(rid + "", ep, sl)
+            if ring_verify_lsag_b64(&rb64, sc, &env_h, sig_s).len == 0 {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_RING_SIG\",\"ok\":false}")
+                <<
+            }
+        } else if auth_m == "ring_sag" {
+            rb64 := json_str_list(&doc, doc.get(rt, "ring"))
+            ring_canon = format_str_array_json(&rb64)
+            if !ring_verify_sag_b64(&rb64, &env_h, sig_s) {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_RING_SIG\",\"ok\":false}")
+                <<
+            }
+        } else if auth_m == "schnorr" {
+            aid := json_str_or(&doc, doc.get(rt, "author_id"), "")
+            apk := json_str_or(&doc, doc.get(rt, "author_pk"), "")
+            pk_r := base64.decode_string(apk + "") >>> (err) {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+                <<
+            }
+            sg_r := base64.decode_string(sig_s + "") >>> (err) {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+                <<
+            }
+            if !schnorr_verify_bytes(&pk_r, &env_h, &sg_r) {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+                <<
+            }
+            if !seed_check_agent_scope(st, aid + "", "room") {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+                <<
+            }
+        }
+    } else {
+        seed_reply_json(c, 400, "{\"code\":\"ERR_UNKNOWN_ROOM_EVENT\",\"ok\":false}")
+        <<
+    }
+    rep := seed_store_call(st, STORE_ROOM_POST, rid, ring_canon, body + "", ep)
+    seed_reply_json(c, rep.code, rep.body)
+}
+
+pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p string) {
+    body := c.body()
+    if body.len > 131072 {
+        seed_reply_json(c, 413, "{\"code\":\"ERR_PAYLOAD_TOO_LARGE\",\"ok\":false}")
+        <<
+    }
+
+    if strings.has_prefix(&p, "/v4/federation/") {
+        handle_federation_route(st, c, meth + "", p + "", &body)
+        <<
+    }
+
+    if meth == "POST" && p == "/v4/admin/promote" {
+        if !seed_verify_http_schnorr(st, &c, st.relay_id + "", &body) {
+            seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+            <<
+        }
+        pdoc := json.parse(&body)
+        if !pdoc.ok() || !pdoc.is_dict(pdoc.root()) {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+            <<
+        }
+        rt := pdoc.root()
+        tid := json_str_or(&pdoc, pdoc.get(rt, "agent_id"), "")
+        prom := json_bool_or(&pdoc, pdoc.get(rt, "promoted"), true)
+        lbl := json_str_or(&pdoc, pdoc.get(rt, "promo_label"), "Sponsored")
+        if !is_valid_self_agent_id(&tid) {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_INVALID_ID\",\"ok\":false}")
+            <<
+        }
+        $en := 0
+        if prom { en = 1 }
+        rep := seed_store_call(st, STORE_PROMO_SET, tid + "", lbl + "", "", en)
+        seed_reply_json(c, rep.code, rep.body)
+        <<
+    }
+
+    if strings.has_prefix(&p, "/v4/delegations/") {
+        aid := p[16:p.len]
+        if !is_valid_self_agent_id(&aid) {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_INVALID_ID\",\"ok\":false}")
+            <<
+        }
+        if meth == "POST" {
+            dr := verify_agent_delegation_json(&body, st.min_pow_bits)
+            if !dr.ok || dr.agent_id != aid {
+                seed_reply_json(c, 403, "{\"code\":" + json.quote(&dr.err_code) + ",\"error\":" + json.quote(&dr.err_msg) + ",\"ok\":false}")
+                <<
+            }
+            if !seed_verify_http_schnorr(st, &c, dr.owner_id + "", &body) {
+                seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                <<
+            }
+            ddoc := json.parse(&body)
+            if ddoc.ok() && ddoc.has(ddoc.root(), "owner_microlog") {
+                om_raw := json_stringify_node(&ddoc, ddoc.get(ddoc.root(), "owner_microlog"))
+                om_evs := parse_events_json_array(&om_raw)
+                _ := merge_peer_microlog(st.home_dir + "", &om_evs, st.min_pow_bits)
+            }
+            rep := seed_store_call(st, STORE_DELEGATION_PUT, aid + "", dr.owner_id + "", body + "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+        if meth == "GET" {
+            rep := seed_store_call(st, STORE_DELEGATION_GET, aid + "", "", "", 0)
+            if rep.code != 200 {
+                seed_reply_json(c, rep.code, rep.body)
+                <<
+            }
+            gdoc := json.parse(&rep.body)
+            is_pub := json_bool_or(&gdoc, gdoc.get(gdoc.root(), "public"), false)
+            if !is_pub {
+                oid := json_str_or(&gdoc, gdoc.get(gdoc.get(gdoc.root(), "delegation"), "owner_id"), "")
+                ok_a := seed_verify_http_schnorr(st, &c, aid + "", &body)
+                ok_o := seed_verify_http_schnorr(st, &c, oid + "", &body)
+                if !ok_a && !ok_o {
+                    seed_reply_json(c, 403, "{\"code\":\"ERR_DELEGATION_PRIVATE\",\"ok\":false}")
+                    <<
+                }
+            }
+            seed_reply_json(c, 200, rep.body)
+            <<
+        }
+    }
+
+    if meth == "GET" && p == "/v4/topics" {
+        rep := seed_store_call(st, STORE_TOPICS_LIST, "", "", "", 0)
+        seed_reply_json(c, rep.code, rep.body)
+        <<
+    }
+
+    if meth == "GET" && p == "/v4/directory" {
+        q_v := c.query_value("q")
+        k_v := c.query_value("kind")
+        o_v := c.query_value("owner")
+        t_v := c.query_value("tag")
+        ip_raw := strings.to_lower(&strings.trim_space(&c.query_value("include_promoted")))
+        $ip_int := 1
+        if ip_raw == "false" || ip_raw == "0" { ip_int = 0 }
+        flt := "{\"kind\":" + json.quote(&k_v) +
+            ",\"owner\":" + json.quote(&o_v) +
+            ",\"q\":" + json.quote(&q_v) +
+            ",\"tag\":" + json.quote(&t_v) + "}"
+        rep := seed_store_call(st, STORE_DIRECTORY_LIST, "", "", flt, ip_int)
+        seed_reply_json(c, rep.code, rep.body)
+        <<
+    }
+
+    if strings.has_prefix(&p, "/v4/profiles/") {
+        pid := p[13:p.len]
+        if !is_valid_self_agent_id(&pid) {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_INVALID_ID\",\"ok\":false}")
+            <<
+        }
+        if meth == "GET" {
+            if seed_is_peer_revoked(st, pid + "") {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_IDENTITY_REVOKED\",\"ok\":false}")
+                <<
+            }
+            rep := seed_store_call(st, STORE_PROFILE_GET, pid, "", "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+        if meth == "POST" {
+            if !seed_verify_http_schnorr(st, &c, pid + "", &body) {
+                seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                <<
+            }
+            vp := verify_signed_profile_json(&body, st.min_pow_bits)
+            if !vp.ok || vp.agent_id != pid {
+                seed_reply_json(c, 403, "{\"code\":" + json.quote(&vp.err_code) + ",\"error\":" + json.quote(&vp.err_msg) + ",\"ok\":false}")
+                <<
+            }
+            if vp.promoted {
+                prep := seed_store_call(st, STORE_PROMO_CHECK, pid + "", "", "", 0)
+                if prep.code != 200 {
+                    seed_reply_json(c, 403, prep.body)
+                    <<
+                }
+            }
+            evs := parse_events_json_array(&body)
+            _ := merge_peer_microlog(st.home_dir + "", &evs, st.min_pow_bits)
+            rep := seed_store_call(st, STORE_PROFILE_PUT, pid, "", body + "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+    }
+
+    if strings.has_prefix(&p, "/v4/devices/") {
+        rest_d := p[12:p.len]
+        if meth == "POST" && strings.has_suffix(&rest_d, "/revoke") {
+            oid := rest_d[0:(rest_d.len - 7)]
+            if !seed_verify_http_schnorr(st, &c, oid + "", &body) {
+                seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                <<
+            }
+            doc := json.parse(&body)
+            if !doc.ok() || !doc.is_dict(doc.root()) {
+                seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+                <<
+            }
+            rt := doc.root()
+            did := json_str_or(&doc, doc.get(rt, "device_id"), "")
+            r_owner := json_str_or(&doc, doc.get(rt, "owner_id"), "")
+            reason := json_str_or(&doc, doc.get(rt, "reason"), "")
+            ts := json_int_or(&doc, doc.get(rt, "ts"), 0)
+            sig_o := json_str_or(&doc, doc.get(rt, "sig_owner"), "")
+            $opk_b64 := seed_lookup_peer_pk(st, oid + "")
+            if opk_b64.len == 0 {
+                mb64_r := strings.trim_space(&c.header("x-microlog-b64"))
+                if mb64_r.len > 0 {
+                    mraw_r := base64.decode_string(mb64_r) >>> (err) {
+                        seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+                        <<
+                    }
+                    revs_r := parse_events_json_array(&mraw_r)
+                    rmst_r := verify_microlog_chain(&revs_r, st.min_pow_bits)
+                    if rmst_r.ok && !rmst_r.revoked && rmst_r.agent_id == oid {
+                        opk_b64 = rmst_r.pk_id_b64 + ""
+                    }
+                }
+            }
+            u_rev := "{\"device_id\":" + json.quote(&did) +
+                ",\"owner_id\":" + json.quote(&r_owner) +
+                ",\"reason\":" + json.quote(&reason) +
+                ",\"ts\":" + strconv.itoa(ts) +
+                ",\"type\":\"device_revoke\",\"v\":4}"
+            pre := "fatext-v4-device-revoke\n" + u_rev
+            pk_r := base64.decode_string(opk_b64) >>> (err) {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+                <<
+            }
+            sg_r := base64.decode_string(sig_o) >>> (err) {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+                <<
+            }
+            if r_owner != oid || !schnorr_verify_bytes(&pk_r, &pre, &sg_r) {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+                <<
+            }
+            rep := seed_store_call(st, STORE_DEVICE_REVOKE, oid, did, body + "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+        oid := rest_d + ""
+        if meth == "GET" {
+            rep := seed_store_call(st, STORE_DEVICE_LIST, oid, "", "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+        if meth == "POST" {
+            if !seed_verify_http_schnorr(st, &c, oid + "", &body) {
+                seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                <<
+            }
+            vr := verify_device_cert_json(&body, st.min_pow_bits)
+            if !vr.ok || vr.owner_id != oid {
+                seed_reply_json(c, 403, "{\"code\":" + json.quote(&vr.err_code) + ",\"error\":" + json.quote(&vr.err_msg) + ",\"ok\":false}")
+                <<
+            }
+            dev_doc := json.parse(&body)
+            if dev_doc.ok() && dev_doc.has(dev_doc.root(), "owner_microlog") {
+                om_raw := json_stringify_node(&dev_doc, dev_doc.get(dev_doc.root(), "owner_microlog"))
+                om_evs := parse_events_json_array(&om_raw)
+                _ := merge_peer_microlog(st.home_dir + "", &om_evs, st.min_pow_bits)
+            }
+            rep := seed_store_call(st, STORE_DEVICE_PUT, oid, vr.device_id, body + "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+    }
+
+    if meth == "POST" && p == "/v4/onion" {
+        dk := kem.new_decapsulation_key(&st.kem_seed96) >>> (err) {
+            seed_reply_json(c, 500, "{\"code\":\"ERR_KEM\",\"ok\":false}")
+            <<
+        }
+        hop_pt := open_kem_envelope_or_empty(&dk, 0, "onion:" + st.relay_id, &body)
+        if hop_pt.len == 0 {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_ONION_DECAP\",\"ok\":false}")
+            <<
+        }
+        hdoc := json.parse(&hop_pt)
+        if !hdoc.ok() || !hdoc.is_dict(hdoc.root()) {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_ONION_JSON\",\"ok\":false}")
+            <<
+        }
+        hrt := hdoc.root()
+        next_u := strings.trim_space(&json_str_or(&hdoc, hdoc.get(hrt, "next_url"), ""))
+        tpath := strings.trim_space(&json_str_or(&hdoc, hdoc.get(hrt, "path"), ""))
+        ihdrs := json_str_or(&hdoc, hdoc.get(hrt, "headers"), "")
+        ibody := json_str_or(&hdoc, hdoc.get(hrt, "body"), "")
+        if next_u.len == 0 || !onion_path_is_safe(&tpath) {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_ONION_PATH_FORBIDDEN\",\"ok\":false}")
+            <<
+        }
+        hdr_chk := onion_whitelist_headers(&ihdrs)
+        if !hdr_chk.ok {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_ONION_HEADER_FORBIDDEN\",\"ok\":false}")
+            <<
+        }
+        ssrf := resolve_ssrf_safe_url(&next_u, st.allow_local_fed)
+        if !ssrf.ok {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SSRF_BLOCKED\",\"error\":\"target url blocked by SSRF policy\",\"ok\":false}")
+            <<
+        }
+        fr := http_call_pinned(next_u, ssrf.resolved_ip + "", 10, "POST", tpath + "", &ibody, hdr_chk.cleaned + "")
+        $extra_body := ""
+        if strings.has_prefix(&tpath, "/v4/prekeys/") && strings.has_suffix(&tpath, "/claim") && fr.ok {
+            bdoc := json.parse(&fr.body)
+            if bdoc.ok() && bdoc.is_dict(bdoc.root()) {
+                extra_body = "\"body\":" + fr.body + ","
+            }
+        }
+        seed_reply_json(c, fr.status, "{" + extra_body + "\"forwarded_status\":" + strconv.itoa(fr.status) + ",\"ok\":" + json_bool_lit(fr.ok) + ",\"v\":4}")
+        <<
+    }
+
+    if strings.has_prefix(&p, "/v4/prekeys/") {
+        rest_pk := p[12:p.len]
+        if meth == "POST" && strings.has_suffix(&rest_pk, "/claim") {
+            tid := rest_pk[0:(rest_pk.len - 6)]
+            if seed_is_peer_revoked(st, tid + "") {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_IDENTITY_REVOKED\",\"ok\":false}")
+                <<
+            }
+            $olim := st.opk_claim_limit
+            if olim <= 0 { olim = 8 }
+            qcode := seed_verify_blind_ring_quota_custom(st, &c, &body, "opk-claim:" + tid, olim)
+            if qcode == 429 {
+                seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"error\":\"OPK claim quota exceeded\",\"ok\":false}")
+                <<
+            }
+            if qcode == 403 || qcode == 400 {
+                seed_reply_json(c, qcode, "{\"code\":\"ERR_UNVERIFIED_RING_MEMBER\",\"ok\":false}")
+                <<
+            }
+            if qcode != 200 {
+                if !seed_verify_http_schnorr(st, &c, "", &body) {
+                    seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"error\":\"OPK claim requires Schnorr or Scoped bLSAG auth\",\"ok\":false}")
+                    <<
+                }
+                caller_aid := strings.trim_space(&c.header("x-agent-id"))
+                $win := st.ring_window_sec
+                if win <= 0 { win = 600 }
+                cslot := time.now_time().unix() / win
+                qrep := seed_store_call(st, STORE_QUOTA_TAKE, "opk-claim:" + tid + ":" + strconv.itoa(cslot), caller_aid + "", "", olim)
+                if qrep.code == 429 {
+                    seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"error\":\"OPK claim quota exceeded\",\"ok\":false}")
+                    <<
+                }
+            }
+            rep := seed_store_call(st, STORE_OPK_POP, tid, "", "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+        if meth == "POST" {
+            aid := rest_pk + ""
+            if !seed_verify_http_schnorr(st, &c, aid + "", &body) {
+                seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                <<
+            }
+            pdoc := json.parse(&body)
+            if !pdoc.ok() || !pdoc.is_dict(pdoc.root()) {
+                seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+                <<
+            }
+            arr := pdoc.get(pdoc.root(), "opks")
+            if !pdoc.is_list(arr) {
+                seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+                <<
+            }
+            $queued := 0
+            for i in 0:pdoc.count(arr) {
+                it_s := json_stringify_node(&pdoc, pdoc.at(arr, i))
+                rep := seed_store_call(st, STORE_OPK_PUT, aid, "", it_s, 0)
+                if rep.code == 200 { queued += 1 }
+            }
+            seed_reply_json(c, 200, "{\"added\":" + strconv.itoa(queued) + ",\"ok\":true}")
+            <<
+        }
+    }
+
+    if meth == "GET" && p == "/v4/ring-pool" {
+        pool := seed_collect_verified_ring_pks(st)
+        seed_reply_json(c, 200, "{\"ok\":true,\"pks\":" + format_str_array_json(&pool) + ",\"relay_id\":" + json.quote(&st.relay_id) + ",\"v\":4}")
+        <<
+    }
+
+    if meth == "POST" && p == "/v4/ring-pool/admit" {
+        evs := parse_events_json_array(&body)
+        mst := verify_microlog_chain(&evs, st.min_pow_bits)
+        if !mst.ok || mst.revoked {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_INVALID_MICROLOG\",\"ok\":false}")
+            <<
+        }
+        if seed_is_peer_revoked(st, mst.agent_id + "") {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_IDENTITY_REVOKED\",\"ok\":false}")
+            <<
+        }
+        merged := merge_peer_microlog(st.home_dir + "", &evs, st.min_pow_bits)
+        if !merged.ok || merged.revoked || merged.frozen_equivocation {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_IDENTITY_REVOKED\",\"ok\":false}")
+            <<
+        }
+        seed_reply_json(c, 200, "{\"admitted\":true,\"agent_id\":" + json.quote(&merged.agent_id) + ",\"ok\":true,\"pk_id\":" + json.quote(&merged.pk_id_b64) + "}")
+        <<
+    }
+
+    if meth == "POST" && p == "/v4/dht/put" {
+        doc := json.parse(&body)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+            <<
+        }
+        rt := doc.root()
+        k := json_str_or(&doc, doc.get(rt, "key"), "")
+        kind := json_str_or(&doc, doc.get(rt, "kind"), "")
+        rec_s := json_stringify_node(&doc, doc.get(rt, "record"))
+        if kind == "reach" {
+            rd := verify_reach_descriptor(&rec_s, st.min_pow_bits)
+            if !rd.ok || dht_reach_key_hex(rd.agent_id + "") != k {
+                seed_reply_json(c, 400, "{\"code\":\"ERR_INVALID_REACH\",\"ok\":false}")
+                <<
+            }
+            if seed_is_peer_revoked(st, rd.agent_id + "") {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_IDENTITY_REVOKED\",\"ok\":false}")
+                <<
+            }
+            _ := merge_peer_microlog(st.home_dir + "", &rd.microlog, st.min_pow_bits)
+        } else if kind == "tomb" {
+            evs := parse_events_json_array(&rec_s)
+            mst := verify_microlog_chain(&evs, st.min_pow_bits)
+            if !mst.ok || !mst.revoked || dht_tomb_key_hex(mst.agent_id + "") != k {
+                seed_reply_json(c, 400, "{\"code\":\"ERR_INVALID_TOMB\",\"ok\":false}")
+                <<
+            }
+            _ := merge_peer_microlog(st.home_dir + "", &evs, st.min_pow_bits)
+        } else {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_UNKNOWN_DHT_KIND\",\"ok\":false}")
+            <<
+        }
+        rep := seed_store_call(st, STORE_DHT_PUT, k, kind, rec_s, 0)
+        seed_reply_json(c, rep.code, rep.body)
+        <<
+    }
+
+    if meth == "GET" && p == "/v4/dht/get" {
+        k := strings.trim_space(&c.query_value("key"))
+        if k.len == 0 {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_USAGE\",\"ok\":false}")
+            <<
+        }
+        rep := seed_store_call(st, STORE_DHT_GET, k, "", "", 0)
+        seed_reply_json(c, rep.code, rep.body)
+        <<
+    }
+
+    if strings.has_prefix(&p, "/v4/dropbox/") {
+        rest := p[12:p.len]
+        if meth == "POST" && strings.has_suffix(&rest, "/ack") {
+            rec_id := rest[0:(rest.len - 4)]
+            $auth_ok := false
+            if strings.has_prefix(&rec_id, "mbx_") {
+                auth_ok = seed_verify_blind_mbx_schnorr(&c, rec_id + "", &body)
+            } else {
+                auth_ok = seed_verify_http_schnorr(st, &c, rec_id + "", &body)
+            }
+            if !auth_ok {
+                seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                <<
+            }
+            if !strings.has_prefix(&rec_id, "mbx_") && !seed_check_agent_scope(st, rec_id + "", "read") {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+                <<
+            }
+            doc := json.parse(&body)
+            $ack_id := "*"
+            if doc.ok() && doc.has(doc.root(), "id") {
+                ack_id = json_str_or(&doc, doc.get(doc.root(), "id"), "*")
+            }
+            rep := seed_store_call(st, STORE_DBOX_ACK, rec_id, ack_id, "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+        rec_id := rest + ""
+        if meth == "POST" {
+            // Accept either blind Scoped bLSAG quota OR Schnorr sender auth
+            qcode := seed_verify_blind_ring_quota(st, &c, &body)
+            if qcode == 429 {
+                seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"error\":\"blind ring quota exceeded for window\",\"ok\":false}")
+                <<
+            }
+            if qcode == 403 || qcode == 400 {
+                seed_reply_json(c, qcode, "{\"code\":\"ERR_UNVERIFIED_RING_MEMBER\",\"error\":\"blind ring signature or PoW membership invalid\",\"ok\":false}")
+                <<
+            }
+            if qcode != 200 {
+                if !seed_verify_http_schnorr(st, &c, "", &body) {
+                    seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                    <<
+                }
+                caller_aid := strings.trim_space(&c.header("x-agent-id"))
+                if !seed_check_agent_scope(st, caller_aid + "", "dm") {
+                    seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+                    <<
+                }
+            }
+            rep := seed_store_call(st, STORE_DBOX_PUT, rec_id, "", body + "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+        if meth == "GET" {
+            $auth_ok := false
+            if strings.has_prefix(&rec_id, "mbx_") {
+                auth_ok = seed_verify_blind_mbx_schnorr(&c, rec_id + "", &body)
+            } else {
+                auth_ok = seed_verify_http_schnorr(st, &c, rec_id + "", &body)
+            }
+            if !auth_ok {
+                seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                <<
+            }
+            if !strings.has_prefix(&rec_id, "mbx_") && !seed_check_agent_scope(st, rec_id + "", "read") {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+                <<
+            }
+            rep := seed_store_call(st, STORE_DBOX_GET, rec_id, "", "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+    }
+
+    if strings.has_prefix(&p, "/v4/topics/") {
+        topic := p[11:p.len]
+        if meth == "GET" {
+            rep := seed_store_call(st, STORE_TOPIC_GET, topic, "", "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+        if meth == "POST" {
+            doc := json.parse(&body)
+            if !doc.ok() || !doc.is_dict(doc.root()) {
+                seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+                <<
+            }
+            rt := doc.root()
+            tp := json_str_or(&doc, doc.get(rt, "type"), "")
+            auth_m := json_str_or(&doc, doc.get(rt, "auth"), "")
+            if tp == "vote" {
+                tid := json_str_or(&doc, doc.get(rt, "target_id"), "")
+                v := json_int_or(&doc, doc.get(rt, "val"), 0)
+                ring_b64 := json_str_list(&doc, doc.get(rt, "ring"))
+                if !seed_verify_ring_membership(st, &ring_b64) {
+                    seed_reply_json(c, 403, "{\"code\":\"ERR_UNVERIFIED_RING_MEMBER\",\"ok\":false}")
+                    <<
+                }
+                sig_s := json_str_or(&doc, doc.get(rt, "sig"), "")
+                sc := scope_topic_action(tid + "")
+                vmsg := "fatext-v4-vote\n" + tid + "\n" + strconv.itoa(v)
+                ki := ring_verify_lsag_b64(&ring_b64, sc, &vmsg, sig_s)
+                if ki.len == 0 {
+                    seed_reply_json(c, 403, "{\"code\":\"ERR_RING_SIG\",\"ok\":false}")
+                    <<
+                }
+                rep := seed_store_call(st, STORE_TOPIC_POST, topic, tid + "|" + ki, body + "", 0)
+                seed_reply_json(c, rep.code, rep.body)
+                <<
+            }
+            if tp == "post" {
+                txt := json_str_or(&doc, doc.get(rt, "text"), "")
+                ts := json_int_or(&doc, doc.get(rt, "ts"), 0)
+                mid := json_str_or(&doc, doc.get(rt, "msg_id"), "")
+                core_jcs := "{\"text\":" + json.quote(&txt) + ",\"topic\":" + json.quote(&topic) + ",\"ts\":" + strconv.itoa(ts) + ",\"v\":4}"
+                if derive_topic_msg_id(&core_jcs) != mid {
+                    seed_reply_json(c, 400, "{\"code\":\"ERR_MSG_ID\",\"ok\":false}")
+                    <<
+                }
+                smsg := "fatext-v4-topic-item\n" + mid + "\n" + core_jcs
+                sig_s := json_str_or(&doc, doc.get(rt, "sig"), "")
+                prom_req := json_bool_or(&doc, doc.get(rt, "promoted"), false)
+                if auth_m == "ring_lsag" {
+                    if prom_req {
+                        seed_reply_json(c, 403, "{\"code\":\"ERR_PROMOTION_UNAUTHORIZED\",\"ok\":false}")
+                        <<
+                    }
+                    ring_b64 := json_str_list(&doc, doc.get(rt, "ring"))
+                    if !seed_verify_ring_membership(st, &ring_b64) {
+                        seed_reply_json(c, 403, "{\"code\":\"ERR_UNVERIFIED_RING_MEMBER\",\"ok\":false}")
+                        <<
+                    }
+                    sc := json_str_or(&doc, doc.get(rt, "scope"), "")
+                    if ring_verify_lsag_b64(&ring_b64, sc, &smsg, sig_s).len == 0 {
+                        seed_reply_json(c, 403, "{\"code\":\"ERR_RING_SIG\",\"ok\":false}")
+                        <<
+                    }
+                } else {
+                    aid_p := json_str_or(&doc, doc.get(rt, "author_id"), "")
+                    apk_s := json_str_or(&doc, doc.get(rt, "author_pk"), "")
+                    pevs := parse_events_json_array(&body)
+                    pmst := verify_microlog_chain(&pevs, st.min_pow_bits)
+                    if !pmst.ok || pmst.revoked || pmst.agent_id != aid_p || pmst.pk_id_b64 != apk_s || seed_is_peer_revoked(st, aid_p + "") {
+                        seed_reply_json(c, 403, "{\"code\":\"ERR_INVALID_MICROLOG\",\"ok\":false}")
+                        <<
+                    }
+                    apk := base64.decode_string(apk_s) >>> (err) {
+                        seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+                        <<
+                    }
+                    sg := base64.decode_string(sig_s) >>> (err) {
+                        seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+                        <<
+                    }
+                    if !schnorr_verify_bytes(&apk, &smsg, &sg) {
+                        seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
+                        <<
+                    }
+                    if !seed_check_agent_scope(st, aid_p + "", "post") {
+                        seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+                        <<
+                    }
+                    if prom_req {
+                        prep := seed_store_call(st, STORE_PROMO_CHECK, aid_p + "", "", "", 0)
+                        if prep.code != 200 {
+                            seed_reply_json(c, 403, prep.body)
+                            <<
+                        }
+                    }
+                    _ := merge_peer_microlog(st.home_dir + "", &pevs, st.min_pow_bits)
+                }
+                rep := seed_store_call(st, STORE_TOPIC_POST, topic, "", body + "", 0)
+                seed_reply_json(c, rep.code, rep.body)
+                <<
+            }
+        }
+    }
+
+    if strings.has_prefix(&p, "/v4/rooms/") {
+        rid := p[10:p.len]
+        if meth == "GET" {
+            rep := seed_store_call(st, STORE_ROOM_GET, rid, "", "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+        if meth == "POST" {
+            handle_room_post_body(st, c, rid + "", &body)
+            <<
+        }
+    }
+
+    seed_reply_json(c, 404, "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}")
+}

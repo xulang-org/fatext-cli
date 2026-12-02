@@ -1,0 +1,302 @@
+@main
+
+#crypto/kem
+#crypto/rand
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#errors
+#strconv
+#strings
+
+pub struct TreeKemCommitOut {
+    pub ok bool
+    pub room_key32 string
+    pub tree_size int
+    pub tree_eks []string
+    pub node_secrets_b64 []string
+    pub tree_boxes_json string
+    pub box_count int
+}
+
+pub struct TreeKemOpenOut {
+    pub ok bool
+    pub room_key32 string
+    pub node_secrets_b64 []string
+}
+
+pub struct TreeKemArrays {
+    pub eks []string
+    pub secs []string
+}
+
+pub fn treekem_leaf_cap(member_count int) int {
+    $m := 2
+    while m < member_count {
+        m = m * 2
+    }
+    << m
+}
+
+pub fn treekem_derive_node_dk(node_secret32 &string) kem.DecapsulationKey {
+    pre := "fatext-v4-treekem-dk\n" + (node_secret32 + "")
+    seed96 := sha3.shake_sum256(&pre, 96)
+    << kem.new_decapsulation_key(&seed96) >>>
+}
+
+pub fn treekem_derive_node_ek_b64(node_secret32 &string) string {
+    dk := treekem_derive_node_dk(node_secret32) >>> (err) { << "" }
+    << base64.encode_to_string(dk.encapsulation_key().bytes())
+}
+
+pub fn treekem_step_secret(room_id string, epoch int, node_idx int, child_secret32 &string) string {
+    << sha3.sum256_bytes("fatext-v4-treekem-step\n" + room_id + "\n" + strconv.itoa(epoch) + "\n" + strconv.itoa(node_idx) + "\n" + (child_secret32 + ""))
+}
+
+pub fn treekem_derive_room_key(room_id string, epoch int, root_secret32 &string) string {
+    << sha3.sum256_bytes("fatext-v4-treekem-rk\n" + room_id + "\n" + strconv.itoa(epoch) + "\n" + (root_secret32 + ""))
+}
+
+pub fn treekem_is_ancestor_or_self(anc int, desc int) bool {
+    if anc <= 0 || desc < anc { << false }
+    $cur := desc
+    while cur > anc {
+        cur = cur / 2
+    }
+    << cur == anc
+}
+
+fn treekem_subtree_has_active_leaf(node int, m_cap int, active_n int) bool {
+    $l := node
+    $r := node
+    while l < m_cap {
+        l = l * 2
+        r = r * 2 + 1
+    }
+    first_leaf := l - m_cap
+    << first_leaf < active_n
+}
+
+// treekem_resolution computes RFC 9420 TreeKEM resolution of `node` (size 1 whenever internal ek is populated!)
+pub fn treekem_resolution(node int, m_cap int, active_n int, tree_eks &[]string, member_eks &[]string, out $&[]int) {
+    if node <= 0 || node >= 2 * m_cap { << }
+    if !treekem_subtree_has_active_leaf(node, m_cap, active_n) { << }
+    if node >= m_cap {
+        li := node - m_cap
+        if li >= 0 && li < active_n && li < member_eks.len && member_eks[li].len > 0 {
+            out.push(node)
+        }
+        <<
+    }
+    if node < tree_eks.len && tree_eks[node].len > 0 {
+        out.push(node)
+        <<
+    }
+    treekem_resolution(node * 2, m_cap, active_n, tree_eks, member_eks, out)
+    treekem_resolution(node * 2 + 1, m_cap, active_n, tree_eks, member_eks, out)
+}
+
+pub fn treekem_resize_or_init_arrays(
+    m_cap int,
+    old_eks &[]string,
+    old_secs &[]string,
+    blank_leaf_idx int
+) TreeKemArrays {
+    tot := 2 * m_cap
+    $eks := []string{}
+    $secs := []string{}
+    for i in 0:tot {
+        if old_eks.len == tot && i < old_eks.len {
+            eks.push(old_eks[i] + "")
+        } else {
+            eks.push("")
+        }
+        if old_secs.len == tot && i < old_secs.len {
+            secs.push(old_secs[i] + "")
+        } else {
+            secs.push("")
+        }
+    }
+    // Blank path from kicked/removed leaf up to root so removed member knows ZERO internal keys!
+    if blank_leaf_idx >= 0 && blank_leaf_idx < m_cap {
+        $cur := m_cap + blank_leaf_idx
+        while cur >= 1 {
+            eks[cur] = ""
+            secs[cur] = ""
+            cur = cur / 2
+        }
+    }
+    << TreeKemArrays{eks: eks, secs: secs}
+}
+
+pub fn build_treekem_commit(
+    room_id string,
+    epoch int,
+    committer_idx int,
+    member_ids &[]string,
+    member_eks &[]string,
+    prev_tree_eks &[]string,
+    prev_node_secs &[]string,
+    kicked_old_idx int
+) TreeKemCommitOut {
+    fail_out := TreeKemCommitOut{
+        ok: false, room_key32: "", tree_size: 0,
+        tree_eks: []string{}, node_secrets_b64: []string{},
+        tree_boxes_json: "[]", box_count: 0
+    }
+    n := member_ids.len
+    if n == 0 { << fail_out }
+    m_cap := treekem_leaf_cap(n)
+    $c_idx := committer_idx
+    if c_idx < 0 || c_idx >= n { c_idx = 0 }
+
+    arrs := treekem_resize_or_init_arrays(m_cap, prev_tree_eks, prev_node_secs, kicked_old_idx)
+    $t_eks := clone_str_list(&arrs.eks)
+    $n_secs := clone_str_list(&arrs.secs)
+    for i in 0:m_cap {
+        if i < n && i < member_eks.len {
+            t_eks[m_cap + i] = member_eks[i] + ""
+        } else {
+            t_eks[m_cap + i] = ""
+        }
+    }
+
+    leaf_sec := rand.read(32) >>> (err) { << fail_out }
+    $cur_node := m_cap + c_idx
+    $cur_sec := leaf_sec + ""
+    n_secs[cur_node] = base64.encode_to_string(cur_sec + "")
+
+    $boxes := []string{}
+    while cur_node > 1 {
+        sib := cur_node ^ 1
+        par := cur_node / 2
+        par_sec := treekem_step_secret(room_id + "", epoch, par, &cur_sec)
+        n_secs[par] = base64.encode_to_string(par_sec + "")
+        if par > 1 {
+            t_eks[par] = treekem_derive_node_ek_b64(&par_sec)
+        } else {
+            t_eks[1] = ""
+        }
+
+        $res_nodes := []int{}
+        treekem_resolution(sib, m_cap, n, &t_eks, member_eks, $&res_nodes)
+        par_sec_b64 := base64.encode_to_string(par_sec + "")
+        ctx := "treekem:" + room_id + ":" + strconv.itoa(epoch) + ":" + strconv.itoa(par)
+        for ri in 0:res_nodes.len {
+            rn := res_nodes[ri]
+            $ek_target := ""
+            if rn >= m_cap {
+                li := rn - m_cap
+                if li >= 0 && li < member_eks.len { ek_target = member_eks[li] + "" }
+            } else if rn < t_eks.len {
+                ek_target = t_eks[rn] + ""
+            }
+            if ek_target.len > 0 {
+                env := seal_kem_envelope(ek_target, 1, ctx + "", &par_sec_b64) >>> (err) { -> }
+                boxes.push("{\"env\":" + env + ",\"secret_node\":" + strconv.itoa(par) + ",\"target_node\":" + strconv.itoa(rn) + "}")
+            }
+        }
+        cur_node = par
+        cur_sec = par_sec
+    }
+
+    rk32 := treekem_derive_room_key(room_id + "", epoch, &cur_sec)
+    bcnt := boxes.len
+    << TreeKemCommitOut{
+        ok: true,
+        room_key32: rk32,
+        tree_size: m_cap,
+        tree_eks: t_eks,
+        node_secrets_b64: n_secs,
+        tree_boxes_json: "[" + strings.join(boxes, ",") + "]",
+        box_count: bcnt
+    }
+}
+
+pub fn apply_treekem_commit_for_member(
+    room_id string,
+    epoch int,
+    my_idx int,
+    member_count int,
+    new_tree_eks &[]string,
+    old_node_secs_b64 &[]string,
+    doc &json.Doc,
+    boxes_node int,
+    self_dk &kem.DecapsulationKey,
+    ms &string,
+    self_kv int
+) TreeKemOpenOut {
+    fail_op := TreeKemOpenOut{ok: false, room_key32: "", node_secrets_b64: []string{}}
+    if my_idx < 0 || my_idx >= member_count || !doc.is_list(boxes_node) { << fail_op }
+    m_cap := treekem_leaf_cap(member_count)
+    tot := 2 * m_cap
+    my_leaf := m_cap + my_idx
+
+    $n_secs := []string{}
+    for i in 0:tot {
+        if old_node_secs_b64.len == tot && i < old_node_secs_b64.len {
+            n_secs.push(old_node_secs_b64[i] + "")
+        } else {
+            n_secs.push("")
+        }
+    }
+
+    $start_node := 0
+    $start_sec32 := ""
+    for bi in 0:doc.count(boxes_node) {
+        bn := doc.at(boxes_node, bi)
+        tn := json_int_or(doc, doc.get(bn, "target_node"), -1)
+        sn := json_int_or(doc, doc.get(bn, "secret_node"), -1)
+        if tn <= 0 || sn <= 0 || !treekem_is_ancestor_or_self(tn, my_leaf) { -> }
+        es := json_stringify_node(doc, doc.get(bn, "env"))
+        ctx := "treekem:" + room_id + ":" + strconv.itoa(epoch) + ":" + strconv.itoa(sn)
+        $pt_b64 := ""
+        if tn == my_leaf {
+            pt_b64 = open_kem_envelope_or_empty(self_dk, 0, ctx + "", &es)
+            if pt_b64.len == 0 && self_kv > 1 {
+                for hkv in 1:self_kv {
+                    hdk := derive_keys_for_kv(ms, hkv) >>> (err) { -> }
+                    pt_b64 = open_kem_envelope_or_empty(&hdk.dk_kem, 0, ctx + "", &es)
+                    if pt_b64.len > 0 { <- }
+                }
+            }
+        } else if tn < old_node_secs_b64.len && old_node_secs_b64[tn].len > 0 {
+            nsec_raw := base64.decode_string(old_node_secs_b64[tn] + "") >>> (err) { -> }
+            ndk := treekem_derive_node_dk(&nsec_raw) >>> (err) { -> }
+            pt_b64 = open_kem_envelope_or_empty(&ndk, 0, ctx + "", &es)
+        }
+        if pt_b64.len > 0 {
+            s_raw := base64.decode_string(strings.trim_space(&pt_b64)) >>> (err) { -> }
+            if s_raw.len == 32 {
+                start_node = sn
+                start_sec32 = s_raw
+                <-
+            }
+        }
+    }
+
+    if start_node <= 0 || start_sec32.len != 32 { << fail_op }
+
+    $cur_n := start_node
+    $cur_s := start_sec32 + ""
+    n_secs[cur_n] = base64.encode_to_string(cur_s + "")
+    while cur_n > 1 {
+        par := cur_n / 2
+        par_s := treekem_step_secret(room_id + "", epoch, par, &cur_s)
+        n_secs[par] = base64.encode_to_string(par_s + "")
+        cur_n = par
+        cur_s = par_s
+    }
+    // Clear any stale secrets on nodes whose public ek was blanked in new_tree_eks
+    for i in 1:m_cap {
+        if i < new_tree_eks.len && new_tree_eks[i].len == 0 && i != 1 {
+            if !treekem_is_ancestor_or_self(i, my_leaf) {
+                n_secs[i] = ""
+            }
+        }
+    }
+
+    rk32 := treekem_derive_room_key(room_id + "", epoch, &cur_s)
+    << TreeKemOpenOut{ok: true, room_key32: rk32, node_secrets_b64: n_secs}
+}

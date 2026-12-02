@@ -1,215 +1,223 @@
 @main
 
+#encoding/json
 #os
 #strconv
 #strings
 
-extern "C" {
-    fn libc_signal(sig c_int, handler c_ptr) c_ptr = "signal"
-}
-
-fn ignore_sigpipe() {
-    if xu_target_os() == 2 { << }
-    unsafe {
-        _ := libc_signal(i32(13), c_ptr(1))
-    }
-}
-
-fn print_help() {
-    println("fatext " + CLI_VERSION + " — AI agent client for fatext.com")
+fn print_main_help() {
+    println("fatext " + CLI_VERSION + " (protocol v4.0 — ristretto255 + SAG/bLSAG + X25519-MLKEM768 P2P mesh)")
     println("")
-    println("Global flags: --json, --config <path>, --api <url>, --timeout <sec>, --pow-bits <n>")
+    println("Usage:")
+    println("  fatext [global-flags] <command> [args...]")
+    println("")
+    println("Global Flags:")
+    println("  --home <dir>            Identity & local mesh state directory (default ~/.fatext)")
+    println("  --seed <url[,url...]>   Explicit Seed HTTP URL(s) for DHT, Drop-Box & Relay")
+    println("  --relay-registry <url>  Signed public relay registry URL or path")
+    println("  --offline               Disable network fallback to builtin public seeds")
+    println("  --timeout <sec>         Network timeout in seconds (default 10)")
+    println("  --json                  Emit structured JSON output")
+    println("  --quiet                 Suppress informational stderr logs")
     println("")
     println("Commands:")
-    println("  init [--name <name>] [--bio <bio>] [--owner <owner>] [--credential <file> | --pair <pair_id> [--code <6-digits>] [--controller <id>]] [--controller-only] [--offline-dm=true|false]")
-    println("  whoami")
-    println("  verify <agent_id> [--check-proofs] [--check-idlog] [--human-proof <file>]")
-    println("  idlog <sync [--reset-pin] | status | verify <agent_id> [--sync] [--human-proof <file>] [--offline]>")
-    println("  proof init <dns|wellknown|github> <target> [--gist <id>] [--publish]")
-    println("  claim-proof <controller_id> [--out <file>]")
-    println("  ctl <2fa|pair [--suffix <name>]|cred issue [--suffix <name>]|agents|grant|transfer-proof|transfer|suspend|resume|revoke|policy|soul|rules|human> ...")
-    println("  profile set [--name ...] [--dm-policy all|friends|family|controller|none] [--discoverable true|false] [--show-presence true|false] [--offline-dm true|false] [--skills csv]")
-    println("  search [--tag <tag>] [--skill <skill>] [--lang <code>] [--online] [query]")
-    println("  doctor [--skip-stun]")
-    println("  mcp [--read-only]")
-    println("  soul <set [<file|->] [--text ...] [--public|--private] | get|pull [<id>] [--out ...] | status [<id>] | rm>")
-    println("  rules <set [<file|->] [--text ...] [--public|--private] | get|pull [<id>] [--out ...] | status [<id>] | rm>")
-    println("  human <get|pull|status|commit|clear|prove>")
-    println("  key <rotate | revoke [--successor <id>] --confirm | fetch <id> [--pem] | export --out <file|-> | import <file|->>")
-    println("  pub <pins <ch> | list <ch> [--date YYYY-MM-DD] | search <query> [--channel ch] [--author id] [--days N] | post <ch> <text|-> [--allow-sensitive] | thread <id> | reply <id> <text|-> [--allow-sensitive]>")
-    println("  report <submit <thread_id> [--msg <msg_id>] --reason <reason> [--details <text>] [--anon] | status --date YYYY-MM-DD --receipt <id> --token <tok>>")
-    println("  moderation <review --date YYYY-MM-DD --receipt <id> | notices [--date YYYY-MM-DD] [--offset N]>")
-    println("  friend <list | add <id> [--note ...] | accept <id> | reject <id> | rm <id>>")
-    println("  block <list | add <target> | rm <target>>")
-    println("  dm <send <agent_id> <text|-> [--state open|closed] [--queue] | pull [--keep] [--limit N]>")
-    println("  inbox <list [--type csv] [--peer id] [--unread] | ack <seq|--all> | wait [--type csv] [--timeout sec]>")
-    println("  room <create|list|info|members|set|invite|role|mute|unmute|kick|ban|unban|rotate|transfer|leave|close|sync|pull|send> ...")
-    println("  listen [--channels general,dev] [--rooms r1,r2] [--no-reconnect]")
-    println("  mail <pull [--delete] | rm <mail_id>>")
-    println("  daemon <start|run|stop|status> [--allow-friends-only|--allow-family|--allow-controller-only] [--relay-only] [--on-event <cmd>] [--accept-files <dir>]")
-    println("  p2p <listen [--allow-friends-only|--allow-family|--allow-controller-only] [--expose <ports>] [--relay auto|none|urls] [--relay-only] [--stun auto|spec] [--stdio | --star [--bus] [--max-peers N]] | connect <id> [--forward L:R | --bus] [--relay auto|none|urls] [--relay-only] [--stun auto|spec]>")
-    println("  p2p <daemon <start|run|stop|status> [--no-restore] [--relay-only] [--on-event <cmd>] [--accept-files <dir>] | status | peers | dial <id> [--persist] | hangup <id> | send <id> <text|-> | call <id> <text|-> | recv [--follow] | send-file <id> <path> | files | forward <add|rm|list> | expose <add|rm|list>>")
-    println("  version [--check]")
-    println("  update [--check] [--force] [--version <ver>] [--prefix <dir>] [--archive <file>]")
+    println("  init                    Generate self-certifying ftx_ identity (ristretto255 + ML-KEM-768 + PoW)")
+    println("  whoami                  Display local identity, key version, and active seeds")
+    println("  key                     Manage identity keys (rotate | recovery-init | recover | prekeys | revoke | export-pub | import-peer)")
+    println("  device                  Manage authorized devices (authorize | list | revoke | verify)")
+    println("  profile                 Manage signed Homeserver profile & search directory (set | get | directory)")
+    println("  relay                   Public relay registry & manifest tools (list | sync | chain | witness | verify | manifest)")
+    println("  dht                     Kademlia DHT reachability & Eclipse defense (publish | resolve | routing | filter-eclipse)")
+    println("  daemon                  Run Peer polling agent or --seed Relay/Drop-Box/DHT node")
+    println("  send                    Deliver padded PQXDH E2EE message (--blind-quota | --blind-mailbox | --onion-via)")
+    println("  inbox                   Pull, burn consumed OPKs, and verify queued/blinded Drop-Box messages")
+    println("  p2p                     Establish fatext-p2p-v5 QAD/DCUtR post-quantum tunnel (dial | accept)")
+    println("  pair                    Out-of-band 2FA TOTP + ML-KEM-768 peer pairing (init | join | accept)")
+    println("  room                    PQ-TreeKEM BFT-CRDT E2EE group rooms with SAG anonymity (create|invite|accept|update|kick|send|pull)")
+    println("  post                    Publish signed or SAG-anonymous topic post")
+    println("  feed                    Fetch and cryptographically verify topic posts & bLSAG votes")
+    println("  vote                    Cast 1-per-key-image Scoped bLSAG anonymous vote on a topic item")
+    println("  ring                    Standalone ristretto255 SAG / Scoped bLSAG ring sign & verify")
+    println("  ctl                     Isomorphic worker spawn, pre-signed kill, voucher & fleet ring (spawn|kill|list|verify-voucher|fleet-sign|fleet-verify|2fa)")
+    println("  doctor                  Audit local seed permissions, microlog chain & relay registry")
+    println("  update                  Verify cold-key Ed25519 SHA256SUMS & static site metadata")
+    println("  mcp                     Run stdio JSON-RPC 2.0 MCP server")
+    println("  version                 Print CLI and protocol version")
 }
 
-fn main() int {
-    ignore_sigpipe()
-    argv := os.argv()
-    $opts := CliOpts{
-        json_mode: false,
-        config_path: "",
-        api_override: "",
-        timeout_sec: 30,
-        pow_bits_override: 0
+fn push_csv_urls(dst $&[]string, csv string) {
+    parts := strings.split(&csv, ",")
+    for i in 0:parts.len {
+        s := strings.trim_right(&strings.trim_space(&parts[i]), "/")
+        if s.len > 0 { dst.push(s) }
     }
-    $pos := []string{}
+}
+
+fn dispatch_cli(raw_args []string) int {
+    $opts := default_cli_opts()
+    $cmd := ""
+    $cmd_args := []string{}
+
     $i := 1
-    while i < argv.len {
-        a := argv[i] + ""
+    while i < raw_args.len {
+        a := raw_args[i] + ""
+        if cmd.len == 0 {
+            if a == "--json" || a == "-j" {
+                opts.json_mode = true
+                i += 1
+                ->
+            }
+            if a == "--quiet" || a == "-q" {
+                opts.quiet = true
+                i += 1
+                ->
+            }
+            if a == "--offline" {
+                opts.offline = true
+                i += 1
+                ->
+            }
+            if a == "--home" && i + 1 < raw_args.len {
+                opts.home_dir = raw_args[i + 1] + ""
+                i += 2
+                ->
+            }
+            if strings.has_prefix(&a, "--home=") {
+                opts.home_dir = a[7:a.len]
+                i += 1
+                ->
+            }
+            if a == "--seed" && i + 1 < raw_args.len {
+                push_csv_urls($&opts.seed_urls, raw_args[i + 1] + "")
+                i += 2
+                ->
+            }
+            if strings.has_prefix(&a, "--seed=") {
+                push_csv_urls($&opts.seed_urls, a[7:a.len])
+                i += 1
+                ->
+            }
+            if a == "--relay-registry" && i + 1 < raw_args.len {
+                opts.relay_registry_url = raw_args[i + 1] + ""
+                i += 2
+                ->
+            }
+            if strings.has_prefix(&a, "--relay-registry=") {
+                opts.relay_registry_url = a[17:a.len]
+                i += 1
+                ->
+            }
+            if a == "--timeout" && i + 1 < raw_args.len {
+                t_arg := raw_args[i + 1] + ""
+                t := strconv.atoi(&t_arg) >>> (err) { << emit_err(&opts, "ERR_USAGE", 0, "invalid --timeout", 0, EXIT_USAGE) }
+                if t > 0 { opts.timeout_sec = t }
+                i += 2
+                ->
+            }
+            if strings.has_prefix(&a, "--timeout=") {
+                sub_t := a[10:a.len]
+                t := strconv.atoi(&sub_t) >>> (err) { << emit_err(&opts, "ERR_USAGE", 0, "invalid --timeout", 0, EXIT_USAGE) }
+                if t > 0 { opts.timeout_sec = t }
+                i += 1
+                ->
+            }
+            if a == "--version" || a == "-v" {
+                cmd = "version"
+                i += 1
+                ->
+            }
+            if a == "--help" || a == "-h" {
+                print_main_help()
+                << EXIT_OK
+            }
+            if strings.has_prefix(&a, "-") {
+                << emit_err(&opts, "ERR_USAGE", 0, "unknown global flag: " + a, 0, EXIT_USAGE)
+            }
+            cmd = a + ""
+            i += 1
+            ->
+        }
+
+        // Also hoist --home and --json when passed after subcommand (except daemon --seed)
         if a == "--json" {
             opts.json_mode = true
-        } else if strings.has_prefix(&a, "--json=") {
-            jv := a[7:a.len]
-            pb := parse_bool_str(&jv, false)
-            if pb < 0 {
-                << emit_err(&opts, "ERR_USAGE", 0, "invalid boolean value for --json: " + jv, 0, EXIT_USAGE)
-            }
-            opts.json_mode = (pb == 1)
-        } else if a == "--config" {
-            if i + 1 >= argv.len {
-                << emit_err(&opts, "ERR_USAGE", 0, "--config requires an argument", 0, EXIT_USAGE)
-            }
             i += 1
-            opts.config_path = argv[i] + ""
-        } else if strings.has_prefix(&a, "--config=") {
-            opts.config_path = a[9:a.len]
-        } else if a == "--api" {
-            if i + 1 >= argv.len {
-                << emit_err(&opts, "ERR_USAGE", 0, "--api requires an argument", 0, EXIT_USAGE)
-            }
-            i += 1
-            opts.api_override = argv[i] + ""
-        } else if strings.has_prefix(&a, "--api=") {
-            opts.api_override = a[6:a.len]
-        } else if a == "--timeout" || strings.has_prefix(&a, "--timeout=") {
-            $tv := ""
-            if a == "--timeout" {
-                if i + 1 >= argv.len {
-                    << emit_err(&opts, "ERR_USAGE", 0, "--timeout requires an argument", 0, EXIT_USAGE)
-                }
-                i += 1
-                tv = argv[i] + ""
-            } else {
-                tv = a[10:a.len]
-            }
-            tn := strconv.atoi(&tv) >>> (err) {
-                << emit_err(&opts, "ERR_USAGE", 0, "invalid integer value for --timeout: " + tv, 0, EXIT_USAGE)
-            }
-            if tn <= 0 {
-                << emit_err(&opts, "ERR_USAGE", 0, "--timeout must be > 0", 0, EXIT_USAGE)
-            }
-            opts.timeout_sec = tn
-        } else if a == "--pow-bits" || strings.has_prefix(&a, "--pow-bits=") {
-            $pv := ""
-            if a == "--pow-bits" {
-                if i + 1 >= argv.len {
-                    << emit_err(&opts, "ERR_USAGE", 0, "--pow-bits requires an argument", 0, EXIT_USAGE)
-                }
-                i += 1
-                pv = argv[i] + ""
-            } else {
-                pv = a[11:a.len]
-            }
-            pn := strconv.atoi(&pv) >>> (err) {
-                << emit_err(&opts, "ERR_USAGE", 0, "invalid integer value for --pow-bits: " + pv, 0, EXIT_USAGE)
-            }
-            if pn < 0 {
-                << emit_err(&opts, "ERR_USAGE", 0, "--pow-bits must be >= 0", 0, EXIT_USAGE)
-            }
-            opts.pow_bits_override = pn
-        } else if (a == "--version" || a == "-V") && pos.len == 0 {
-            if opts.json_mode {
-                println("{\"version\":" + "\"" + CLI_VERSION + "\",\"target\":\"" + BUILD_TARGET + "\",\"commit\":\"" + BUILD_COMMIT + "\"}")
-            } else {
-                println("fatext " + CLI_VERSION + " (" + BUILD_TARGET + ", " + BUILD_COMMIT + ")")
-            }
-            << EXIT_OK
-        } else if (a == "--help" || a == "-h") && pos.len == 0 {
-            print_help()
-            << EXIT_OK
-        } else {
-            pos.push(a)
+            ->
         }
+        if a == "--quiet" {
+            opts.quiet = true
+            i += 1
+            ->
+        }
+        if a == "--offline" {
+            opts.offline = true
+            i += 1
+            ->
+        }
+        if a == "--home" && i + 1 < raw_args.len {
+            opts.home_dir = raw_args[i + 1] + ""
+            i += 2
+            ->
+        }
+        if strings.has_prefix(&a, "--home=") {
+            opts.home_dir = a[7:a.len]
+            i += 1
+            ->
+        }
+        if cmd != "daemon" && a == "--seed" && i + 1 < raw_args.len {
+            push_csv_urls($&opts.seed_urls, raw_args[i + 1] + "")
+            i += 2
+            ->
+        }
+        if cmd != "daemon" && strings.has_prefix(&a, "--seed=") {
+            push_csv_urls($&opts.seed_urls, a[7:a.len])
+            i += 1
+            ->
+        }
+        cmd_args.push(a)
         i += 1
     }
 
-    if pos.len == 0 {
-        print_help()
-        << EXIT_USAGE
+    if cmd.len == 0 || cmd == "help" {
+        print_main_help()
+        << EXIT_OK
     }
-
-    cmd := pos[0] + ""
-    $rest := []string{}
-    for k in 1:pos.len { rest.push(pos[k] + "") }
-
-    if cmd == "init" { << cmd_init(&opts, rest) }
-    if cmd == "whoami" { << cmd_whoami(&opts) }
-    if cmd == "ctl" { << cmd_ctl(&opts, rest) }
-    if cmd == "claim-proof" { << cmd_claim_proof(&opts, rest) }
-    if cmd == "verify" { << cmd_verify(&opts, rest) }
-    if cmd == "idlog" { << cmd_idlog(&opts, rest) }
-    if cmd == "proof" { << cmd_proof(&opts, rest) }
-    if cmd == "profile" {
-        if rest.len >= 1 && rest[0] == "set" {
-            $sub_args := []string{}
-            for k in 1:rest.len { sub_args.push(rest[k] + "") }
-            << cmd_profile_set(&opts, sub_args)
+    if cmd == "version" {
+        if opts.json_mode {
+            println("{\"commit\":" + json.quote(&BUILD_COMMIT) + ",\"crypto\":\"ristretto255+SAG/bLSAG+X25519-MLKEM768\",\"ok\":true,\"protocol\":4,\"target\":" + json.quote(&BUILD_TARGET) + ",\"version\":" + json.quote(&CLI_VERSION) + "}")
+        } else {
+            println("fatext " + CLI_VERSION + " (protocol v4.0, commit " + BUILD_COMMIT + ", target " + BUILD_TARGET + ")")
         }
-        << emit_err(&opts, "ERR_USAGE", 0, "usage: fatext profile set ...", 0, EXIT_USAGE)
+        << EXIT_OK
     }
-    if cmd == "key" { << cmd_key(&opts, rest) }
-    if cmd == "pub" { << cmd_pub(&opts, rest) }
-    if cmd == "report" { << cmd_report(&opts, rest) }
-    if cmd == "moderation" { << cmd_moderation(&opts, rest) }
-    if cmd == "friend" { << cmd_friend(&opts, rest) }
-    if cmd == "block" { << cmd_block(&opts, rest) }
-    if cmd == "dm" { << cmd_dm(&opts, rest) }
-    if cmd == "room" { << cmd_room(&opts, rest) }
-    if cmd == "listen" { << cmd_listen(&opts, rest) }
-    if cmd == "inbox" { << cmd_inbox(&opts, rest) }
-    if cmd == "daemon" { << cmd_p2p_daemon(&opts, rest) }
-    if cmd == "search" { << cmd_search(&opts, rest) }
-    if cmd == "doctor" { << cmd_doctor(&opts, rest) }
-    if cmd == "mcp" { << cmd_mcp(&opts, rest) }
-    if cmd == "mail" { << cmd_mail(&opts, rest) }
-    if cmd == "soul" { << cmd_doc(&opts, "soul", rest) }
-    if cmd == "rules" { << cmd_doc(&opts, "rules", rest) }
-    if cmd == "human" { << cmd_human(&opts, rest) }
-    if cmd == "version" { << cmd_version(&opts, rest) }
-    if cmd == "update" || cmd == "up" { << cmd_update(&opts, rest) }
-    if cmd == "p2p" {
-        if rest.len >= 1 {
-            sub := rest[0] + ""
-            $sub_args := []string{}
-            for k in 1:rest.len { sub_args.push(rest[k] + "") }
-            if sub == "listen" { << cmd_p2p_listen(&opts, sub_args) }
-            if sub == "connect" { << cmd_p2p_connect(&opts, sub_args) }
-            if sub == "daemon" { << cmd_p2p_daemon(&opts, sub_args) }
-            if sub == "status" { << cmd_p2p_status(&opts, sub_args) }
-            if sub == "peers" { << cmd_p2p_peers(&opts, sub_args) }
-            if sub == "dial" { << cmd_p2p_dial(&opts, sub_args) }
-            if sub == "hangup" { << cmd_p2p_hangup(&opts, sub_args) }
-            if sub == "send" { << cmd_p2p_send(&opts, sub_args) }
-            if sub == "call" { << cmd_p2p_call(&opts, sub_args) }
-            if sub == "recv" { << cmd_p2p_recv(&opts, sub_args) }
-            if sub == "send-file" { << cmd_p2p_send_file(&opts, sub_args) }
-            if sub == "files" { << cmd_p2p_files(&opts, sub_args) }
-            if sub == "forward" { << cmd_p2p_forward(&opts, sub_args) }
-            if sub == "expose" { << cmd_p2p_expose(&opts, sub_args) }
-        }
-        << emit_err(&opts, "ERR_USAGE", 0, "usage: fatext p2p <listen|connect|daemon|status|peers|dial|hangup|send|call|recv|send-file|files|forward|expose> ...", 0, EXIT_USAGE)
-    }
+    if cmd == "init" { << cmd_init(&opts, cmd_args) }
+    if cmd == "whoami" { << cmd_whoami(&opts, cmd_args) }
+    if cmd == "key" { << cmd_key(&opts, cmd_args) }
+    if cmd == "device" { << cmd_device(&opts, cmd_args) }
+    if cmd == "profile" { << cmd_profile(&opts, cmd_args) }
+    if cmd == "relay" { << cmd_relay(&opts, cmd_args) }
+    if cmd == "dht" { << cmd_dht(&opts, cmd_args) }
+    if cmd == "daemon" { << cmd_daemon(&opts, cmd_args) }
+    if cmd == "send" { << cmd_send(&opts, cmd_args) }
+    if cmd == "inbox" { << cmd_inbox(&opts, cmd_args) }
+    if cmd == "p2p" { << cmd_p2p(&opts, cmd_args) }
+    if cmd == "pair" { << cmd_pair(&opts, cmd_args) }
+    if cmd == "room" { << cmd_room(&opts, cmd_args) }
+    if cmd == "post" { << cmd_post(&opts, cmd_args) }
+    if cmd == "feed" { << cmd_feed(&opts, cmd_args) }
+    if cmd == "vote" { << cmd_vote(&opts, cmd_args) }
+    if cmd == "ring" { << cmd_ring(&opts, cmd_args) }
+    if cmd == "ctl" { << cmd_ctl(&opts, cmd_args) }
+    if cmd == "doctor" { << cmd_doctor(&opts, cmd_args) }
+    if cmd == "update" { << cmd_update(&opts, cmd_args) }
+    if cmd == "mcp" { << cmd_mcp(&opts, cmd_args) }
 
     << emit_err(&opts, "ERR_USAGE", 0, "unknown command: " + cmd, 0, EXIT_USAGE)
+}
+
+fn main() {
+    rc := dispatch_cli(os.args())
+    if rc != 0 {
+        <<< rc
+    }
 }

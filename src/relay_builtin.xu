@@ -1,0 +1,151 @@
+@main
+
+pub const OFFICIAL_ED25519_PUB_B64 = "CCa+e2DLanGyJrWJCZAVCFJ2X6NZ2z3zWmxg3yglDBE="
+pub const OFFICIAL_RELEASE_KEY_FP = "SHA256:M/gUfClCKyVtElAjDBClqBoUETHr49gjhTwBpRVrSko="
+pub const WITNESS_QUORUM = 2
+pub const WITNESS_1_PUB_B64 = "IICIZOif0xbrf4Z/KmeX3Zv79eWE7KcAZqj0G/owoYo="
+pub const WITNESS_2_PUB_B64 = "UufqR5Vr1+sFb89r7x5hGUwN3Ct1IH4UHSSa89tjyKw="
+pub const WITNESS_3_PUB_B64 = "WI5GvI1ZCit+wBpz6AbVZ26MKHweIMM8zhffazNP8TM="
+pub const BUILTIN_REGISTRY_EPOCH = 12
+pub const BUILTIN_REGISTRY_PREV_HASH = "7e2c04a50d0b17f21d3a5c4d07957f824f09995fa1cc72e09e71a65d1f2f0939"
+pub const BUILTIN_REGISTRY_HASH = "f4aa6f56cc8301df9e8aee7fbf92d6177063f6cc36af7e4de8c8230d5c698765"
+pub const BUILTIN_REGISTRY_ENTRY_SIG = "IilKAdRzpIDixGj5Dv+a6dPbqgsdOqXtM5mswDsNYENEo6R6feY54pek9h+4/xADEUG4aaHEEAFLZgNZaKCbAg=="
+pub const GENESIS_REGISTRY_PREV_HASH = "0000000000000000000000000000000000000000000000000000000000000000"
+pub const BUILTIN_REGISTRY_EXPIRES = 1798595600
+pub const BUILTIN_REVOKED_RELAY_ID = "ftx_9r0k3d7m2x8p4q1w6z5v"
+
+pub fn lookup_pinned_witness_pub_b64(witness_id string) string {
+    if witness_id == "witness-1" { << WITNESS_1_PUB_B64 }
+    if witness_id == "witness-2" { << WITNESS_2_PUB_B64 }
+    if witness_id == "witness-3" { << WITNESS_3_PUB_B64 }
+    << ""
+} 
+
+pub struct RelayEntry {
+    pub relay_id string
+    pub tier string
+    pub region string
+    pub operator_name string
+    pub operator_contact string
+    pub http_url string
+    pub udp_addr string
+    pub wss_url string
+    pub pk_id_b64 string
+    pub ek_kem_b64 string
+    pub pow_bits int
+    pub issued_at int
+    pub expires_at int
+    pub ring_quota int
+    pub ring_window_sec int
+    pub max_frame_bytes int
+    pub max_dropbox_ttl_sec int
+    pub capabilities []string
+    pub verified bool
+    pub source string
+}
+
+pub fn builtin_public_relays() []RelayEntry {
+    ws := sch_wss()
+    hs := sch_https()
+    << [
+        RelayEntry{
+            relay_id: "ftx_qhcbs47r5g4f0w37j9x0",
+            tier: "seed",
+            region: "us-east",
+            operator_name: "Fatext Seed US-East",
+            operator_contact: hs + "mesh.example.org",
+            http_url: hs + "relay-use1.mesh.example.org:8787",
+            udp_addr: "relay-use1.mesh.example.org:8787",
+            wss_url: ws + "relay-use1.mesh.example.org:8787/v4/relay",
+            pk_id_b64: "Nims/eVvcswuR92nG1Ll/TWtgHHgX70tVC6EtM91CX4=",
+            ek_kem_b64: "",
+            pow_bits: 22,
+            issued_at: 1796001200,
+            expires_at: 1859072000,
+            ring_quota: 30,
+            ring_window_sec: 600,
+            max_frame_bytes: 65536,
+            max_dropbox_ttl_sec: 604800,
+            capabilities: ["bootstrap", "dropbox", "ws_relay", "topic_gossip"],
+            verified: true,
+            source: "builtin"
+        },
+        RelayEntry{
+            relay_id: "ftx_x3r0tkvf86mazvqnwyfy",
+            tier: "seed",
+            region: "ap-northeast",
+            operator_name: "Fatext Seed AP-Northeast",
+            operator_contact: hs + "mesh.example.org",
+            http_url: hs + "relay-apne1.mesh.example.org:8787",
+            udp_addr: "relay-apne1.mesh.example.org:8787",
+            wss_url: ws + "relay-apne1.mesh.example.org:8787/v4/relay",
+            pk_id_b64: "St/WL14irYojGmYQ7WnB5WIPCXRy2aQ8CXa+UOSd3FM=",
+            ek_kem_b64: "",
+            pow_bits: 22,
+            issued_at: 1796001200,
+            expires_at: 1859072000,
+            ring_quota: 30,
+            ring_window_sec: 600,
+            max_frame_bytes: 65536,
+            max_dropbox_ttl_sec: 604800,
+            capabilities: ["bootstrap", "dropbox", "ws_relay", "topic_gossip"],
+            verified: true,
+            source: "builtin"
+        },
+        RelayEntry{
+            relay_id: "ftx_ytw1zg8g68p3am2bkvs8",
+            tier: "seed",
+            region: "eu-central",
+            operator_name: "Fatext Seed EU-Central",
+            operator_contact: hs + "mesh.example.org",
+            http_url: hs + "relay-euc1.mesh.example.org:8787",
+            udp_addr: "relay-euc1.mesh.example.org:8787",
+            wss_url: ws + "relay-euc1.mesh.example.org:8787/v4/relay",
+            pk_id_b64: "YnwrbuWMeTnDHBGe6x120MW2A4XbtE45DcJR5bZQV0k=",
+            ek_kem_b64: "",
+            pow_bits: 22,
+            issued_at: 1796001200,
+            expires_at: 1859072000,
+            ring_quota: 30,
+            ring_window_sec: 600,
+            max_frame_bytes: 65536,
+            max_dropbox_ttl_sec: 604800,
+            capabilities: ["bootstrap", "dropbox", "ws_relay", "topic_gossip"],
+            verified: true,
+            source: "builtin"
+        }
+    ]
+}
+
+pub fn clone_relay_entry(r &RelayEntry) RelayEntry {
+    << RelayEntry{
+        relay_id: r.relay_id + "",
+        tier: r.tier + "",
+        region: r.region + "",
+        operator_name: r.operator_name + "",
+        operator_contact: r.operator_contact + "",
+        http_url: r.http_url + "",
+        udp_addr: r.udp_addr + "",
+        wss_url: r.wss_url + "",
+        pk_id_b64: r.pk_id_b64 + "",
+        ek_kem_b64: r.ek_kem_b64 + "",
+        pow_bits: r.pow_bits,
+        issued_at: r.issued_at,
+        expires_at: r.expires_at,
+        ring_quota: r.ring_quota,
+        ring_window_sec: r.ring_window_sec,
+        max_frame_bytes: r.max_frame_bytes,
+        max_dropbox_ttl_sec: r.max_dropbox_ttl_sec,
+        capabilities: clone_str_list(&r.capabilities),
+        verified: r.verified,
+        source: r.source + ""
+    }
+}
+
+pub fn clone_relay_list(items &[]RelayEntry) []RelayEntry {
+    $out := []RelayEntry{}
+    for i in 0:items.len {
+        out.push(clone_relay_entry(&items[i]))
+    }
+    << out
+}

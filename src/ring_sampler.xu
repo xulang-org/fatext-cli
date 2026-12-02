@@ -51,7 +51,7 @@ pub fn collect_verified_decoy_pks(home string, min_pow_bits int) []string {
     ents := os.entries(home + "/peers") >>> (err) { << pool }
     for i in 0:ents.len {
         nm := ents[i].name + ""
-        if ents[i].is_dir || !strings.has_suffix(&nm, ".json") || strings.has_suffix(&nm, ".equivocation.json") { -> }
+        if ents[i].is_dir || !strings.has_suffix(&nm, ".json") || strings.has_suffix(&nm, ".equivocation.json") || strings.has_suffix(&nm, ".revoke_equivocation.json") { -> }
         aid := nm[0:(nm.len - 5)]
         st := load_peer_state(home + "", aid)
         if st.ok && !st.revoked && !st.frozen_equivocation && st.pow_bits >= min_pow_bits {

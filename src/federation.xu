@@ -1,0 +1,266 @@
+@main
+
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#net/http
+#strconv
+#strings
+#time
+
+pub fn fed_sign_s2s_headers(
+    st &SeedState,
+    method string,
+    path_and_query string,
+    body &string
+) string {
+    ts := strconv.itoa(time.now_time().unix())
+    body_h := hex.encode_to_string(sha3.sum256_bytes(body + ""))
+    pre := "fatext-v4-fed\n" + method + "\n" + path_and_query + "\n" + ts + "\n" + body_h
+    sig := schnorr_sign_bytes(&st.sk_id_bytes, &pre) >>> (err) {
+        _ := err
+        << ""
+    }
+    mb64 := base64.encode_to_string("{\"microlog\":" + st.mlog_array_json + "}")
+    << "X-Fed-Origin-Server: " + st.homeserver_url + "\r\n" +
+        "X-Fed-Origin-Id: " + st.relay_id + "\r\n" +
+        "X-Timestamp: " + ts + "\r\n" +
+        "X-Signature: " + base64.encode_to_string(sig) + "\r\n" +
+        "X-Microlog-B64: " + mb64 + "\r\n"
+}
+
+pub fn fed_http_post_signed(
+    st &SeedState,
+    target_homeserver string,
+    path string,
+    body &string
+) HttpResp {
+    turl := strings.trim_right(&strings.trim_space(&target_homeserver), "/")
+    ssrf := resolve_ssrf_safe_url(&turl, st.allow_local_fed)
+    if !ssrf.ok {
+        << HttpResp{ok: false, status: 403, body: "{\"code\":\"ERR_SSRF_BLOCKED\",\"ok\":false}", err_msg: "ERR_SSRF_BLOCKED"}
+    }
+    hdrs := fed_sign_s2s_headers(st, "POST", path + "", body)
+    if hdrs.len == 0 {
+        << HttpResp{ok: false, status: 500, body: "", err_msg: "ERR_FED_SIGN"}
+    }
+    << http_call_pinned(turl + "", ssrf.resolved_ip + "", 10, "POST", path + "", body, hdrs)
+}
+
+pub fn seed_verify_s2s_request(st &SeedState, c &http.Context, body &string) bool {
+    origin_srv := strings.trim_right(&strings.trim_space(&c.header("x-fed-origin-server")), "/")
+    oid := strings.trim_space(&c.header("x-fed-origin-id"))
+    ts_s := strings.trim_space(&c.header("x-timestamp"))
+    sig_s := strings.trim_space(&c.header("x-signature"))
+    mb64 := strings.trim_space(&c.header("x-microlog-b64"))
+    if origin_srv.len == 0 || oid.len == 0 || ts_s.len == 0 || sig_s.len == 0 || mb64.len == 0 {
+        << false
+    }
+    if seed_is_peer_revoked(st, oid + "") { << false }
+    ts := strconv.atoi(&ts_s) >>> (err) { << false }
+    now := time.now_time().unix()
+    $skew := now - ts
+    if skew < 0 { skew = -skew }
+    if skew > 300 { << false }
+
+    mraw := base64.decode_string(mb64) >>> (err) { << false }
+    evs := parse_events_json_array(&mraw)
+    mst := verify_microlog_chain(&evs, st.min_pow_bits)
+    if !mst.ok || mst.revoked || mst.agent_id != oid { << false }
+    _ := merge_peer_microlog(st.home_dir + "", &evs, st.min_pow_bits)
+
+    pk_raw := base64.decode_string(mst.pk_id_b64 + "") >>> (err) { << false }
+    sig_raw := base64.decode_string(sig_s + "") >>> (err) { << false }
+    body_h := hex.encode_to_string(sha3.sum256_bytes(body + ""))
+    pre := "fatext-v4-fed\n" + c.method() + "\n" + c.raw_path() + "\n" + ts_s + "\n" + body_h
+    if !schnorr_verify_bytes(&pk_raw, &pre, &sig_raw) { << false }
+
+    ssrf := resolve_ssrf_safe_url(&origin_srv, st.allow_local_fed)
+    if !ssrf.ok { << false }
+    creq := seed_store_call(st, STORE_FED_CACHE_GET, origin_srv + "", oid + "", mst.pk_id_b64 + "", 0)
+    if creq.code == 200 { << true }
+
+    empty := ""
+    wk := http_call_pinned(origin_srv + "", ssrf.resolved_ip + "", 5, "GET", "/.well-known/fatext-homeserver.json", &empty, "")
+    if !wk.ok { << false }
+    wdoc := json.parse(&wk.body)
+    if !wdoc.ok() || !wdoc.is_dict(wdoc.root()) { << false }
+    wrt := wdoc.root()
+    wk_id := json_str_or(&wdoc, wdoc.get(wrt, "relay_id"), "")
+    wk_pk := json_str_or(&wdoc, wdoc.get(wrt, "pk_id"), "")
+    if wk_id != oid || wk_pk != mst.pk_id_b64 { << false }
+    _ := seed_store_call(st, STORE_FED_CACHE_PUT, origin_srv + "", oid + "", mst.pk_id_b64 + "", 0)
+    << true
+}
+
+fn seed_s2s_rate_ok(st &SeedState, c &http.Context) bool {
+    oid := strings.trim_space(&c.header("x-fed-origin-id"))
+    $win := st.ring_window_sec
+    if win <= 0 { win = 600 }
+    slot := time.now_time().unix() / win
+    $lim := st.ring_quota * 4
+    if lim <= 0 { lim = 480 }
+    qrep := seed_store_call(st, STORE_QUOTA_TAKE, "s2s:" + strconv.itoa(slot), oid + "", "", lim)
+    << qrep.code != 429
+}
+
+pub fn handle_federation_route(st &SeedState, c http.Context, meth string, p string, body &string) {
+    if meth == "POST" && p == "/v4/federation/dm" {
+        if !seed_verify_s2s_request(st, &c, body) {
+            seed_reply_json(c, 401, "{\"code\":\"ERR_FED_AUTH\",\"ok\":false}")
+            <<
+        }
+        if !seed_s2s_rate_ok(st, &c) {
+            seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+            <<
+        }
+        doc := json.parse(body)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+            <<
+        }
+        rt := doc.root()
+        tid := json_str_or(&doc, doc.get(rt, "target_id"), "")
+        if tid.len == 0 || !doc.has(rt, "envelope") {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+            <<
+        }
+        if !strings.has_prefix(&tid, "mbx_") && seed_is_peer_revoked(st, tid + "") {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_IDENTITY_REVOKED\",\"ok\":false}")
+            <<
+        }
+        env_s := json_stringify_node(&doc, doc.get(rt, "envelope"))
+        rep := seed_store_call(st, STORE_DBOX_PUT, tid + "", "", env_s, 0)
+        seed_reply_json(c, rep.code, rep.body)
+        <<
+    }
+
+    if meth == "POST" && p == "/v4/federation/relay-dm" {
+        qcode := seed_verify_blind_ring_quota(st, &c, body)
+        if qcode == 429 {
+            seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+            <<
+        }
+        if qcode == 403 || qcode == 400 {
+            seed_reply_json(c, qcode, "{\"code\":\"ERR_UNVERIFIED_RING_MEMBER\",\"ok\":false}")
+            <<
+        }
+        if qcode != 200 {
+            if !seed_verify_http_schnorr(st, &c, "", body) {
+                seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                <<
+            }
+            caller_aid := strings.trim_space(&c.header("x-agent-id"))
+            if !seed_check_agent_scope(st, caller_aid + "", "dm") {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+                <<
+            }
+        }
+        doc := json.parse(body)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+            <<
+        }
+        rt := doc.root()
+        ths := strings.trim_right(&strings.trim_space(&json_str_or(&doc, doc.get(rt, "target_homeserver"), "")), "/")
+        tid := json_str_or(&doc, doc.get(rt, "target_id"), "")
+        if ths.len == 0 || tid.len == 0 || !doc.has(rt, "envelope") {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+            <<
+        }
+        env_s := json_stringify_node(&doc, doc.get(rt, "envelope"))
+        fwd_payload := "{\"envelope\":" + env_s + ",\"target_id\":" + json.quote(&tid) + ",\"v\":4}"
+        fr := fed_http_post_signed(st, ths + "", "/v4/federation/dm", &fwd_payload)
+        if fr.status == 403 && fr.err_msg == "ERR_SSRF_BLOCKED" {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_SSRF_BLOCKED\",\"error\":\"target homeserver blocked by SSRF policy\",\"ok\":false}")
+            <<
+        }
+        seed_reply_json(c, fr.status, "{\"federated_status\":" + strconv.itoa(fr.status) + ",\"ok\":" + json_bool_lit(fr.ok) + ",\"target_homeserver\":" + json.quote(&ths) + ",\"v\":4}")
+        <<
+    }
+
+    if meth == "GET" && strings.has_prefix(&p, "/v4/federation/resolve/") {
+        tid := p[23:p.len]
+        if !is_valid_self_agent_id(&tid) {
+            seed_reply_json(c, 400, "{\"code\":\"ERR_INVALID_ID\",\"ok\":false}")
+            <<
+        }
+        if seed_is_peer_revoked(st, tid + "") {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_IDENTITY_REVOKED\",\"ok\":false}")
+            <<
+        }
+        hs_q := strings.trim_right(&strings.trim_space(&c.query_value("homeserver")), "/")
+        $prof_j := "null"
+        $reach_j := "null"
+        $resolved_from := st.homeserver_url + ""
+        if hs_q.len == 0 || hs_q == st.homeserver_url {
+            pr := seed_store_call(st, STORE_PROFILE_GET, tid + "", "", "", 0)
+            if pr.code == 200 {
+                pdoc := json.parse(&pr.body)
+                if pdoc.ok() && pdoc.has(pdoc.root(), "profile") {
+                    prof_j = json_stringify_node(&pdoc, pdoc.get(pdoc.root(), "profile"))
+                }
+            }
+            dr := seed_store_call(st, STORE_DHT_GET, dht_reach_key_hex(tid + ""), "", "", 0)
+            if dr.code == 200 {
+                ddoc := json.parse(&dr.body)
+                if ddoc.ok() && ddoc.has(ddoc.root(), "record") {
+                    reach_j = json_stringify_node(&ddoc, ddoc.get(ddoc.root(), "record"))
+                }
+            }
+        } else {
+            ssrf := resolve_ssrf_safe_url(&hs_q, st.allow_local_fed)
+            if !ssrf.ok {
+                seed_reply_json(c, 403, "{\"code\":\"ERR_SSRF_BLOCKED\",\"ok\":false}")
+                <<
+            }
+            resolved_from = hs_q + ""
+            empty := ""
+            pr := http_call_pinned(hs_q + "", ssrf.resolved_ip + "", 10, "GET", "/v4/profiles/" + tid, &empty, "")
+            if pr.ok {
+                pdoc := json.parse(&pr.body)
+                if pdoc.ok() && pdoc.has(pdoc.root(), "profile") {
+                    pj := json_stringify_node(&pdoc, pdoc.get(pdoc.root(), "profile"))
+                    vp := verify_signed_profile_json(&pj, st.min_pow_bits)
+                    if vp.ok && vp.agent_id == tid { prof_j = pj }
+                }
+            }
+            dr := http_call_pinned(hs_q + "", ssrf.resolved_ip + "", 10, "GET", "/v4/dht/get?key=" + dht_reach_key_hex(tid + ""), &empty, "")
+            if dr.ok {
+                ddoc := json.parse(&dr.body)
+                if ddoc.ok() && ddoc.has(ddoc.root(), "record") {
+                    rj := json_stringify_node(&ddoc, ddoc.get(ddoc.root(), "record"))
+                    vrd := verify_reach_descriptor(&rj, st.min_pow_bits)
+                    if vrd.ok && vrd.agent_id == tid { reach_j = rj }
+                }
+            }
+        }
+        if prof_j == "null" && reach_j == "null" {
+            seed_reply_json(c, 404, "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}")
+            <<
+        }
+        seed_reply_json(c, 200, "{\"agent_id\":" + json.quote(&tid) +
+            ",\"homeserver\":" + json.quote(&resolved_from) +
+            ",\"ok\":true" +
+            ",\"profile\":" + prof_j +
+            ",\"reach\":" + reach_j + "}")
+        <<
+    }
+
+    if meth == "POST" && strings.has_prefix(&p, "/v4/federation/room/") {
+        rid := p[20:p.len]
+        if !seed_verify_s2s_request(st, &c, body) {
+            seed_reply_json(c, 401, "{\"code\":\"ERR_FED_AUTH\",\"ok\":false}")
+            <<
+        }
+        if !seed_s2s_rate_ok(st, &c) {
+            seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+            <<
+        }
+        handle_room_post_body(st, c, rid + "", body)
+        <<
+    }
+
+    seed_reply_json(c, 404, "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}")
+}

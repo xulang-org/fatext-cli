@@ -1,0 +1,321 @@
+@main
+
+#crypto/rand
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#flag
+#os
+#strconv
+#strings
+#time
+
+pub struct DeviceVerifyRes {
+    pub ok bool
+    pub err_code string
+    pub err_msg string
+    pub device_id string
+    pub owner_id string
+    pub owner_pk_b64 string
+    pub device_pk_b64 string
+    pub device_ek_b64 string
+    pub label string
+    pub issued_at int
+    pub expires_at int
+}
+
+fn dev_fail(code string, msg string) DeviceVerifyRes {
+    << DeviceVerifyRes{
+        ok: false, err_code: code, err_msg: msg,
+        device_id: "", owner_id: "", owner_pk_b64: "",
+        device_pk_b64: "", device_ek_b64: "", label: "",
+        issued_at: 0, expires_at: 0
+    }
+}
+
+pub fn build_device_cert_unsigned_jcs(
+    device_ek string,
+    device_id string,
+    device_pk string,
+    expires_at int,
+    issued_at int,
+    label string,
+    owner_id string,
+    owner_kv int,
+    owner_pk string
+) string {
+    << "{\"device_ek\":" + json.quote(&device_ek) +
+        ",\"device_id\":" + json.quote(&device_id) +
+        ",\"device_pk\":" + json.quote(&device_pk) +
+        ",\"expires_at\":" + strconv.itoa(expires_at) +
+        ",\"issued_at\":" + strconv.itoa(issued_at) +
+        ",\"label\":" + json.quote(&label) +
+        ",\"owner_id\":" + json.quote(&owner_id) +
+        ",\"owner_kv\":" + strconv.itoa(owner_kv) +
+        ",\"owner_pk\":" + json.quote(&owner_pk) +
+        ",\"type\":\"device_cert\",\"v\":4}"
+}
+
+pub fn verify_device_cert_json(raw &string, min_pow_bits int) DeviceVerifyRes {
+    doc := json.parse(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << dev_fail("ERR_DEVICE_JSON", "invalid device_cert JSON")
+    }
+    rt := doc.root()
+    if json_int_or(&doc, doc.get(rt, "v"), 0) != 4 || json_str_or(&doc, doc.get(rt, "type"), "") != "device_cert" {
+        << dev_fail("ERR_DEVICE_TYPE", "expected v=4 device_cert")
+    }
+    owner_id := json_str_or(&doc, doc.get(rt, "owner_id"), "")
+    owner_kv := json_int_or(&doc, doc.get(rt, "owner_kv"), 0)
+    owner_pk := json_str_or(&doc, doc.get(rt, "owner_pk"), "")
+    did := json_str_or(&doc, doc.get(rt, "device_id"), "")
+    dpk := json_str_or(&doc, doc.get(rt, "device_pk"), "")
+    dek := json_str_or(&doc, doc.get(rt, "device_ek"), "")
+    lbl := json_str_or(&doc, doc.get(rt, "label"), "")
+    iss := json_int_or(&doc, doc.get(rt, "issued_at"), 0)
+    exp := json_int_or(&doc, doc.get(rt, "expires_at"), 0)
+    sig_o := json_str_or(&doc, doc.get(rt, "sig_owner"), "")
+    sig_d := json_str_or(&doc, doc.get(rt, "sig_device"), "")
+
+    if !is_valid_self_agent_id(&owner_id) || !strings.has_prefix(&did, "dev_") || did.len != 20 {
+        << dev_fail("ERR_DEVICE_ID", "invalid owner_id or device_id")
+    }
+    did_dig := sha3.sum256_bytes("fatext-v4-device-id\n" + dpk)
+    did_sub := did_dig[0:10]
+    exp_did := "dev_" + crockford_encode_20(&did_sub)[0:16]
+    if did != exp_did {
+        << dev_fail("ERR_DEVICE_ID", "device_id hash does not bind to device_pk")
+    }
+    now := time.now_time().unix()
+    if exp <= iss || exp < now {
+        << dev_fail("ERR_DEVICE_EXPIRED", "device_cert is expired or invalid timestamp")
+    }
+    om_node := doc.get(rt, "owner_microlog")
+    if !doc.valid_node(om_node) || !doc.is_list(om_node) {
+        << dev_fail("ERR_DEVICE_MLOG", "missing owner_microlog")
+    }
+    om_raw := json_stringify_node(&doc, om_node)
+    om_evs := parse_events_json_array(&om_raw)
+    om_st := verify_microlog_chain(&om_evs, min_pow_bits)
+    if !om_st.ok || om_st.revoked || om_st.agent_id != owner_id || !chain_has_kv_pk(&om_st.events, owner_kv, &owner_pk) {
+        << dev_fail("ERR_DEVICE_OWNER", "owner microlog invalid, revoked, or key mismatch")
+    }
+    unsigned := build_device_cert_unsigned_jcs(dek + "", did + "", dpk + "", exp, iss, lbl + "", owner_id + "", owner_kv, owner_pk + "")
+    pre := "fatext-v4-device-cert\n" + unsigned
+    opk_raw := base64.decode_string(owner_pk + "") >>> (err) { << dev_fail("ERR_DEVICE_SIG", "invalid owner_pk") }
+    dpk_raw := base64.decode_string(dpk + "") >>> (err) { << dev_fail("ERR_DEVICE_SIG", "invalid device_pk") }
+    sigo_raw := base64.decode_string(sig_o + "") >>> (err) { << dev_fail("ERR_DEVICE_SIG", "invalid sig_owner") }
+    sigd_raw := base64.decode_string(sig_d + "") >>> (err) { << dev_fail("ERR_DEVICE_SIG", "invalid sig_device") }
+    if !schnorr_verify_bytes(&opk_raw, &pre, &sigo_raw) || !schnorr_verify_bytes(&dpk_raw, &pre, &sigd_raw) {
+        << dev_fail("ERR_DEVICE_SIG", "owner or device Schnorr signature invalid")
+    }
+    << DeviceVerifyRes{
+        ok: true, err_code: "", err_msg: "",
+        device_id: did, owner_id: owner_id, owner_pk_b64: owner_pk,
+        device_pk_b64: dpk, device_ek_b64: dek, label: lbl,
+        issued_at: iss, expires_at: exp
+    }
+}
+
+pub fn cmd_device(opts &CliOpts, args []string) int {
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext device <authorize|list|revoke|verify>", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    rest := slice_args(&args, 1)
+    home := resolve_home_dir(opts)
+
+    if sub == "verify" {
+        if rest.len < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext device verify <cert.json>", 0, EXIT_USAGE)
+        }
+        raw := os.read(rest[0] + "") >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        vr := verify_device_cert_json(&raw, 1)
+        if !vr.ok {
+            << emit_err(opts, vr.err_code + "", 0, vr.err_msg + "", 0, EXIT_CRYPTO)
+        }
+        println("{\"device_id\":" + json.quote(&vr.device_id) +
+            ",\"expires_at\":" + strconv.itoa(vr.expires_at) +
+            ",\"label\":" + json.quote(&vr.label) +
+            ",\"ok\":true" +
+            ",\"owner_id\":" + json.quote(&vr.owner_id) + "}")
+        << EXIT_OK
+    }
+
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self identity invalid or revoked", 0, EXIT_AUTH)
+    }
+
+    if sub == "list" {
+        ddir := home + "/devices"
+        ents := os.entries(ddir + "") >>> (err) {
+            println("{\"devices\":[],\"ok\":true}")
+            << EXIT_OK
+        }
+        $items := []string{}
+        for i in 0:ents.len {
+            nm := ents[i].name + ""
+            if ents[i].is_dir || !strings.has_suffix(&nm, ".json") || strings.has_suffix(&nm, ".revoked.json") { -> }
+            did := nm[0:(nm.len - 5)]
+            raw := read_file_or_empty(ddir + "/" + nm)
+            doc := json.parse(&raw)
+            if !doc.ok() || !doc.is_dict(doc.root()) { -> }
+            rt := doc.root()
+            lbl := json_str_or(&doc, doc.get(rt, "label"), "")
+            exp := json_int_or(&doc, doc.get(rt, "expires_at"), 0)
+            rev_raw := read_file_or_empty(ddir + "/" + did + ".revoked.json")
+            is_rev := rev_raw.len > 0
+            items.push("{\"device_id\":" + json.quote(&did) +
+                ",\"expires_at\":" + strconv.itoa(exp) +
+                ",\"label\":" + json.quote(&lbl) +
+                ",\"revoked\":" + json_bool_lit(is_rev) + "}")
+        }
+        println("{\"devices\":[" + strings.join(items, ",") + "],\"ok\":true}")
+        << EXIT_OK
+    }
+
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+
+    if sub == "authorize" {
+        if cfg.actor_kind == "agent" || cfg.managed_by.len > 0 {
+            << emit_err(opts, "ERR_FORBIDDEN", 0, "only human root identity can authorize sub-devices", 0, EXIT_AUTH)
+        }
+        $fs := flag.new_set("device authorize")
+        fs.define_string("label", "device", "Human-readable device label (e.g. laptop, phone)")
+        fs.define_string("device-home", "", "Optional directory to write device.seed & device_cert.json")
+        fs.define_int("ttl", 2592000, "Certificate validity TTL in seconds (default 30d)")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext device authorize --label <name> [--device-home <dir>] [--ttl 2592000]")
+        lbl_fl := fs.get_string("label")
+        dhome_fl := strings.trim_right(&strings.trim_space(&fs.get_string("device-home")), "/")
+        ttl_fl := fs.get_int("ttl")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+
+        dseed := rand.read(32) >>> (err) { << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR) }
+        ddk := derive_keys_for_kv(&dseed, 1) >>> (err) { << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO) }
+        did_dig := sha3.sum256_bytes("fatext-v4-device-id\n" + ddk.pk_id_b64)
+        did_sub := did_dig[0:10]
+        did := "dev_" + crockford_encode_20(&did_sub)[0:16]
+        now := time.now_time().unix()
+        $ttl := ttl_fl
+        if ttl <= 0 { ttl = 2592000 }
+        exp := now + ttl
+
+        u := build_device_cert_unsigned_jcs(
+            ddk.ek_kem_b64 + "", did + "", ddk.pk_id_b64 + "", exp, now,
+            lbl_fl + "", cfg.agent_id + "", mlog.kv, dk.pk_id_b64 + ""
+        )
+        pre := "fatext-v4-device-cert\n" + u
+        sig_o := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &pre) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        sig_d := base64.encode_to_string(schnorr_sign_bytes(&ddk.sk_id_bytes, &pre) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        cert_json := "{\"device_ek\":" + json.quote(&ddk.ek_kem_b64) +
+            ",\"device_id\":" + json.quote(&did) +
+            ",\"device_pk\":" + json.quote(&ddk.pk_id_b64) +
+            ",\"expires_at\":" + strconv.itoa(exp) +
+            ",\"issued_at\":" + strconv.itoa(now) +
+            ",\"label\":" + json.quote(&lbl_fl) +
+            ",\"owner_id\":" + json.quote(&cfg.agent_id) +
+            ",\"owner_kv\":" + strconv.itoa(mlog.kv) +
+            ",\"owner_microlog\":" + format_events_json_array(&mlog.events) +
+            ",\"owner_pk\":" + json.quote(&dk.pk_id_b64) +
+            ",\"sig_device\":" + json.quote(&sig_d) +
+            ",\"sig_owner\":" + json.quote(&sig_o) +
+            ",\"type\":\"device_cert\",\"v\":4}\n"
+
+        mkdir_all_quiet(home + "/devices")
+        chmod_quiet(home + "/devices", 448)
+        cert_p := home + "/devices/" + did + ".json"
+        write_quiet(cert_p + "", cert_json + "")
+        chmod_quiet(cert_p + "", 384)
+        if dhome_fl.len > 0 {
+            mkdir_all_quiet(dhome_fl + "")
+            chmod_quiet(dhome_fl + "", 448)
+            dseed_hex := hex.encode_to_string(dseed + "")
+            write_quiet(dhome_fl + "/device.seed", dseed_hex + "\n")
+            chmod_quiet(dhome_fl + "/device.seed", 384)
+            write_quiet(dhome_fl + "/device_cert.json", cert_json + "")
+            chmod_quiet(dhome_fl + "/device_cert.json", 384)
+        }
+
+        $pub_cnt := 0
+        if !opts.offline {
+            seeds := resolve_seed_urls(opts, &cfg, home + "")
+            mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+            xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+            for i in 0:seeds.len {
+                r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/devices/" + cfg.agent_id, &cert_json, xhdr + "")
+                if r.ok { pub_cnt += 1 }
+            }
+        }
+        println("{\"cert_path\":" + json.quote(&cert_p) +
+            ",\"device_id\":" + json.quote(&did) +
+            ",\"device_pk\":" + json.quote(&ddk.pk_id_b64) +
+            ",\"expires_at\":" + strconv.itoa(exp) +
+            ",\"label\":" + json.quote(&lbl_fl) +
+            ",\"ok\":true" +
+            ",\"owner_id\":" + json.quote(&cfg.agent_id) +
+            ",\"published_seeds\":" + strconv.itoa(pub_cnt) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "revoke" {
+        $fs := flag.new_set("device revoke")
+        fs.define_string("reason", "device-removed", "Revocation reason")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext device revoke <device_id> [--reason <r>]")
+        reason_fl := fs.get_string("reason")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK || fs.narg() < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext device revoke <device_id> [--reason <r>]", 0, EXIT_USAGE)
+        }
+        did := fs.arg(0)
+        now := time.now_time().unix()
+        u_rev := "{\"device_id\":" + json.quote(&did) +
+            ",\"owner_id\":" + json.quote(&cfg.agent_id) +
+            ",\"reason\":" + json.quote(&reason_fl) +
+            ",\"ts\":" + strconv.itoa(now) +
+            ",\"type\":\"device_revoke\",\"v\":4}"
+        pre := "fatext-v4-device-revoke\n" + u_rev
+        sig_o := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &pre) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        rev_json := "{\"device_id\":" + json.quote(&did) +
+            ",\"owner_id\":" + json.quote(&cfg.agent_id) +
+            ",\"reason\":" + json.quote(&reason_fl) +
+            ",\"sig_owner\":" + json.quote(&sig_o) +
+            ",\"ts\":" + strconv.itoa(now) +
+            ",\"type\":\"device_revoke\",\"v\":4}\n"
+        mkdir_all_quiet(home + "/devices")
+        write_quiet(home + "/devices/" + did + ".revoked.json", rev_json + "")
+        chmod_quiet(home + "/devices/" + did + ".revoked.json", 384)
+        $pub_cnt := 0
+        if !opts.offline {
+            seeds := resolve_seed_urls(opts, &cfg, home + "")
+            mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+            xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+            for i in 0:seeds.len {
+                r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/devices/" + cfg.agent_id + "/revoke", &rev_json, xhdr + "")
+                if r.ok { pub_cnt += 1 }
+            }
+        }
+        println("{\"device_id\":" + json.quote(&did) + ",\"ok\":true,\"published_seeds\":" + strconv.itoa(pub_cnt) + ",\"revoked\":true}")
+        << EXIT_OK
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "unknown device subcommand: " + sub, 0, EXIT_USAGE)
+}

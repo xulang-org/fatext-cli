@@ -24,6 +24,8 @@ fn print_main_help() {
     println("  init                    Generate self-certifying ftx_ identity (ristretto255 + ML-KEM-768 + PoW)")
     println("  whoami                  Display local identity, key version, and active seeds")
     println("  key                     Manage identity keys (rotate | recovery-init | recover | prekeys | revoke | export-pub | import-peer)")
+    println("  device                  Manage authorized devices (authorize | list | revoke | verify)")
+    println("  profile                 Manage signed Homeserver profile & search directory (set | get | directory)")
     println("  relay                   Public relay registry & manifest tools (list | sync | chain | witness | verify | manifest)")
     println("  dht                     Kademlia DHT reachability & Eclipse defense (publish | resolve | routing | filter-eclipse)")
     println("  daemon                  Run Peer polling agent or --seed Relay/Drop-Box/DHT node")
@@ -191,6 +193,8 @@ fn dispatch_cli(raw_args []string) int {
     if cmd == "init" { << cmd_init(&opts, cmd_args) }
     if cmd == "whoami" { << cmd_whoami(&opts, cmd_args) }
     if cmd == "key" { << cmd_key(&opts, cmd_args) }
+    if cmd == "device" { << cmd_device(&opts, cmd_args) }
+    if cmd == "profile" { << cmd_profile(&opts, cmd_args) }
     if cmd == "relay" { << cmd_relay(&opts, cmd_args) }
     if cmd == "dht" { << cmd_dht(&opts, cmd_args) }
     if cmd == "daemon" { << cmd_daemon(&opts, cmd_args) }

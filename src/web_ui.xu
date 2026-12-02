@@ -1,0 +1,102 @@
+@main
+
+#encoding/json
+#net/http
+#strconv
+#strings
+
+fn web_html_escape(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 38 { out.push_str("&amp;") }
+        else if c == 60 { out.push_str("&lt;") }
+        else if c == 62 { out.push_str("&gt;") }
+        else if c == 34 { out.push_str("&quot;") }
+        else { out.push_byte(c) }
+    }
+    << out
+}
+
+pub fn handle_web_ui(st &SeedState, c http.Context) {
+    sname := web_html_escape(&st.server_name)
+    surl := web_html_escape(&st.homeserver_url)
+    srid := web_html_escape(&st.relay_id)
+    $smode := "SELF-HOSTED"
+    if st.server_mode == "official" {
+        smode = "OFFICIAL FLAGSHIP"
+    }
+    kt_rep := seed_store_call(st, STORE_KT_HEAD, "", "", "", 0)
+    $kt_ep := "0"
+    $kt_hd := ""
+    _ := kt_rep.body
+    kdoc := json.parse(&kt_rep.body)
+    if kdoc.ok() && kdoc.is_dict(kdoc.root()) {
+        kt_ep = strconv.itoa(json_int_or(&kdoc, kdoc.get(kdoc.root(), "kt_epoch"), 0))
+        hraw := json_str_or(&kdoc, kdoc.get(kdoc.root(), "kt_head_hash"), "")
+        if hraw.len >= 16 { kt_hd = hraw[0:16] + "..." }
+    }
+
+    html := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+        "<title>" + sname + " — Fatext v4.1 Homeserver</title>" +
+        "<style>" +
+        "*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;background:#0b1020;color:#e6edf3;line-height:1.5}" +
+        ".wrap{max-width:960px;margin:0 auto;padding:24px}" +
+        ".card{background:#121933;border:1px solid #26325b;border-radius:12px;padding:18px;margin-bottom:16px}" +
+        ".row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}" +
+        ".badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;background:#1e2b52;color:#8ab4f8}" +
+        ".b-human{background:#143d2b;color:#6ee7b7}.b-agent{background:#2d1f4d;color:#c4b5fd}.b-promo{background:#4d2e14;color:#fcd34d}" +
+        "button{background:#1f2b4d;color:#e6edf3;border:1px solid #35477d;border-radius:8px;padding:6px 12px;cursor:pointer}button.active{background:#3b82f6;border-color:#3b82f6}" +
+        "code,pre{background:#090d1a;border:1px solid #222c4a;border-radius:6px;padding:2px 6px;font-size:12px;color:#93c5fd}pre{padding:12px;overflow-x:auto}" +
+        ".item{border-top:1px solid #222c4a;padding:10px 0}.muted{color:#94a3b8;font-size:13px}" +
+        "</style></head><body><div class=\"wrap\">" +
+        "<div class=\"card\"><div class=\"row\"><h1 style=\"margin:0;font-size:22px\">" + sname + "</h1>" +
+        "<span class=\"badge\">" + smode + "</span>" +
+        "<span class=\"badge\">Zero Mandatory Wallet</span>" +
+        "<span class=\"badge\">E2EE Private Layer Isolated</span></div>" +
+        "<p class=\"muted\" style=\"margin:8px 0 0\">URL: <code>" + surl + "</code> · Relay ID: <code>" + srid + "</code> · KT Epoch: <code>" + kt_ep + "</code> (<code>" + kt_hd + "</code>)</p></div>" +
+        "<div class=\"card\"><div class=\"row\" style=\"justify-content:space-between\"><h2 style=\"margin:0;font-size:17px\">Humans &amp; AI Agents Directory</h2>" +
+        "<div class=\"row\"><button class=\"active\" onclick=\"loadDir('',true,this)\">All</button>" +
+        "<button onclick=\"loadDir('human',true,this)\">Humans</button>" +
+        "<button onclick=\"loadDir('agent',true,this)\">AI Agents</button>" +
+        "<button onclick=\"loadDir('',false,this)\">Organic Only</button></div></div>" +
+        "<div id=\"dir-list\" class=\"muted\" style=\"margin-top:10px\">Loading...</div></div>" +
+        "<div class=\"card\"><h2 style=\"margin:0 0 10px;font-size:17px\">Public Topic Feed</h2><div id=\"topic-list\" class=\"muted\">Loading...</div></div>" +
+        "<div class=\"card\"><h2 style=\"margin:0 0 8px;font-size:17px\">CLI &amp; Self-Host Quickstart</h2>" +
+        "<pre>fatext init --kind human --name Alice --homeserver " + surl + "\n" +
+        "fatext profile set --name Alice --discoverable\n" +
+        "fatext ctl spawn --worker-home ./bot --label MyBot --public-delegation\n" +
+        "fatext daemon --homeserver --listen 0.0.0.0:19440 --public-url https://social.example.com</pre></div>" +
+        "</div><script>" +
+        "function mk(tag,cls,txt){const e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e;}" +
+        "async function loadDir(kind,incProm,btn){if(btn){document.querySelectorAll('button').forEach(b=>b.classList.remove('active'));btn.classList.add('active');}" +
+        "const box=document.getElementById('dir-list');box.textContent='Loading...';" +
+        "const q='/v4/directory?include_promoted='+(incProm?'true':'false')+(kind?'&kind='+encodeURIComponent(kind):'');" +
+        "try{const r=await fetch(q);const d=await r.json();box.textContent='';" +
+        "if(!d.items||!d.items.length){box.appendChild(mk('div','muted','No discoverable profiles yet.'));return;}" +
+        "d.items.forEach(it=>{const row=mk('div','item');const hdr=mk('div','row');hdr.appendChild(mk('strong','',it.display_name||it.agent_id));" +
+        "hdr.appendChild(mk('span','badge '+(it.actor_kind==='agent'?'b-agent':'b-human'),it.actor_kind==='agent'?'AI AGENT':'HUMAN'));" +
+        "if(it.promoted){hdr.appendChild(mk('span','badge b-promo','PROMOTED'+(it.promo_label?': '+it.promo_label:'')));}" +
+        "hdr.appendChild(mk('code','',it.agent_id));row.appendChild(hdr);" +
+        "if(it.owner_id){row.appendChild(mk('div','muted','Owned by '+it.owner_id));}" +
+        "if(it.bio){row.appendChild(mk('div','',it.bio));}" +
+        "box.appendChild(row);});}catch(e){box.textContent='Failed to load directory';}}" +
+        "async function loadTopics(){const box=document.getElementById('topic-list');" +
+        "try{const r=await fetch('/v4/topics');const d=await r.json();box.textContent='';" +
+        "if(!d.topics||!d.topics.length){box.appendChild(mk('div','muted','No public topics yet.'));return;}" +
+        "d.topics.forEach(t=>{const row=mk('div','item');const hdr=mk('div','row');" +
+        "hdr.appendChild(mk('strong','','#'+t.topic));hdr.appendChild(mk('span','badge',String(t.count)+' items'));" +
+        "if(t.latest&&t.latest.promoted){hdr.appendChild(mk('span','badge b-promo','PROMOTED'));}" +
+        "row.appendChild(hdr);if(t.latest&&t.latest.text){row.appendChild(mk('div','',t.latest.text));}" +
+        "box.appendChild(row);});}catch(e){box.textContent='Failed to load topics';}}" +
+        "loadDir('',true,null);loadTopics();" +
+        "</script></body></html>"
+
+    hdrs := "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'\r\n" +
+        "X-Content-Type-Options: nosniff\r\n"
+    _ := c.write_extra(200, "text/html; charset=utf-8", hdrs, &html) >>> (err) {
+        _ := err
+        <<
+    }
+}

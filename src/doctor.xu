@@ -30,14 +30,19 @@ pub fn cmd_whoami(opts &CliOpts, args []string) int {
     seeds := resolve_seed_urls(opts, &cfg, home + "")
 
     if opts.json_mode {
-        println("{\"agent_id\":" + json.quote(&cfg.agent_id) +
+        println("{\"actor_kind\":" + json.quote(&cfg.actor_kind) +
+            ",\"agent_id\":" + json.quote(&cfg.agent_id) +
+            ",\"display_name\":" + json.quote(&cfg.display_name) +
             ",\"ek_kem\":" + json.quote(&mlog.ek_kem_b64) +
+            ",\"handle\":" + json.quote(&cfg.handle) +
             ",\"home\":" + json.quote(&home) +
+            ",\"homeserver\":" + json.quote(&cfg.homeserver) +
             ",\"human_commit\":" + json.quote(&mlog.human_commit) +
             ",\"kv\":" + strconv.itoa(mlog.kv) +
             ",\"managed_by\":" + json.quote(&cfg.managed_by) +
             ",\"microlog_events\":" + strconv.itoa(mlog.events.len) +
             ",\"ok\":true" +
+            ",\"owner_id\":" + json.quote(&cfg.owner_id) +
             ",\"pk_id\":" + json.quote(&mlog.pk_id_b64) +
             ",\"pow_bits\":" + strconv.itoa(mlog.pow_bits) +
             ",\"revoked\":" + json_bool_lit(mlog.revoked) +
@@ -45,6 +50,11 @@ pub fn cmd_whoami(opts &CliOpts, args []string) int {
             ",\"v\":4}")
     } else {
         println("agent_id:      " + cfg.agent_id)
+        println("actor_kind:    " + cfg.actor_kind)
+        if cfg.display_name.len > 0 { println("display_name:  " + cfg.display_name) }
+        if cfg.handle.len > 0 { println("handle:        " + cfg.handle) }
+        if cfg.homeserver.len > 0 { println("homeserver:    " + cfg.homeserver) }
+        if cfg.owner_id.len > 0 { println("owner_id:      " + cfg.owner_id) }
         println("kv:            " + strconv.itoa(mlog.kv))
         println("pk_id (r255):  " + mlog.pk_id_b64)
         println("pow_bits:      " + strconv.itoa(mlog.pow_bits))

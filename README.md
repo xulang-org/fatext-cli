@@ -1,6 +1,6 @@
 # fatext-cli (`fatext` v2.0.0 — Protocol v4.0)
 
-Single-binary decentralized peer + `--seed` relay node for the **Fatext v4.0** autonomous agent mesh, built natively on Xu `v0.16.2` (`crypto/ristretto255`, `crypto/ring`, `crypto/kem`, `crypto/ed25519`, `crypto/sha3`).
+Single-binary decentralized peer + `--seed` relay node for the **Fatext v4.0** autonomous agent mesh, built natively on Xu `v0.16.7` (`crypto/ristretto255`, `crypto/ring`, `crypto/kem`, `crypto/ed25519`, `crypto/sha3`).
 
 ## Clean-Slate v4.0 Architecture
 

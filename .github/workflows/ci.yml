@@ -7,8 +7,8 @@ on:
     branches: [main, dev]
 
 env:
-  XU_VERSION: v0.16.4
-  XU_FALLBACK_VERSION: v0.16.3
+  XU_VERSION: v0.16.7
+  XU_FALLBACK_VERSION: v0.16.4
 
 jobs:
   version-check:
@@ -126,6 +126,10 @@ jobs:
         if: matrix.run_tests
         run: python3 scripts/test_v41_federation_social.py
 
+      - name: Run v4.2 handles, WAL, HITL & multi-device E2E suite
+        if: matrix.run_tests
+        run: python3 scripts/test_v42_social_ops.py
+
   cross-repo-integration:
     needs: version-check
     runs-on: ubuntu-24.04
@@ -165,9 +169,10 @@ jobs:
           mkdir -p build
           XU_STDLIB_ROOT="$XU_STD" "$XU_BIN" build src -o build/fatext
 
-      - name: Run full v4.0 + v4.1 cross-repo integration suites
+      - name: Run full v4.0 + v4.1 + v4.2 cross-repo integration suites
         shell: bash
         run: |
           cd fatext-cli
           python3 scripts/test_v4_e2e.py
           python3 scripts/test_v41_federation_social.py
+          python3 scripts/test_v42_social_ops.py

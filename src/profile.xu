@@ -207,7 +207,7 @@ pub fn publish_profile_to_seeds(
 
 pub fn cmd_profile(opts &CliOpts, args []string) int {
     if args.len == 0 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext profile <set|get|directory>", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext profile <set|get|resolve|directory>", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
     rest := slice_args(&args, 1)
@@ -273,16 +273,44 @@ pub fn cmd_profile(opts &CliOpts, args []string) int {
         << EXIT_OK
     }
 
+    if sub == "resolve" {
+        if rest.len < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext profile resolve <handle@domain>", 0, EXIT_USAGE)
+        }
+        rh := resolve_and_verify_handle(rest[0] + "", opts.timeout_sec, home + "")
+        if !rh.ok {
+            << emit_err(opts, rh.err_code + "", 403, rh.err_msg + "", 0, EXIT_CRYPTO)
+        }
+        println("{\"agent_id\":" + json.quote(&rh.agent_id) +
+            ",\"domain\":" + json.quote(&rh.domain) +
+            ",\"ek_kem\":" + json.quote(&rh.ek_kem_b64) +
+            ",\"handle\":" + json.quote(&rh.handle) +
+            ",\"homeserver\":" + json.quote(&rh.homeserver) +
+            ",\"ok\":true" +
+            ",\"pk_id\":" + json.quote(&rh.pk_id_b64) +
+            ",\"verified_bidirectional\":true}")
+        << EXIT_OK
+    }
+
     if sub == "get" {
         $fs := flag.new_set("profile get")
         fs.define_string("homeserver", "", "Target Homeserver URL for remote federated resolution")
-        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext profile get <agent_id> [--homeserver <url>]")
-        hs_fl := strings.trim_right(&strings.trim_space(&fs.get_string("homeserver")), "/")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext profile get <agent_id|handle@domain> [--homeserver <url>]")
+        $hs_fl := strings.trim_right(&strings.trim_space(&fs.get_string("homeserver")), "/")
         if rc == FLAG_HELP { << EXIT_OK }
         if rc != FLAG_OK || fs.narg() < 1 {
-            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext profile get <agent_id> [--homeserver <url>]", 0, EXIT_USAGE)
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext profile get <agent_id|handle@domain> [--homeserver <url>]", 0, EXIT_USAGE)
         }
-        tid := fs.arg(0)
+        raw_arg := fs.arg(0)
+        $tid := raw_arg + ""
+        if is_human_handle_ref(&raw_arg) {
+            rh := resolve_and_verify_handle(raw_arg + "", opts.timeout_sec, home + "")
+            if !rh.ok {
+                << emit_err(opts, rh.err_code + "", 403, rh.err_msg + "", 0, EXIT_CRYPTO)
+            }
+            tid = rh.agent_id + ""
+            if hs_fl.len == 0 && rh.homeserver.len > 0 { hs_fl = rh.homeserver + "" }
+        }
         seeds := resolve_seed_urls(opts, &cfg, home + "")
         $targets := []string{}
         if hs_fl.len > 0 { targets.push(hs_fl) }

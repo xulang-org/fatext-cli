@@ -244,8 +244,26 @@ pub fn cmd_device(opts &CliOpts, args []string) int {
         write_quiet(cert_p + "", cert_json + "")
         chmod_quiet(cert_p + "", 384)
         if dhome_fl.len > 0 {
-            mkdir_all_quiet(dhome_fl + "")
-            chmod_quiet(dhome_fl + "", 448)
+            d_seeds := resolve_seed_urls(opts, &cfg, home + "")
+            $d_hs := cfg.homeserver + ""
+            if d_hs.len == 0 && d_seeds.len > 0 { d_hs = d_seeds[0] + "" }
+            d_cfg := Config{
+                v: 4, agent_id: cfg.agent_id + "", kv: 1,
+                pk_id_b64: ddk.pk_id_b64 + "", ek_kem_b64: ddk.ek_kem_b64 + "",
+                created_at: now, pow_bits: cfg.pow_bits, pow_nonce: cfg.pow_nonce,
+                device_id: did + "", managed_by: "", actor_kind: "human",
+                display_name: cfg.display_name + "", handle: cfg.handle + "",
+                bio: cfg.bio + "", homeserver: d_hs + "", owner_id: cfg.agent_id + "",
+                seeds: clone_str_list(&d_seeds), relay_urls: clone_str_list(&cfg.relay_urls)
+            }
+            _ := save_config(dhome_fl + "", &d_cfg) >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+            }
+            mlog_raw := read_file_or_empty(home + "/microlog.json")
+            if mlog_raw.len > 0 {
+                write_quiet(dhome_fl + "/microlog.json", mlog_raw)
+                chmod_quiet(dhome_fl + "/microlog.json", 384)
+            }
             dseed_hex := hex.encode_to_string(dseed + "")
             write_quiet(dhome_fl + "/device.seed", dseed_hex + "\n")
             chmod_quiet(dhome_fl + "/device.seed", 384)

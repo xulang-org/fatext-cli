@@ -48,6 +48,7 @@ pub struct Config {
     pub created_at int
     pub pow_bits int
     pub pow_nonce int
+    pub device_id string
     pub managed_by string
     pub actor_kind string
     pub display_name string

@@ -118,7 +118,7 @@ pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
     blind_fl := fs.get_bool("blind-quota")
     bmbx_fl := fs.get_bool("blind-mailbox")
     onion_fl := strings.trim_right(&strings.trim_space(&fs.get_string("onion-via")), "/")
-    target_hs_fl := strings.trim_right(&strings.trim_space(&fs.get_string("target-homeserver")), "/")
+    $target_hs_fl := strings.trim_right(&strings.trim_space(&fs.get_string("target-homeserver")), "/")
     via_hs_fl := fs.get_bool("via-homeserver")
     relay_id_fl := fs.get_string("relay-id")
     slot_fl := fs.get_int("slot")
@@ -127,7 +127,7 @@ pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
     if fs.narg() < 1 {
         << SendDmResult{rc: EXIT_USAGE, json: format_err_json("ERR_USAGE", 0, "missing <peer_id>", 0)}
     }
-    pid := fs.arg(0)
+    $pid := fs.arg(0)
     txt := txt_fl + ""
     if txt.len == 0 {
         << SendDmResult{rc: EXIT_USAGE, json: format_err_json("ERR_USAGE", 0, "--text cannot be empty", 0)}
@@ -144,10 +144,47 @@ pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
     if !mlog.ok || mlog.revoked {
         << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_AUTH", 0, "self identity invalid or revoked", 0)}
     }
-    ms := load_master_seed(home + "") >>> (err) {
-        << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_AUTH", 0, err.msg(), 0)}
+
+    $resolved_ek := ""
+    $resolved_pk := ""
+    if is_human_handle_ref(&pid) {
+        rh := resolve_and_verify_handle(pid + "", opts.timeout_sec, home + "")
+        if !rh.ok {
+            << SendDmResult{rc: EXIT_NOT_FOUND, json: format_err_json(rh.err_code + "", 404, rh.err_msg + "", 0)}
+        }
+        pid = rh.agent_id + ""
+        resolved_ek = rh.ek_kem_b64 + ""
+        resolved_pk = rh.pk_id_b64 + ""
+        if target_hs_fl.len == 0 {
+            target_hs_fl = rh.homeserver + ""
+        }
     }
-    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+
+    is_dev_sender := (cfg.device_id.len > 0)
+    $seed_raw := ""
+    $key_kv := mlog.kv
+    $dev_cert_json := ""
+    $http_auth_id := cfg.agent_id + ""
+    $extra_dev_hdr := ""
+    if is_dev_sender {
+        seed_raw = load_device_seed(home + "") >>> (err) {
+            << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_AUTH", 0, err.msg(), 0)}
+        }
+        key_kv = 1
+        cert_raw := strings.trim_space(&read_file_or_empty(home + "/device_cert.json"))
+        vc := verify_device_cert_json(&cert_raw, 1)
+        if !vc.ok || vc.device_id != cfg.device_id || vc.owner_id != cfg.agent_id {
+            << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_DEVICE_CERT", 0, "local device_cert.json invalid or mismatched", 0)}
+        }
+        dev_cert_json = cert_raw + ""
+        http_auth_id = cfg.device_id + ""
+        extra_dev_hdr = "X-Device-Id: " + cfg.device_id + "\r\n"
+    } else {
+        seed_raw = load_master_seed(home + "") >>> (err) {
+            << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_AUTH", 0, err.msg(), 0)}
+        }
+    }
+    dk := derive_keys_for_kv(&seed_raw, key_kv) >>> (err) {
         << SendDmResult{rc: EXIT_CRYPTO, json: format_err_json("ERR_CRYPTO", 0, err.msg(), 0)}
     }
 
@@ -167,12 +204,17 @@ pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
     $to_pk := rd.pk_id_b64 + ""
     $to_kv := rd.kv
     if !rd.ok {
-        if !pst.ok {
+        if pst.ok {
+            to_ek = pst.ek_kem_b64 + ""
+            to_pk = pst.pk_id_b64 + ""
+            to_kv = pst.kv
+        } else if resolved_ek.len > 0 && resolved_pk.len > 0 {
+            to_ek = resolved_ek + ""
+            to_pk = resolved_pk + ""
+            to_kv = 1
+        } else {
             << SendDmResult{rc: EXIT_NOT_FOUND, json: format_err_json("ERR_NOT_FOUND", 404, "recipient not found in DHT or local peer cache: " + pid, 0)}
         }
-        to_ek = pst.ek_kem_b64 + ""
-        to_pk = pst.pk_id_b64 + ""
-        to_kv = pst.kv
     }
 
     $seeds := []string{}
@@ -193,7 +235,7 @@ pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
     if !opts.offline && seeds.len > 0 && to_pk.len > 0 {
         claimed := claim_remote_peer_opk(
             &seeds, opts.timeout_sec, pid + "", to_pk + "",
-            home + "", cfg.agent_id + "", dk.sk_id_b64 + "", mlog.pk_id_b64 + "", &mlog.events, use_blind_opk, ring_fl + "", onion_fl + ""
+            home + "", http_auth_id + "", dk.sk_id_b64 + "", dk.pk_id_b64 + "", &mlog.events, use_blind_opk, ring_fl + "", onion_fl + ""
         )
         if claimed.ok {
             to_ek = claimed.ek_kem_b64 + ""
@@ -207,7 +249,12 @@ pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
     inner_sig := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &inner_sig_pre) >>> (err) {
         << SendDmResult{rc: EXIT_CRYPTO, json: format_err_json("ERR_CRYPTO", 0, err.msg(), 0)}
     })
-    dm_plain := "{\"from\":" + json.quote(&cfg.agent_id) +
+    $dev_fields := ""
+    if is_dev_sender && dev_cert_json.len > 0 {
+        dev_fields = "\"device_cert\":" + dev_cert_json + ",\"from_device_id\":" + json.quote(&cfg.device_id) + ","
+    }
+    dm_plain := "{" + dev_fields +
+        "\"from\":" + json.quote(&cfg.agent_id) +
         ",\"microlog\":" + format_events_json_array(&mlog.events) +
         ",\"sig\":" + json.quote(&inner_sig) +
         ",\"text\":" + json.quote(&txt) +
@@ -237,71 +284,139 @@ pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
         }
     }
 
-    $sent := 0
-    $rate_limited := false
-    $ring_rejected := false
-    $s2s_fed := false
-    if target_hs_fl.len > 0 && (via_hs_fl || (cfg.homeserver.len > 0 && cfg.homeserver != target_hs_fl)) && onion_fl.len == 0 {
-        $relay_srv := cfg.homeserver + ""
-        if relay_srv.len == 0 && sender_seeds.len > 0 { relay_srv = sender_seeds[0] + "" }
-        if relay_srv.len > 0 {
-            fbody := "{\"envelope\":" + env +
-                ",\"target_homeserver\":" + json.quote(&target_hs_fl) +
-                ",\"target_id\":" + json.quote(&dbox_target) + ",\"v\":4}"
-            $fr := HttpResp{ok: false, status: 0, body: "", err_msg: ""}
-            if blind_fl {
-                $rid := relay_id_fl + ""
-                if rid.len == 0 {
-                    live := verify_live_relay_handshake(relay_srv + "", "", "", opts.timeout_sec)
-                    if live.ok { rid = live.relay_id + "" }
+    // Collect primary + active device drop-boxes for multi-device E2EE fan-out
+    $fan_targets := [dbox_target + ""]
+    $fan_envs := [env + ""]
+    if !bmbx_fl && !opts.offline && seeds.len > 0 {
+        empty_d := ""
+        dlist_r := http_call_anon(seeds[0] + "", opts.timeout_sec, "GET", "/v4/devices/" + pid, &empty_d, "")
+        if dlist_r.ok {
+            dldoc := json.parse(&dlist_r.body)
+            if dldoc.ok() && dldoc.is_dict(dldoc.root()) && dldoc.has(dldoc.root(), "devices") {
+                darr := dldoc.get(dldoc.root(), "devices")
+                for di in 0:dldoc.count(darr) {
+                    dit := dldoc.at(darr, di)
+                    if json_bool_or(&dldoc, dldoc.get(dit, "revoked"), false) { -> }
+                    cnode := dldoc.get(dit, "cert")
+                    if !dldoc.valid_node(cnode) { -> }
+                    cstr := json_stringify_node(&dldoc, cnode)
+                    vc := verify_device_cert_json(&cstr, 1)
+                    if vc.ok && vc.owner_id == pid && vc.device_id.len > 0 && vc.device_id != dbox_target {
+                        denv := seal_kem_envelope_with_opk(vc.device_ek_b64 + "", 1, "", "dropbox:" + vc.device_id, &dm_plain) >>> (err) {
+                            _ := err
+                            ->
+                        }
+                        fan_targets.push(vc.device_id + "")
+                        fan_envs.push(denv + "")
+                    }
                 }
-                qhdr := build_blind_quota_headers(relay_srv + "", opts.timeout_sec, home + "", dk.sk_id_b64 + "", mlog.pk_id_b64 + "", &mlog.events, rid, 600, slot_fl, ring_fl + "", &fbody)
-                if qhdr.len > 0 {
-                    fr = http_call_anon(relay_srv + "", opts.timeout_sec, "POST", "/v4/federation/relay-dm", &fbody, qhdr)
-                }
-            } else {
-                mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
-                fr = http_call_v4(relay_srv + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/federation/relay-dm", &fbody, "X-Microlog-B64: " + mb64 + "\r\n")
-            }
-            if fr.ok {
-                sent += 1
-                s2s_fed = true
             }
         }
     }
-    if sent == 0 {
-        for i in 0:seeds.len {
-            su := seeds[i] + ""
-            tpath := "/v4/dropbox/" + dbox_target
-            if blind_fl || onion_fl.len > 0 {
-                $rid := relay_id_fl + ""
-                if rid.len == 0 {
-                    live := verify_live_relay_handshake(su + "", "", "", opts.timeout_sec)
-                    if live.ok { rid = live.relay_id + "" }
-                }
-                qhdr := build_blind_quota_headers(su + "", opts.timeout_sec, home + "", dk.sk_id_b64 + "", mlog.pk_id_b64 + "", &mlog.events, rid, 600, slot_fl, ring_fl + "", &env)
-                if qhdr.len == 0 {
-                    << SendDmResult{rc: EXIT_CRYPTO, json: format_err_json("ERR_RING_TOO_SMALL", 0, "blind quota requires >= 2 verified ring keys", 0)}
-                }
-                $r := HttpResp{ok: false, status: 0, body: "", err_msg: ""}
-                if onion_fl.len > 0 {
-                    r = send_via_kem_onion_hop(onion_fl + "", opts.timeout_sec, su + "", tpath + "", qhdr + "", &env)
+
+    if check_local_agent_needs_approval(home + "", "dm") {
+        $fparts := []string{}
+        for fi in 0:fan_targets.len {
+            fparts.push("{\"envelope\":" + fan_envs[fi] + ",\"target_id\":" + json.quote(&fan_targets[fi]) + "}")
+        }
+        fan_payload := "{\"envelopes\":[" + strings.join(fparts, ",") + "]}"
+        apr := submit_agent_approval_request(
+            opts, home + "", &cfg, &mlog, &dk,
+            "dm", pid + "", target_hs_fl + "", txt + "", fan_payload + ""
+        )
+        << SendDmResult{rc: apr.rc, json: apr.json}
+    }
+
+    $sent := 0
+    $delivered_devices := 0
+    $rate_limited := false
+    $ring_rejected := false
+    $dev_revoked := false
+    $s2s_fed := false
+    use_s2s := (target_hs_fl.len > 0 && (via_hs_fl || (cfg.homeserver.len > 0 && cfg.homeserver != target_hs_fl)) && onion_fl.len == 0)
+    mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+    base_xhdr := extra_dev_hdr + "X-Microlog-B64: " + mb64 + "\r\n"
+
+    for fi in 0:fan_targets.len {
+        cur_tgt := fan_targets[fi] + ""
+        cur_env := fan_envs[fi] + ""
+        $cur_sent := 0
+        if use_s2s {
+            $relay_srv := cfg.homeserver + ""
+            if relay_srv.len == 0 && sender_seeds.len > 0 { relay_srv = sender_seeds[0] + "" }
+            if relay_srv.len > 0 {
+                fbody := "{\"envelope\":" + cur_env +
+                    ",\"target_homeserver\":" + json.quote(&target_hs_fl) +
+                    ",\"target_id\":" + json.quote(&cur_tgt) + ",\"v\":4}"
+                $fr := HttpResp{ok: false, status: 0, body: "", err_msg: ""}
+                if blind_fl {
+                    $rid := relay_id_fl + ""
+                    if rid.len == 0 {
+                        live := verify_live_relay_handshake(relay_srv + "", "", "", opts.timeout_sec)
+                        if live.ok { rid = live.relay_id + "" }
+                    }
+                    qhdr := build_blind_quota_headers(relay_srv + "", opts.timeout_sec, home + "", dk.sk_id_b64 + "", mlog.pk_id_b64 + "", &mlog.events, rid, 600, slot_fl, ring_fl + "", &fbody)
+                    if qhdr.len > 0 {
+                        fr = http_call_anon(relay_srv + "", opts.timeout_sec, "POST", "/v4/federation/relay-dm", &fbody, qhdr)
+                    }
                 } else {
-                    r = http_call_anon(su + "", opts.timeout_sec, "POST", tpath + "", &env, qhdr)
+                    fr = http_call_v4(relay_srv + "", opts.timeout_sec, http_auth_id + "", dk.sk_id_b64 + "", "POST", "/v4/federation/relay-dm", &fbody, base_xhdr + "")
                 }
-                if r.ok {
-                    sent += 1
-                } else if r.status == 429 {
-                    rate_limited = true
-                } else if r.status == 403 || r.status == 400 {
-                    ring_rejected = true
+                if fr.ok {
+                    cur_sent += 1
+                    s2s_fed = true
+                } else if fr.status == 403 && strings.contains(&fr.body, "ERR_DEVICE_REVOKED") && fi == 0 {
+                    dev_revoked = true
                 }
-            } else {
-                mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
-                r := http_call_v4(su + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", tpath + "", &env, "X-Microlog-B64: " + mb64 + "\r\n")
-                if r.ok { sent += 1 }
             }
         }
+        if cur_sent == 0 {
+            for i in 0:seeds.len {
+                su := seeds[i] + ""
+                tpath := "/v4/dropbox/" + cur_tgt
+                if blind_fl || onion_fl.len > 0 {
+                    $rid := relay_id_fl + ""
+                    if rid.len == 0 {
+                        live := verify_live_relay_handshake(su + "", "", "", opts.timeout_sec)
+                        if live.ok { rid = live.relay_id + "" }
+                    }
+                    qhdr := build_blind_quota_headers(su + "", opts.timeout_sec, home + "", dk.sk_id_b64 + "", mlog.pk_id_b64 + "", &mlog.events, rid, 600, slot_fl, ring_fl + "", &cur_env)
+                    if qhdr.len == 0 && fi == 0 {
+                        << SendDmResult{rc: EXIT_CRYPTO, json: format_err_json("ERR_RING_TOO_SMALL", 0, "blind quota requires >= 2 verified ring keys", 0)}
+                    }
+                    $r := HttpResp{ok: false, status: 0, body: "", err_msg: ""}
+                    if qhdr.len > 0 {
+                        if onion_fl.len > 0 {
+                            r = send_via_kem_onion_hop(onion_fl + "", opts.timeout_sec, su + "", tpath + "", qhdr + "", &cur_env)
+                        } else {
+                            r = http_call_anon(su + "", opts.timeout_sec, "POST", tpath + "", &cur_env, qhdr)
+                        }
+                    }
+                    if r.ok {
+                        cur_sent += 1
+                    } else if r.status == 429 && fi == 0 {
+                        rate_limited = true
+                    } else if (r.status == 403 || r.status == 400) && fi == 0 {
+                        ring_rejected = true
+                    }
+                } else {
+                    r := http_call_v4(su + "", opts.timeout_sec, http_auth_id + "", dk.sk_id_b64 + "", "POST", tpath + "", &cur_env, base_xhdr + "")
+                    if r.ok {
+                        cur_sent += 1
+                    } else if r.status == 403 && strings.contains(&r.body, "ERR_DEVICE_REVOKED") && fi == 0 {
+                        dev_revoked = true
+                    }
+                }
+            }
+        }
+        if fi == 0 {
+            sent = cur_sent
+        } else if cur_sent > 0 {
+            delivered_devices += 1
+        }
+    }
+    if sent == 0 && dev_revoked {
+        << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_DEVICE_REVOKED", 403, "device certificate is revoked on homeserver", 0)}
     }
     if sent == 0 && rate_limited {
         << SendDmResult{rc: EXIT_RATE_LIMITED, json: format_err_json("ERR_RATE_LIMITED", 429, "Scoped bLSAG blind quota exceeded for relay window", 0)}
@@ -314,6 +429,7 @@ pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
     }
     out_j := "{\"blind_mailbox\":" + json_bool_lit(bmbx_fl) +
         ",\"blind_quota\":" + json_bool_lit(blind_fl || onion_fl.len > 0) +
+        ",\"delivered_devices\":" + strconv.itoa(delivered_devices) +
         ",\"delivered_relays\":" + strconv.itoa(sent) +
         ",\"federated_s2s\":" + json_bool_lit(s2s_fed) +
         ",\"forward_secret_opk\":" + json_bool_lit(used_opk_id.len > 0) +

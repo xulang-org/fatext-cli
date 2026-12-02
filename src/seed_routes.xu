@@ -346,6 +346,91 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
         }
     }
 
+    if meth == "POST" && p == "/v4/approvals/request" {
+        if !seed_verify_http_schnorr(st, &c, "", &body) {
+            seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+            <<
+        }
+        aid := strings.trim_space(&c.header("x-agent-id"))
+        drep := seed_store_call(st, STORE_DELEGATION_GET, aid + "", "", "", 0)
+        if drep.code != 200 {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_NO_DELEGATION\",\"error\":\"agent delegation required on homeserver\",\"ok\":false}")
+            <<
+        }
+        ddoc := json.parse(&drep.body)
+        $oid := ""
+        $exp := 0
+        if ddoc.ok() && ddoc.is_dict(ddoc.root()) {
+            del_node := ddoc.get(ddoc.root(), "delegation")
+            oid = json_str_or(&ddoc, ddoc.get(del_node, "owner_id"), "")
+            exp = json_int_or(&ddoc, ddoc.get(del_node, "expires_at"), 0)
+        }
+        if !is_valid_self_agent_id(&oid) || time.now_time().unix() > exp {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_DELEGATION_EXPIRED\",\"ok\":false}")
+            <<
+        }
+        rep := seed_store_call(st, STORE_APPROVAL_CREATE, oid + "", aid + "", body + "", 0)
+        seed_reply_json(c, rep.code, rep.body)
+        <<
+    }
+
+    if strings.has_prefix(&p, "/v4/approvals/") {
+        rest_ap := p[14:p.len]
+        if meth == "POST" && strings.has_suffix(&rest_ap, "/decide") {
+            core := rest_ap[0:(rest_ap.len - 7)]
+            sl := strings.index_of(&core, "/")
+            if sl <= 0 || sl + 1 >= core.len {
+                seed_reply_json(c, 400, "{\"code\":\"ERR_USAGE\",\"ok\":false}")
+                <<
+            }
+            oid := core[0:sl]
+            apid := core[(sl + 1):core.len]
+            if !seed_verify_http_schnorr(st, &c, oid + "", &body) {
+                seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                <<
+            }
+            ddoc := json.parse(&body)
+            if !ddoc.ok() || !ddoc.is_dict(ddoc.root()) {
+                seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
+                <<
+            }
+            dec := strings.to_lower(&strings.trim_space(&json_str_or(&ddoc, ddoc.get(ddoc.root(), "decision"), "")))
+            if dec != "approve" && dec != "reject" {
+                seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"error\":\"decision must be approve or reject\",\"ok\":false}")
+                <<
+            }
+            rep := seed_store_call(st, STORE_APPROVAL_DECIDE, oid + "", apid + "", dec + "", 0)
+            if rep.code != 200 {
+                seed_reply_json(c, rep.code, rep.body)
+                <<
+            }
+            if dec == "approve" {
+                rdoc := json.parse(&rep.body)
+                item_s := json_stringify_node(&rdoc, rdoc.get(rdoc.root(), "item"))
+                ex := seed_execute_approved_item(st, &item_s)
+                out_b := "{\"executed\":" + json_bool_lit(ex.code == 200) +
+                    ",\"execution_result\":" + ex.body +
+                    ",\"item\":" + item_s +
+                    ",\"ok\":" + json_bool_lit(ex.code == 200) +
+                    ",\"status\":\"approved\"}"
+                seed_reply_json(c, ex.code, out_b)
+                <<
+            }
+            seed_reply_json(c, 200, rep.body)
+            <<
+        }
+        if meth == "GET" {
+            oid := rest_ap + ""
+            if !seed_verify_http_schnorr(st, &c, oid + "", &body) {
+                seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
+                <<
+            }
+            rep := seed_store_call(st, STORE_APPROVAL_LIST, oid + "", "", "", 0)
+            seed_reply_json(c, rep.code, rep.body)
+            <<
+        }
+    }
+
     if meth == "GET" && p == "/v4/topics" {
         rep := seed_store_call(st, STORE_TOPICS_LIST, "", "", "", 0)
         seed_reply_json(c, rep.code, rep.body)
@@ -690,12 +775,21 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
                 auth_ok = seed_verify_http_schnorr(st, &c, rec_id + "", &body)
             }
             if !auth_ok {
+                $chk_d := strings.trim_space(&c.header("x-device-id"))
+                if chk_d.len == 0 && strings.has_prefix(&rec_id, "dev_") { chk_d = rec_id + "" }
+                if chk_d.len > 0 && seed_store_call(st, STORE_DEVICE_VERIFY, chk_d + "", "", "", 0).code != 200 {
+                    seed_reply_json(c, 403, "{\"code\":\"ERR_DEVICE_REVOKED\",\"ok\":false}")
+                    <<
+                }
                 seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
                 <<
             }
-            if !strings.has_prefix(&rec_id, "mbx_") && !seed_check_agent_scope(st, rec_id + "", "read") {
-                seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
-                <<
+            if !strings.has_prefix(&rec_id, "mbx_") && !strings.has_prefix(&rec_id, "dev_") {
+                srep := seed_check_agent_scope_reply(st, rec_id + "", "read")
+                if srep.code != 200 {
+                    seed_reply_json(c, srep.code, srep.body)
+                    <<
+                }
             }
             doc := json.parse(&body)
             $ack_id := "*"
@@ -720,12 +814,21 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
             }
             if qcode != 200 {
                 if !seed_verify_http_schnorr(st, &c, "", &body) {
+                    $chk_d := strings.trim_space(&c.header("x-device-id"))
+                    if chk_d.len == 0 && strings.has_prefix(&strings.trim_space(&c.header("x-agent-id")), "dev_") {
+                        chk_d = strings.trim_space(&c.header("x-agent-id"))
+                    }
+                    if chk_d.len > 0 && seed_store_call(st, STORE_DEVICE_VERIFY, chk_d + "", "", "", 0).code != 200 {
+                        seed_reply_json(c, 403, "{\"code\":\"ERR_DEVICE_REVOKED\",\"ok\":false}")
+                        <<
+                    }
                     seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
                     <<
                 }
                 caller_aid := strings.trim_space(&c.header("x-agent-id"))
-                if !seed_check_agent_scope(st, caller_aid + "", "dm") {
-                    seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+                srep := seed_check_agent_scope_reply(st, caller_aid + "", "dm")
+                if srep.code != 200 {
+                    seed_reply_json(c, srep.code, srep.body)
                     <<
                 }
             }
@@ -741,12 +844,21 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
                 auth_ok = seed_verify_http_schnorr(st, &c, rec_id + "", &body)
             }
             if !auth_ok {
+                $chk_d := strings.trim_space(&c.header("x-device-id"))
+                if chk_d.len == 0 && strings.has_prefix(&rec_id, "dev_") { chk_d = rec_id + "" }
+                if chk_d.len > 0 && seed_store_call(st, STORE_DEVICE_VERIFY, chk_d + "", "", "", 0).code != 200 {
+                    seed_reply_json(c, 403, "{\"code\":\"ERR_DEVICE_REVOKED\",\"ok\":false}")
+                    <<
+                }
                 seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
                 <<
             }
-            if !strings.has_prefix(&rec_id, "mbx_") && !seed_check_agent_scope(st, rec_id + "", "read") {
-                seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
-                <<
+            if !strings.has_prefix(&rec_id, "mbx_") && !strings.has_prefix(&rec_id, "dev_") {
+                srep := seed_check_agent_scope_reply(st, rec_id + "", "read")
+                if srep.code != 200 {
+                    seed_reply_json(c, srep.code, srep.body)
+                    <<
+                }
             }
             rep := seed_store_call(st, STORE_DBOX_GET, rec_id, "", "", 0)
             seed_reply_json(c, rep.code, rep.body)
@@ -838,8 +950,9 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
                         seed_reply_json(c, 403, "{\"code\":\"ERR_SIG\",\"ok\":false}")
                         <<
                     }
-                    if !seed_check_agent_scope(st, aid_p + "", "post") {
-                        seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+                    srep := seed_check_agent_scope_reply(st, aid_p + "", "post")
+                    if srep.code != 200 {
+                        seed_reply_json(c, srep.code, srep.body)
                         <<
                     }
                     if prom_req {

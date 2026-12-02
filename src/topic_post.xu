@@ -119,6 +119,15 @@ pub fn cmd_post(opts &CliOpts, args []string) int {
             ",\"type\":\"post\",\"v\":4}"
     }
 
+    if anon_fl != "ring" && check_local_agent_needs_approval(home + "", "post") {
+        apr := submit_agent_approval_request(
+            opts, home + "", &cfg, &mlog, &dk,
+            "post", topic + "", "", txt + "", post_json + ""
+        )
+        println(apr.json)
+        << apr.rc
+    }
+
     $ok_cnt := 0
     $rej := false
     for i in 0:seeds.len {
@@ -130,7 +139,7 @@ pub fn cmd_post(opts &CliOpts, args []string) int {
         }
     }
     if ok_cnt == 0 && rej {
-        << emit_err(opts, "ERR_UNVERIFIED_RING_MEMBER", 403, "seed rejected topic post ring membership or signature", 0, EXIT_CRYPTO)
+        << emit_err(opts, "ERR_UNVERIFIED_RING_MEMBER", 403, "seed rejected topic post (membership, signature, or approval required)", 0, EXIT_CRYPTO)
     }
     println("{\"msg_id\":" + json.quote(&mid) + ",\"ok\":true,\"published_seeds\":" + strconv.itoa(ok_cnt) + ",\"topic\":" + json.quote(&topic) + "}")
     << EXIT_OK

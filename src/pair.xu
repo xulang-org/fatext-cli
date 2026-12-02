@@ -86,8 +86,22 @@ pub fn cmd_pair(opts &CliOpts, args []string) int {
         if fs.narg() < 1 {
             << emit_err(opts, "ERR_USAGE", 0, "missing <peer_id>", 0, EXIT_USAGE)
         }
-        pid := fs.arg(0)
-        rd := dht_resolve_peer(opts, home + "", &cfg, pid + "")
+        raw_pid := fs.arg(0)
+        $pid := raw_pid + ""
+        $handle_hs := ""
+        if is_human_handle_ref(&raw_pid) {
+            rh := resolve_and_verify_handle(raw_pid + "", opts.timeout_sec, home + "")
+            if !rh.ok {
+                << emit_err(opts, rh.err_code + "", 403, rh.err_msg + "", 0, EXIT_CRYPTO)
+            }
+            pid = rh.agent_id + ""
+            handle_hs = rh.homeserver + ""
+        }
+        $rd := dht_resolve_peer(opts, home + "", &cfg, pid + "")
+        if !rd.ok && handle_hs.len > 0 {
+            s_tmp := resolve_seed_urls(opts, &cfg, home + "")
+            rd = fed_resolve_peer_remote(&s_tmp, handle_hs + "", opts.timeout_sec, home + "", pid + "")
+        }
         if !rd.ok {
             << emit_err(opts, "ERR_NOT_FOUND", 404, "cannot resolve peer ReachDescriptor: " + pid, 0, EXIT_NOT_FOUND)
         }

@@ -1,0 +1,118 @@
+@main
+
+#encoding/json
+#net/url
+#strings
+
+pub struct ResolvedHandle {
+    pub ok bool
+    pub err_code string
+    pub err_msg string
+    pub agent_id string
+    pub handle string
+    pub domain string
+    pub homeserver string
+    pub pk_id_b64 string
+    pub ek_kem_b64 string
+    pub verified_bidirectional bool
+}
+
+fn handle_fail(code string, msg string) ResolvedHandle {
+    << ResolvedHandle{
+        ok: false, err_code: code, err_msg: msg,
+        agent_id: "", handle: "", domain: "", homeserver: "",
+        pk_id_b64: "", ek_kem_b64: "", verified_bidirectional: false
+    }
+}
+
+fn handle_name_is_safe(h &string) bool {
+    if h.len == 0 || h.len > 64 { << false }
+    for i in 0:h.len {
+        b := h[i] & 255
+        ok := (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45
+        if !ok { << false }
+    }
+    << true
+}
+
+pub fn is_human_handle_ref(raw &string) bool {
+    $s := strings.trim_space(raw)
+    if s.len == 0 || strings.has_prefix(&s, "ftx_") { << false }
+    if strings.has_prefix(&s, "@") { s = s[1:s.len] }
+    at := strings.index_of(&s, "@")
+    if at <= 0 || at + 1 >= s.len { << false }
+    dom := s[(at + 1):s.len]
+    << strings.contains(&dom, ".") || strings.contains(&dom, ":")
+}
+
+fn handle_extract_host_port(raw_url &string) string {
+    $s := strings.trim_space(raw_url)
+    if s.len == 0 { << "" }
+    if !strings.contains(&s, "://") {
+        s = sch_https() + s
+    }
+    $u := url.new_url()
+    u.parse(s + "") >>> (err) {
+        _ := err
+        << ""
+    }
+    << strings.to_lower(&u.host())
+}
+
+fn handle_base_url_for_domain(dom &string) string {
+    dl := strings.to_lower(dom)
+    if strings.has_prefix(&dl, "127.0.0.1") || strings.has_prefix(&dl, "localhost") || strings.has_prefix(&dl, "[::1]") {
+        << sch_http() + (dom + "")
+    }
+    << sch_https() + (dom + "")
+}
+
+pub fn resolve_and_verify_handle(raw_ref string, timeout_sec int, home string) ResolvedHandle {
+    $s := strings.trim_space(&raw_ref)
+    if strings.has_prefix(&s, "@") { s = s[1:s.len] }
+    at := strings.index_of(&s, "@")
+    if at <= 0 || at + 1 >= s.len {
+        << handle_fail("ERR_INVALID_HANDLE", "expected handle@domain format")
+    }
+    h_name := strings.to_lower(&strings.trim_space(&s[0:at]))
+    dom := strings.trim_right(&strings.trim_space(&s[(at + 1):s.len]), "/")
+    if !handle_name_is_safe(&h_name) || dom.len == 0 || strings.contains(&dom, "/") || strings.contains(&dom, "?") || strings.contains(&dom, "@") {
+        << handle_fail("ERR_INVALID_HANDLE", "unsafe handle or domain syntax")
+    }
+    base_u := handle_base_url_for_domain(&dom)
+    empty := ""
+    r := http_call_anon(base_u + "", timeout_sec, "GET", "/.well-known/fatext-handle/" + url.query_escape(&h_name), &empty, "")
+    if !r.ok {
+        << handle_fail("ERR_HANDLE_NOT_FOUND", "homeserver failed to resolve handle: " + h_name + "@" + dom)
+    }
+    doc := json.parse(&r.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) || !doc.has(doc.root(), "profile") {
+        << handle_fail("ERR_HANDLE_BAD_RESPONSE", "invalid handle resolution JSON")
+    }
+    rt := doc.root()
+    claimed_id := json_str_or(&doc, doc.get(rt, "agent_id"), "")
+    ps := json_stringify_node(&doc, doc.get(rt, "profile"))
+    vp := verify_signed_profile_json(&ps, 1)
+    if !vp.ok || vp.agent_id != claimed_id {
+        << handle_fail("ERR_HANDLE_SIG_INVALID", "profile signature failed verification during handle resolve")
+    }
+    if strings.to_lower(&vp.handle) != h_name {
+        << handle_fail("ERR_HANDLE_BINDING_MISMATCH", "signed profile handle does not match queried handle")
+    }
+    hs_host := handle_extract_host_port(&vp.homeserver)
+    dom_host := handle_extract_host_port(&dom)
+    if hs_host.len == 0 || hs_host != dom_host {
+        << handle_fail("ERR_HANDLE_BINDING_MISMATCH", "signed profile homeserver does not bind to queried domain")
+    }
+    evs := parse_events_json_array(&ps)
+    mst := merge_peer_microlog(home + "", &evs, 1)
+    if !mst.ok || mst.revoked || mst.frozen_equivocation {
+        << handle_fail("ERR_IDENTITY_REVOKED", "resolved identity is revoked or equivocated")
+    }
+    << ResolvedHandle{
+        ok: true, err_code: "", err_msg: "",
+        agent_id: vp.agent_id + "", handle: vp.handle + "", domain: dom + "",
+        homeserver: vp.homeserver + "", pk_id_b64: vp.pk_id_b64 + "",
+        ek_kem_b64: mst.ek_kem_b64 + "", verified_bidirectional: true
+    }
+}

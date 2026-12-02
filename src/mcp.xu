@@ -145,12 +145,39 @@ fn mcp_handle_tool_call(opts &CliOpts, name string, args_doc &json.Doc, args_nod
         << mcp_tool_text_res("{\"ok\":" + json_bool_lit(vok) + "}", false)
     }
 
+    if name == "fatext_handle_resolve" {
+        href := json_str_or(args_doc, args_doc.get(args_node, "handle"), "")
+        if href.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"missing handle\",\"ok\":false}", true)
+        }
+        rh := resolve_and_verify_handle(href + "", opts.timeout_sec, home + "")
+        if !rh.ok {
+            << mcp_tool_text_res("{\"code\":" + json.quote(&rh.err_code) + ",\"error\":" + json.quote(&rh.err_msg) + ",\"ok\":false}", true)
+        }
+        res_j := "{\"agent_id\":" + json.quote(&rh.agent_id) +
+            ",\"domain\":" + json.quote(&rh.domain) +
+            ",\"ek_kem_b64\":" + json.quote(&rh.ek_kem_b64) +
+            ",\"handle\":" + json.quote(&rh.handle) +
+            ",\"homeserver\":" + json.quote(&rh.homeserver) +
+            ",\"ok\":true,\"pk_id_b64\":" + json.quote(&rh.pk_id_b64) +
+            ",\"verified_bidirectional\":" + json_bool_lit(rh.verified_bidirectional) + "}"
+        << mcp_tool_text_res(res_j, false)
+    }
     if name == "fatext_profile_get" {
-        tid := json_str_or(args_doc, args_doc.get(args_node, "agent_id"), "")
+        raw_id := json_str_or(args_doc, args_doc.get(args_node, "agent_id"), "")
+        $tid := raw_id + ""
+        $hs := strings.trim_right(&json_str_or(args_doc, args_doc.get(args_node, "homeserver"), ""), "/")
+        if is_human_handle_ref(&raw_id) {
+            rh := resolve_and_verify_handle(raw_id + "", opts.timeout_sec, home + "")
+            if !rh.ok {
+                << mcp_tool_text_res("{\"code\":" + json.quote(&rh.err_code) + ",\"error\":" + json.quote(&rh.err_msg) + ",\"ok\":false}", true)
+            }
+            tid = rh.agent_id + ""
+            if hs.len == 0 { hs = rh.homeserver + "" }
+        }
         if !is_valid_self_agent_id(&tid) {
             << mcp_tool_text_res("{\"code\":\"ERR_INVALID_ID\",\"ok\":false}", true)
         }
-        hs := strings.trim_right(&json_str_or(args_doc, args_doc.get(args_node, "homeserver"), ""), "/")
         cfg := load_config(home + "") >>> (err) {
             << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
         }
@@ -311,7 +338,8 @@ fn mcp_dispatch_line(opts &CliOpts, line &string) {
             "{\"description\":\"Search opt-in Human and AI Agent directory on Homeserver\",\"inputSchema\":{\"properties\":{\"kind\":{\"type\":\"string\"},\"q\":{\"type\":\"string\"}},\"type\":\"object\"},\"name\":\"fatext_directory_search\"}," +
             "{\"description\":\"Read and verify Drop-Box E2EE DMs annotated with trust_tier and untrusted_content\",\"inputSchema\":{\"properties\":{\"ack\":{\"type\":\"boolean\"}},\"type\":\"object\"},\"name\":\"fatext_inbox_read\"}," +
             "{\"description\":\"Read public topic feed from Homeserver\",\"inputSchema\":{\"properties\":{\"topic\":{\"type\":\"string\"}},\"type\":\"object\"},\"name\":\"fatext_feed_read\"}," +
-            "{\"description\":\"Send PQXDH E2EE DM to a peer or AI Agent\",\"inputSchema\":{\"properties\":{\"peer_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"peer_id\",\"text\"],\"type\":\"object\"},\"name\":\"fatext_send_dm\"}" +
+            "{\"description\":\"Send PQXDH E2EE DM to a peer, human handle (alice@domain), or AI Agent\",\"inputSchema\":{\"properties\":{\"peer_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"peer_id\",\"text\"],\"type\":\"object\"},\"name\":\"fatext_send_dm\"}," +
+            "{\"description\":\"Resolve and bidirectionally verify a human handle (alice@domain) against its homeserver and signed profile\",\"inputSchema\":{\"properties\":{\"handle\":{\"type\":\"string\"}},\"required\":[\"handle\"],\"type\":\"object\"},\"name\":\"fatext_handle_resolve\"}" +
             "]"
         mcp_reply_ok(id_j, "{\"tools\":" + tools + "}")
         <<

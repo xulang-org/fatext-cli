@@ -83,6 +83,7 @@ pub struct DelegationVerifyResult {
     pub owner_id string
     pub agent_id string
     pub scopes []string
+    pub approval_scopes []string
     pub expires_at int
     pub is_public bool
 }
@@ -90,7 +91,7 @@ pub struct DelegationVerifyResult {
 fn del_fail(code string, msg string) DelegationVerifyResult {
     << DelegationVerifyResult{
         ok: false, err_code: code, err_msg: msg,
-        owner_id: "", agent_id: "", scopes: []string{}, expires_at: 0, is_public: false
+        owner_id: "", agent_id: "", scopes: []string{}, approval_scopes: []string{}, expires_at: 0, is_public: false
     }
 }
 
@@ -109,6 +110,49 @@ pub fn normalize_csv_scopes(raw_csv &string) []string {
     << sort_ascii_strings(&out)
 }
 
+pub fn normalize_csv_optional_scopes(raw_csv &string) []string {
+    $out := []string{}
+    parts := strings.split(raw_csv, ",")
+    for i in 0:parts.len {
+        s := strings.to_lower(&strings.trim_space(&parts[i]))
+        if s.len > 0 && !str_in_list(&out, &s) {
+            out.push(s)
+        }
+    }
+    << sort_ascii_strings(&out)
+}
+
+pub fn build_agent_delegation_unsigned_jcs_v2(
+    agent_id string,
+    agent_pk string,
+    expires_at int,
+    issued_at int,
+    label string,
+    owner_id string,
+    owner_kv int,
+    owner_pk string,
+    is_public bool,
+    scopes &[]string,
+    approval_scopes &[]string
+) string {
+    $ap_part := ""
+    if approval_scopes.len > 0 {
+        ap_part = ",\"approval_scopes\":" + format_str_array_json(approval_scopes)
+    }
+    << "{\"agent_id\":" + json.quote(&agent_id) +
+        ",\"agent_pk\":" + json.quote(&agent_pk) +
+        ap_part +
+        ",\"expires_at\":" + strconv.itoa(expires_at) +
+        ",\"issued_at\":" + strconv.itoa(issued_at) +
+        ",\"label\":" + json.quote(&label) +
+        ",\"owner_id\":" + json.quote(&owner_id) +
+        ",\"owner_kv\":" + strconv.itoa(owner_kv) +
+        ",\"owner_pk\":" + json.quote(&owner_pk) +
+        ",\"public\":" + json_bool_lit(is_public) +
+        ",\"scopes\":" + format_str_array_json(scopes) +
+        ",\"type\":\"agent_delegation\",\"v\":4}"
+}
+
 pub fn build_agent_delegation_unsigned_jcs(
     agent_id string,
     agent_pk string,
@@ -121,17 +165,11 @@ pub fn build_agent_delegation_unsigned_jcs(
     is_public bool,
     scopes &[]string
 ) string {
-    << "{\"agent_id\":" + json.quote(&agent_id) +
-        ",\"agent_pk\":" + json.quote(&agent_pk) +
-        ",\"expires_at\":" + strconv.itoa(expires_at) +
-        ",\"issued_at\":" + strconv.itoa(issued_at) +
-        ",\"label\":" + json.quote(&label) +
-        ",\"owner_id\":" + json.quote(&owner_id) +
-        ",\"owner_kv\":" + strconv.itoa(owner_kv) +
-        ",\"owner_pk\":" + json.quote(&owner_pk) +
-        ",\"public\":" + json_bool_lit(is_public) +
-        ",\"scopes\":" + format_str_array_json(scopes) +
-        ",\"type\":\"agent_delegation\",\"v\":4}"
+    empty_ap := []string{}
+    << build_agent_delegation_unsigned_jcs_v2(
+        agent_id + "", agent_pk + "", expires_at, issued_at, label + "",
+        owner_id + "", owner_kv, owner_pk + "", is_public, scopes, &empty_ap
+    )
 }
 
 pub fn verify_agent_delegation_json(raw &string, min_pow_bits int) DelegationVerifyResult {
@@ -153,6 +191,7 @@ pub fn verify_agent_delegation_json(raw &string, min_pow_bits int) DelegationVer
     exp := json_int_or(&doc, doc.get(rt, "expires_at"), 0)
     is_pub := json_bool_or(&doc, doc.get(rt, "public"), false)
     scopes := sort_ascii_strings(&json_str_list(&doc, doc.get(rt, "scopes")))
+    app_scopes := sort_ascii_strings(&json_str_list(&doc, doc.get(rt, "approval_scopes")))
     sig_o := json_str_or(&doc, doc.get(rt, "sig_owner"), "")
     sig_a := json_str_or(&doc, doc.get(rt, "sig_agent"), "")
 
@@ -174,9 +213,9 @@ pub fn verify_agent_delegation_json(raw &string, min_pow_bits int) DelegationVer
         << del_fail("ERR_DELEGATION_OWNER", "owner_microlog invalid, revoked, or key mismatch")
     }
 
-    u := build_agent_delegation_unsigned_jcs(
+    u := build_agent_delegation_unsigned_jcs_v2(
         agent_id + "", agent_pk + "", exp, iss, lbl + "",
-        owner_id + "", owner_kv, owner_pk + "", is_pub, &scopes
+        owner_id + "", owner_kv, owner_pk + "", is_pub, &scopes, &app_scopes
     )
     pre := "fatext-v4-agent-delegation\n" + u
     opk_r := base64.decode_string(owner_pk + "") >>> (err) { << del_fail("ERR_DELEGATION_SIG", "invalid owner_pk") }
@@ -188,7 +227,7 @@ pub fn verify_agent_delegation_json(raw &string, min_pow_bits int) DelegationVer
     }
     << DelegationVerifyResult{
         ok: true, err_code: "", err_msg: "",
-        owner_id: owner_id, agent_id: agent_id, scopes: scopes, expires_at: exp, is_public: is_pub
+        owner_id: owner_id, agent_id: agent_id, scopes: scopes, approval_scopes: app_scopes, expires_at: exp, is_public: is_pub
     }
 }
 
@@ -206,14 +245,23 @@ pub fn check_local_agent_scope(home string, required_scope string) bool {
     }
     dr := verify_agent_delegation_json(&raw, 1)
     if !dr.ok { << false }
-    if str_in_list(&dr.scopes, &required_scope) { << true }
     req_all := "all"
-    << str_in_list(&dr.scopes, &req_all)
+    if str_in_list(&dr.scopes, &required_scope) || str_in_list(&dr.scopes, &req_all) { << true }
+    << str_in_list(&dr.approval_scopes, &required_scope) || str_in_list(&dr.approval_scopes, &req_all)
+}
+
+pub fn check_local_agent_needs_approval(home string, scope string) bool {
+    raw := strings.trim_space(&read_file_or_empty(home + "/agent_delegation.json"))
+    if raw.len == 0 { << false }
+    dr := verify_agent_delegation_json(&raw, 1)
+    if !dr.ok { << false }
+    req_all := "all"
+    << str_in_list(&dr.approval_scopes, &scope) || str_in_list(&dr.approval_scopes, &req_all)
 }
 
 pub fn cmd_ctl(opts &CliOpts, args []string) int {
     if args.len == 0 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl <spawn|kill|list|verify-voucher|verify-delegation|fleet-sign|fleet-verify|2fa>", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl <spawn|kill|list|verify-voucher|verify-delegation|approvals|fleet-sign|fleet-verify|2fa>", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
     rest := slice_args(&args, 1)
@@ -221,6 +269,9 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
 
     if sub == "2fa" {
         << cmd_ctl_2fa(opts, rest)
+    }
+    if sub == "approvals" {
+        << cmd_ctl_approvals(opts, rest)
     }
 
     if sub == "verify-delegation" {
@@ -243,6 +294,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             << emit_err(opts, "ERR_SCOPE_DENIED", 0, "delegation lacks required scope: " + req_sc, 0, EXIT_AUTH)
         }
         println("{\"agent_id\":" + json.quote(&dr.agent_id) +
+            ",\"approval_scopes\":" + format_str_array_json(&dr.approval_scopes) +
             ",\"expires_at\":" + strconv.itoa(dr.expires_at) +
             ",\"ok\":true" +
             ",\"owner_id\":" + json.quote(&dr.owner_id) +
@@ -257,14 +309,16 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         fs.define_string("label", "", "Optional vault label / display name")
         fs.define_int("pow-bits", DEFAULT_POW_BITS, "Genesis SHA3-256 PoW difficulty bits for worker")
         fs.define_string("scopes", "dm,post,room,read", "Comma-separated capability scopes for AI Agent delegation")
+        fs.define_string("approval-scopes", "", "Comma-separated scopes requiring owner HITL approval (e.g. dm,post)")
         fs.define_int("ttl", 2592000, "Delegation TTL in seconds (default 30d)")
         fs.define_bool("public-delegation", false, "Publicly bind agent profile & owner delegation on Homeserver")
         fs.define_bool("no-commit", false, "Omit salted human_commit and offline voucher (tombstone still vaulted)")
-        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext ctl spawn --worker-home <dir> [--pow-bits 22] [--label <alias>] [--scopes dm,post] [--public-delegation]")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext ctl spawn --worker-home <dir> [--pow-bits 22] [--label <alias>] [--scopes dm,post] [--approval-scopes dm,post] [--public-delegation]")
         whome := strings.trim_right(&strings.trim_space(&fs.get_string("worker-home")), "/")
         label_fl := fs.get_string("label")
         pow_fl := fs.get_int("pow-bits")
         scopes_fl := fs.get_string("scopes")
+        app_scopes_fl := fs.get_string("approval-scopes")
         ttl_fl := fs.get_int("ttl")
         pub_del_fl := fs.get_bool("public-delegation")
         no_commit := fs.get_bool("no-commit")
@@ -425,7 +479,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             v: 4, agent_id: worker_id + "", kv: 1,
             pk_id_b64: w_dk.pk_id_b64 + "", ek_kem_b64: w_dk.ek_kem_b64 + "",
             created_at: now, pow_bits: bits, pow_nonce: nonce,
-            managed_by: ctrl_cfg.agent_id + "",
+            device_id: "", managed_by: ctrl_cfg.agent_id + "",
             actor_kind: "agent",
             display_name: pub_name + "",
             handle: "",
@@ -440,12 +494,13 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
 
         // 3. Scoped AI Agent delegation certificate (dual-signed by owner + agent)
         scopes_list := normalize_csv_scopes(&scopes_fl)
+        app_scopes_list := normalize_csv_optional_scopes(&app_scopes_fl)
         $del_ttl := ttl_fl
         if del_ttl <= 0 { del_ttl = 2592000 }
         del_exp := now + del_ttl
-        u_del := build_agent_delegation_unsigned_jcs(
+        u_del := build_agent_delegation_unsigned_jcs_v2(
             worker_id + "", w_dk.pk_id_b64 + "", del_exp, now, label_fl + "",
-            ctrl_cfg.agent_id + "", ctrl_mlog.kv, ctrl_dk.pk_id_b64 + "", pub_del_fl, &scopes_list
+            ctrl_cfg.agent_id + "", ctrl_mlog.kv, ctrl_dk.pk_id_b64 + "", pub_del_fl, &scopes_list, &app_scopes_list
         )
         del_pre := "fatext-v4-agent-delegation\n" + u_del
         del_sig_o := base64.encode_to_string(schnorr_sign_bytes(&ctrl_dk.sk_id_bytes, &del_pre) >>> (err) {
@@ -454,8 +509,13 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         del_sig_a := base64.encode_to_string(schnorr_sign_bytes(&w_dk.sk_id_bytes, &del_pre) >>> (err) {
             << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
         })
+        $del_ap_part := ""
+        if app_scopes_list.len > 0 {
+            del_ap_part = ",\"approval_scopes\":" + format_str_array_json(&app_scopes_list)
+        }
         del_body := "{\"agent_id\":" + json.quote(&worker_id) +
             ",\"agent_pk\":" + json.quote(&w_dk.pk_id_b64) +
+            del_ap_part +
             ",\"expires_at\":" + strconv.itoa(del_exp) +
             ",\"issued_at\":" + strconv.itoa(now) +
             ",\"label\":" + json.quote(&label_fl) +
@@ -495,7 +555,8 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             }
         }
 
-        println("{\"commitment\":" + json.quote(&commit_hex) +
+        println("{\"approval_scopes\":" + format_str_array_json(&app_scopes_list) +
+            ",\"commitment\":" + json.quote(&commit_hex) +
             ",\"delegation_path\":" + json.quote(&del_path) +
             ",\"ok\":true" +
             ",\"pk_id\":" + json.quote(&w_dk.pk_id_b64) +

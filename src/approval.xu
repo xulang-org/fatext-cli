@@ -1,0 +1,232 @@
+@main
+
+#encoding/base64
+#encoding/json
+#strconv
+#strings
+
+pub struct ApprovalSubmitResult {
+    pub ok bool
+    pub rc int
+    pub json string
+}
+
+pub fn submit_agent_approval_request(
+    opts &CliOpts,
+    home string,
+    cfg &Config,
+    mlog &MicrologState,
+    dk &DerivedKeys,
+    action string,
+    target string,
+    target_hs string,
+    preview_text string,
+    payload_json string
+) ApprovalSubmitResult {
+    seeds := resolve_seed_urls(opts, cfg, home + "")
+    if opts.offline || seeds.len == 0 {
+        << ApprovalSubmitResult{
+            ok: false, rc: EXIT_NETWORK,
+            json: format_err_json("ERR_NETWORK", 502, "approval submission requires an online Homeserver", 0)
+        }
+    }
+    req_body := "{\"action\":" + json.quote(&action) +
+        ",\"payload\":" + payload_json +
+        ",\"preview_text\":" + json.quote(&preview_text) +
+        ",\"target\":" + json.quote(&target) +
+        ",\"target_homeserver\":" + json.quote(&target_hs) +
+        ",\"v\":4}"
+    mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+    xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+
+    $sub_cnt := 0
+    $apr_id := ""
+    $last_err := "{\"code\":\"ERR_APPROVAL_SUBMIT\",\"error\":\"failed to submit approval request\",\"ok\":false}"
+    for i in 0:seeds.len {
+        r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/approvals/request", &req_body, xhdr + "")
+        if r.ok {
+            sub_cnt += 1
+            if apr_id.len == 0 {
+                pdoc := json.parse(&r.body)
+                if pdoc.ok() && pdoc.is_dict(pdoc.root()) {
+                    apr_id = json_str_or(&pdoc, pdoc.get(pdoc.root(), "approval_id"), "")
+                }
+            }
+        } else if r.body.len > 0 {
+            $bdoc := json.parse(&r.body)
+            if bdoc.ok() { last_err = r.body + "" }
+        }
+    }
+    if sub_cnt == 0 {
+        << ApprovalSubmitResult{ok: false, rc: EXIT_AUTH, json: last_err}
+    }
+    out_j := "{\"action\":" + json.quote(&action) +
+        ",\"approval_id\":" + json.quote(&apr_id) +
+        ",\"approval_pending\":true" +
+        ",\"ok\":true" +
+        ",\"status\":\"pending\"" +
+        ",\"submitted_seeds\":" + strconv.itoa(sub_cnt) +
+        ",\"target\":" + json.quote(&target) + "}"
+    << ApprovalSubmitResult{ok: true, rc: EXIT_OK, json: out_j}
+}
+
+pub fn seed_execute_approved_item(st &SeedState, item_json &string) SeedStoreReply {
+    doc := json.parse(item_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << SeedStoreReply{code: 500, body: "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}"}
+    }
+    rt := doc.root()
+    act := json_str_or(&doc, doc.get(rt, "action"), "")
+    tgt := json_str_or(&doc, doc.get(rt, "target"), "")
+    ths := strings.trim_right(&strings.trim_space(&json_str_or(&doc, doc.get(rt, "target_homeserver"), "")), "/")
+    pnode := doc.get(rt, "payload")
+    if !doc.valid_node(pnode) || !doc.is_dict(pnode) {
+        << SeedStoreReply{code: 400, body: "{\"code\":\"ERR_BAD_JSON\",\"error\":\"missing approval payload\",\"ok\":false}"}
+    }
+    pstr := json_stringify_node(&doc, pnode)
+
+    if act == "post" {
+        topic := tgt + ""
+        txt := json_str_or(&doc, doc.get(pnode, "text"), "")
+        ts := json_int_or(&doc, doc.get(pnode, "ts"), 0)
+        mid := json_str_or(&doc, doc.get(pnode, "msg_id"), "")
+        core_jcs := "{\"text\":" + json.quote(&txt) + ",\"topic\":" + json.quote(&topic) + ",\"ts\":" + strconv.itoa(ts) + ",\"v\":4}"
+        if derive_topic_msg_id(&core_jcs) != mid {
+            << SeedStoreReply{code: 400, body: "{\"code\":\"ERR_MSG_ID\",\"ok\":false}"}
+        }
+        smsg := "fatext-v4-topic-item\n" + mid + "\n" + core_jcs
+        sig_s := json_str_or(&doc, doc.get(pnode, "sig"), "")
+        prom_req := json_bool_or(&doc, doc.get(pnode, "promoted"), false)
+        aid_p := json_str_or(&doc, doc.get(pnode, "author_id"), "")
+        apk_s := json_str_or(&doc, doc.get(pnode, "author_pk"), "")
+        pevs := parse_events_json_array(&pstr)
+        pmst := verify_microlog_chain(&pevs, st.min_pow_bits)
+        if !pmst.ok || pmst.revoked || pmst.agent_id != aid_p || pmst.pk_id_b64 != apk_s || seed_is_peer_revoked(st, aid_p + "") {
+            << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_INVALID_MICROLOG\",\"ok\":false}"}
+        }
+        apk := base64.decode_string(apk_s) >>> (err) {
+            << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_SIG\",\"ok\":false}"}
+        }
+        sg := base64.decode_string(sig_s) >>> (err) {
+            << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_SIG\",\"ok\":false}"}
+        }
+        if !schnorr_verify_bytes(&apk, &smsg, &sg) {
+            << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_SIG\",\"ok\":false}"}
+        }
+        if prom_req {
+            prep := seed_store_call(st, STORE_PROMO_CHECK, aid_p + "", "", "", 0)
+            if prep.code != 200 {
+                << SeedStoreReply{code: 403, body: prep.body}
+            }
+        }
+        _ := merge_peer_microlog(st.home_dir + "", &pevs, st.min_pow_bits)
+        << seed_store_call(st, STORE_TOPIC_POST, topic + "", "", pstr + "", 0)
+    }
+
+    if act == "dm" {
+        $delivered := 0
+        $targets := []string{}
+        $envs := []string{}
+        if doc.has(pnode, "envelopes") && doc.is_list(doc.get(pnode, "envelopes")) {
+            earr := doc.get(pnode, "envelopes")
+            for i in 0:doc.count(earr) {
+                it := doc.at(earr, i)
+                tid_i := json_str_or(&doc, doc.get(it, "target_id"), "")
+                enode := doc.get(it, "envelope")
+                if tid_i.len > 0 && doc.valid_node(enode) {
+                    targets.push(tid_i + "")
+                    envs.push(json_stringify_node(&doc, enode))
+                }
+            }
+        } else {
+            targets.push(tgt + "")
+            envs.push(pstr + "")
+        }
+
+        for i in 0:targets.len {
+            rec_id := targets[i] + ""
+            env_s := envs[i] + ""
+            if !strings.has_prefix(&rec_id, "mbx_") && !strings.has_prefix(&rec_id, "dev_") && seed_is_peer_revoked(st, rec_id + "") {
+                ->
+            }
+            if ths.len > 0 && ths != st.homeserver_url {
+                fwd_payload := "{\"envelope\":" + env_s + ",\"target_id\":" + json.quote(&rec_id) + ",\"v\":4}"
+                fr := fed_http_post_signed(st, ths + "", "/v4/federation/dm", &fwd_payload)
+                if fr.ok { delivered += 1 }
+            } else {
+                rep := seed_store_call(st, STORE_DBOX_PUT, rec_id + "", "", env_s + "", 0)
+                if rep.code == 200 { delivered += 1 }
+            }
+        }
+        if delivered == 0 {
+            << SeedStoreReply{code: 502, body: "{\"code\":\"ERR_DELIVERY_FAILED\",\"error\":\"approved DM failed delivery\",\"ok\":false}"}
+        }
+        << SeedStoreReply{code: 200, body: "{\"delivered\":" + strconv.itoa(delivered) + ",\"ok\":true}"}
+    }
+
+    << SeedStoreReply{code: 400, body: "{\"code\":\"ERR_UNKNOWN_ACTION\",\"ok\":false}"}
+}
+
+pub fn cmd_ctl_approvals(opts &CliOpts, args []string) int {
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl approvals <list|approve <id>|reject <id>>", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    home := resolve_home_dir(opts)
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    if cfg.actor_kind == "agent" || cfg.managed_by.len > 0 {
+        << emit_err(opts, "ERR_FORBIDDEN", 0, "only human owner identity can list or decide approvals", 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "owner identity invalid or revoked", 0, EXIT_AUTH)
+    }
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+    seeds := resolve_seed_urls(opts, &cfg, home + "")
+    if seeds.len == 0 {
+        << emit_err(opts, "ERR_NETWORK", 502, "no homeserver configured", 0, EXIT_NETWORK)
+    }
+    mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+    xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+
+    if sub == "list" {
+        empty := ""
+        for i in 0:seeds.len {
+            r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "GET", "/v4/approvals/" + cfg.agent_id, &empty, xhdr + "")
+            if r.ok {
+                println(r.body)
+                << EXIT_OK
+            }
+        }
+        << emit_err(opts, "ERR_NETWORK", 502, "failed to fetch approvals from homeserver", 0, EXIT_NETWORK)
+    }
+
+    if sub == "approve" || sub == "reject" {
+        if args.len < 2 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl approvals " + sub + " <approval_id>", 0, EXIT_USAGE)
+        }
+        apid := strings.trim_space(&args[1])
+        body := "{\"decision\":" + json.quote(&sub) + "}"
+        for i in 0:seeds.len {
+            r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/approvals/" + cfg.agent_id + "/" + apid + "/decide", &body, xhdr + "")
+            if r.ok {
+                println(r.body)
+                << EXIT_OK
+            }
+            if r.status >= 400 && r.status < 500 && r.body.len > 0 {
+                println(r.body)
+                << EXIT_AUTH
+            }
+        }
+        << emit_err(opts, "ERR_NETWORK", 502, "failed to submit approval decision", 0, EXIT_NETWORK)
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "unknown approvals subcommand: " + sub, 0, EXIT_USAGE)
+}

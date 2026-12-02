@@ -1,0 +1,37 @@
+services:
+  fatext-homeserver:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: fatext-homeserver
+    restart: unless-stopped
+    environment:
+      FATEXT_LISTEN: "0.0.0.0:19440"
+      FATEXT_PUBLIC_URL: "${FATEXT_PUBLIC_URL:-https://social.example.com}"
+      FATEXT_SERVER_NAME: "${FATEXT_SERVER_NAME:-Community Homeserver}"
+      FATEXT_MIN_POW_BITS: "${FATEXT_MIN_POW_BITS:-22}"
+    volumes:
+      - fatext_data:/var/lib/fatext
+    expose:
+      - "19440"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: fatext-caddy
+    restart: unless-stopped
+    depends_on:
+      - fatext-homeserver
+    environment:
+      FATEXT_DOMAIN: "${FATEXT_DOMAIN:-social.example.com}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  fatext_data:
+  caddy_data:
+  caddy_config:

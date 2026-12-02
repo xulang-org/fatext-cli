@@ -63,6 +63,20 @@ pub fn load_master_seed(home string) string {
     << ""
 }
 
+pub fn load_device_seed(home string) string {
+    p := home + "/device.seed"
+    raw := os.read(p) >>>
+    s := strings.trim_space(&raw)
+    if s.len == 64 {
+        << hex.decode_string(s) >>>
+    }
+    if raw.len == 32 {
+        << raw
+    }
+    >> errors.new("invalid device.seed format")
+    << ""
+}
+
 pub fn format_str_array_json(items &[]string) string {
     $parts := []string{}
     for i in 0:items.len {
@@ -79,6 +93,7 @@ pub fn save_config(home string, cfg &Config) int {
         ",\"agent_id\":" + json.quote(&cfg.agent_id) +
         ",\"bio\":" + json.quote(&cfg.bio) +
         ",\"created_at\":" + strconv.itoa(cfg.created_at) +
+        ",\"device_id\":" + json.quote(&cfg.device_id) +
         ",\"display_name\":" + json.quote(&cfg.display_name) +
         ",\"ek_kem\":" + json.quote(&cfg.ek_kem_b64) +
         ",\"handle\":" + json.quote(&cfg.handle) +
@@ -120,6 +135,7 @@ pub fn load_config(home string) Config {
         created_at: json_int_or(&doc, doc.get(rt, "created_at"), 0),
         pow_bits: json_int_or(&doc, doc.get(rt, "pow_bits"), DEFAULT_POW_BITS),
         pow_nonce: json_int_or(&doc, doc.get(rt, "pow_nonce"), 0),
+        device_id: json_str_or(&doc, doc.get(rt, "device_id"), ""),
         managed_by: json_str_or(&doc, doc.get(rt, "managed_by"), ""),
         actor_kind: ak,
         display_name: json_str_or(&doc, doc.get(rt, "display_name"), ""),
@@ -144,7 +160,7 @@ pub fn load_config_or_zero(home string) Config {
         _ := err
         << Config{
             v: 0, agent_id: "", kv: 0, pk_id_b64: "", ek_kem_b64: "",
-            created_at: 0, pow_bits: 0, pow_nonce: 0, managed_by: "",
+            created_at: 0, pow_bits: 0, pow_nonce: 0, device_id: "", managed_by: "",
             actor_kind: "human", display_name: "", handle: "", bio: "",
             homeserver: "", owner_id: "", seeds: []string{}, relay_urls: []string{}
         }

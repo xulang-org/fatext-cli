@@ -1,0 +1,25 @@
+[Unit]
+Description=Fatext v4.2 Federated Human + AI Agent Homeserver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fatext
+Group=fatext
+StateDirectory=fatext
+WorkingDirectory=/var/lib/fatext
+ExecStart=/usr/local/bin/fatext daemon --homeserver --listen 127.0.0.1:19440 --home /var/lib/fatext --public-url https://social.example.com
+Restart=always
+RestartSec=3
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/fatext
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -197,13 +197,22 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
         $fs := flag.new_set("room invite")
         fs.define_string("target-homeserver", "", "Target peer Homeserver URL for cross-server invite")
         rc := parse_flags(opts, $&fs, rest, true, "usage: fatext room invite <room_id> <peer_id> [--target-homeserver <url>]")
-        ths_fl := strings.trim_right(&strings.trim_space(&fs.get_string("target-homeserver")), "/")
+        $ths_fl := strings.trim_right(&strings.trim_space(&fs.get_string("target-homeserver")), "/")
         if rc == FLAG_HELP { << EXIT_OK }
         if rc != FLAG_OK || fs.narg() < 2 {
-            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room invite <room_id> <peer_id> [--target-homeserver <url>]", 0, EXIT_USAGE)
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext room invite <room_id> <peer_id|handle@domain> [--target-homeserver <url>]", 0, EXIT_USAGE)
         }
         rid := fs.arg(0)
-        pid := fs.arg(1)
+        raw_pid := fs.arg(1)
+        $pid := raw_pid + ""
+        if is_human_handle_ref(&raw_pid) {
+            rh := resolve_and_verify_handle(raw_pid + "", opts.timeout_sec, home + "")
+            if !rh.ok {
+                << emit_err(opts, rh.err_code + "", 403, rh.err_msg + "", 0, EXIT_CRYPTO)
+            }
+            pid = rh.agent_id + ""
+            if ths_fl.len == 0 && rh.homeserver.len > 0 { ths_fl = rh.homeserver + "" }
+        }
         $rs := load_room_state(home + "", rid + "")
         if !rs.ok { << emit_err(opts, "ERR_NOT_FOUND", 0, "room not found: " + rid, 0, EXIT_NOT_FOUND) }
         if rs.admins.len > 0 && !str_in_list(&rs.admins, &cfg.agent_id) {

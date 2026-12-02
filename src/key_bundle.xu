@@ -85,7 +85,7 @@ pub fn cmd_init(opts &CliOpts, args []string) int {
         v: 4, agent_id: aid + "", kv: 1,
         pk_id_b64: dk.pk_id_b64 + "", ek_kem_b64: dk.ek_kem_b64 + "",
         created_at: now, pow_bits: bits, pow_nonce: nonce,
-        managed_by: "", actor_kind: kind_fl + "",
+        device_id: "", managed_by: "", actor_kind: kind_fl + "",
         display_name: name_fl + "", handle: handle_fl + "",
         bio: bio_fl + "", homeserver: hs_fl + "", owner_id: "",
         seeds: clone_str_list(&init_seeds), relay_urls: []string{}

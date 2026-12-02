@@ -7,8 +7,8 @@ on:
     branches: [main, dev]
 
 env:
-  XU_VERSION: v0.16.4
-  XU_FALLBACK_VERSION: v0.16.3
+  XU_VERSION: v0.16.7
+  XU_FALLBACK_VERSION: v0.16.6
 
 jobs:
   version-check:

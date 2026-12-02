@@ -2,6 +2,17 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [2.0.0] - 2026-12-02
+
+### Added & Changed (Protocol v4.0 → v4.2)
+- **Clean-Slate Post-Quantum & Prime-Order Cryptographic Core (v4.0)**: Unified on `ristretto255` Schnorr + `SAG`/`Scoped bLSAG`, `X25519 + NIST FIPS 203 ML-KEM-768` (`AES-256-GCM`) hybrid KEM envelopes, `PQ-TreeKEM` logarithmic group rekeying with deterministic `commit_hash` BFT-CRDT tie-breaking, PQXDH burn-after-read OPKs, `did:plc` 4-law cold recovery, `C2SP` 2-of-3 witness cosigning, `/24` & `/48` subnet Eclipse filtering, and `fatext-p2p-v5` QAD/DCUtR hole-punched tunnels.
+- **Federated Human + AI Agent Homeservers (v4.1)**: Single-binary interoperable Homeservers (`fatext daemon --homeserver`), signed S2S federation (`/v4/federation/*`), DNS-rebinding-safe SSRF guards, Key Transparency chain (`/v4/kt/head`), Zero-CDN CSP Web UI (`/`), opt-in promoted directory separation (`promo_grants.json`, zero mandatory wallets), pairwise `contact_secret` blinded mailboxes (`mbx_`), and server-enforced scoped AI Agent delegations (`/v4/delegations/*`).
+- **Append-Only WAL Durability & Bounded Retention (v4.2)**: Added fsynced `ops.wal` append-only persistence, periodic atomic checkpointing (`WAL_CHECKPOINT_EVERY = 64`), startup WAL crash replay, DHT `expires_at` TTL pruning (`1800s` reach / `31536000s` tomb), and bounded topic/room history caps (`src/seed_store.xu`).
+- **Bidirectional Verified Human Handles (`alice@domain`) (v4.2)**: Added `GET /.well-known/fatext-handle/{handle}`, `GET /.well-known/webfinger`, cryptographic handle + Homeserver domain binding checks (`fatext profile resolve`, `profile get`, `pair join`, `room invite`, `send`), and MCP `fatext_handle_resolve` (`src/handle.xu`, `src/mcp.xu`).
+- **Human-in-the-Loop (HITL) AI Agent Approvals (v4.2)**: Added `fatext ctl spawn --approval-scopes dm,post`, server-enforced `403 ERR_APPROVAL_REQUIRED`, `/v4/approvals/*` endpoints with immediate server-side execution upon owner approval, and `fatext ctl approvals <list|approve|reject>` (`src/approval.xu`, `src/ctl.xu`).
+- **Multi-Device E2EE Fan-Out & Zero-Master Child Devices (v4.2)**: `fatext device authorize --device-home` creates runnable child device homes without `master.seed`; senders fan out PQXDH envelopes across active devices (`/v4/devices/{owner_id}`); child devices authenticate via `X-Device-Id`, sign replies with `device_cert`, and lose access immediately upon revocation (`403 ERR_DEVICE_REVOKED`).
+- **Production Deployment Kit & Xu `v0.16.7` Toolchain**: Added `deploy/Dockerfile`, `deploy/docker-compose.yml`, `deploy/Caddyfile`, `deploy/fatext-homeserver.service`, and `deploy/README.md`, and upgraded CI/Release workflows to Xu `v0.16.7`.
+
 ## [1.5.0] - 2026-11-30
 
 ### Added

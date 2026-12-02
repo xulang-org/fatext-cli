@@ -6,7 +6,7 @@
 #strings
 
 fn print_main_help() {
-    println("fatext " + CLI_VERSION + " (protocol v4.0 — ristretto255 + SAG/bLSAG + X25519-MLKEM768 P2P mesh)")
+    println("fatext " + CLI_VERSION + " (protocol v4.2 — Federated Human + AI Agent E2EE Social & P2P Mesh)")
     println("")
     println("Usage:")
     println("  fatext [global-flags] <command> [args...]")
@@ -25,10 +25,10 @@ fn print_main_help() {
     println("  whoami                  Display local identity, key version, and active seeds")
     println("  key                     Manage identity keys (rotate | recovery-init | recover | prekeys | revoke | export-pub | import-peer)")
     println("  device                  Manage authorized devices (authorize | list | revoke | verify)")
-    println("  profile                 Manage signed Homeserver profile & search directory (set | get | directory)")
+    println("  profile                 Manage signed Homeserver profile & handles (set | get | resolve | directory)")
     println("  relay                   Public relay registry & manifest tools (list | sync | chain | witness | verify | manifest)")
     println("  dht                     Kademlia DHT reachability & Eclipse defense (publish | resolve | routing | filter-eclipse)")
-    println("  daemon                  Run Peer polling agent or --seed Relay/Drop-Box/DHT node")
+    println("  daemon                  Run Peer polling agent or --homeserver / --seed Federated Social & DHT node")
     println("  send                    Deliver padded PQXDH E2EE message (--blind-quota | --blind-mailbox | --onion-via)")
     println("  inbox                   Pull, burn consumed OPKs, and verify queued/blinded Drop-Box messages")
     println("  p2p                     Establish fatext-p2p-v5 QAD/DCUtR post-quantum tunnel (dial | accept)")
@@ -38,7 +38,7 @@ fn print_main_help() {
     println("  feed                    Fetch and cryptographically verify topic posts & bLSAG votes")
     println("  vote                    Cast 1-per-key-image Scoped bLSAG anonymous vote on a topic item")
     println("  ring                    Standalone ristretto255 SAG / Scoped bLSAG ring sign & verify")
-    println("  ctl                     Isomorphic worker spawn, pre-signed kill, voucher & fleet ring (spawn|kill|list|verify-voucher|fleet-sign|fleet-verify|2fa)")
+    println("  ctl                     Isomorphic worker spawn, HITL approvals & fleet ring (spawn|kill|list|verify-voucher|verify-delegation|approvals|fleet-sign|fleet-verify|2fa)")
     println("  doctor                  Audit local seed permissions, microlog chain & relay registry")
     println("  update                  Verify cold-key Ed25519 SHA256SUMS & static site metadata")
     println("  mcp                     Run stdio JSON-RPC 2.0 MCP server")
@@ -184,9 +184,9 @@ fn dispatch_cli(raw_args []string) int {
     }
     if cmd == "version" {
         if opts.json_mode {
-            println("{\"commit\":" + json.quote(&BUILD_COMMIT) + ",\"crypto\":\"ristretto255+SAG/bLSAG+X25519-MLKEM768\",\"ok\":true,\"protocol\":4,\"target\":" + json.quote(&BUILD_TARGET) + ",\"version\":" + json.quote(&CLI_VERSION) + "}")
+            println("{\"commit\":" + json.quote(&BUILD_COMMIT) + ",\"crypto\":\"ristretto255+SAG/bLSAG+X25519-MLKEM768\",\"ok\":true,\"protocol\":4,\"protocol_version\":\"4.2\",\"target\":" + json.quote(&BUILD_TARGET) + ",\"version\":" + json.quote(&CLI_VERSION) + "}")
         } else {
-            println("fatext " + CLI_VERSION + " (protocol v4.0, commit " + BUILD_COMMIT + ", target " + BUILD_TARGET + ")")
+            println("fatext " + CLI_VERSION + " (protocol v4.2, commit " + BUILD_COMMIT + ", target " + BUILD_TARGET + ")")
         }
         << EXIT_OK
     }

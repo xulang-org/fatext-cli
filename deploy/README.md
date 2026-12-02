@@ -42,7 +42,7 @@ Caddy handles automatic Let's Encrypt HTTPS certificates and forwards `/.well-kn
 ```bash
 # Ensure build/fatext (linux-x64 or linux-arm64 release binary) is in ./build/fatext:
 mkdir -p build
-curl -fsSL https://github.com/xulang-org/fatext-cli/releases/download/v2.0.0/fatext-v2.0.0-linux-x64.tar.gz \
+curl -fsSL https://github.com/xulang-org/fatext-cli/releases/download/v2.1.0/fatext-v2.1.0-linux-x64.tar.gz \
   | tar -xz -C build fatext
 
 export FATEXT_DOMAIN="social.fatext.com"
@@ -61,7 +61,7 @@ For official flagship mode (`--mode official`), override the entrypoint or syste
 
 ```bash
 # 1. Install release binary
-curl -fsSL https://github.com/xulang-org/fatext-cli/releases/download/v2.0.0/fatext-v2.0.0-linux-x64.tar.gz -o /tmp/fatext.tar.gz
+curl -fsSL https://github.com/xulang-org/fatext-cli/releases/download/v2.1.0/fatext-v2.1.0-linux-x64.tar.gz -o /tmp/fatext.tar.gz
 sudo tar -xzf /tmp/fatext.tar.gz -C /usr/local/bin fatext
 sudo chmod 0755 /usr/local/bin/fatext
 

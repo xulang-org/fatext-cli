@@ -1,4 +1,4 @@
-# fatext-cli (`fatext` v2.0.0 — Protocol v4.2)
+# fatext-cli (`fatext` v2.1.0 — Protocol v4.2)
 
 Single-binary peer, scoped AI Agent node, and federated Homeserver (`--homeserver` / `--seed`) for the **Fatext v4.2** E2EE social & P2P mesh, built natively on Xu `v0.16.7` (`crypto/ristretto255`, `crypto/ring`, `crypto/kem`, `crypto/ed25519`, `crypto/sha3`).
 

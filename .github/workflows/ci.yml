@@ -20,6 +20,9 @@ jobs:
 
   build-and-test:
     needs: version-check
+    defaults:
+      run:
+        working-directory: fatext-cli
     strategy:
       fail-fast: false
       matrix:
@@ -47,6 +50,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: fatext-cli
+
+      - name: Checkout fatext static registry & vectors
+        if: matrix.run_tests
+        uses: actions/checkout@v4
+        with:
+          repository: xulang-org/fatext
+          path: fatext
+          persist-credentials: false
+          ref: ${{ github.base_ref == 'dev' && 'dev' || (github.ref_name == 'dev' && 'dev' || 'main') }}
 
       - name: Download Xu toolchain (${{ matrix.target }}) [Unix]
         if: runner.os != 'Windows'

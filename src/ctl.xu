@@ -50,8 +50,7 @@ fn ensure_ctl_vault_dir(home string) string {
 }
 
 fn write_private_file(path string, content string) int {
-    _ := os.write(path + "", content) >>>
-    chmod_quiet(path + "", 384)
+    _ := write_atomic_file(path + "", content, 384) >>>
     << 0
 }
 

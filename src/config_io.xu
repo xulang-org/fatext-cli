@@ -7,19 +7,59 @@
 #strconv
 #strings
 
-pub fn resolve_home_dir(opts &CliOpts) string {
-    if opts.home_dir.len > 0 {
-        << strings.trim_right(&opts.home_dir, "/")
+pub fn is_safe_account_or_session_name(name &string) bool {
+    if name.len == 0 || name.len > 48 { << false }
+    if strings.contains(name, "..") || name[0] == 46 { << false }
+    for i in 0:name.len {
+        b := name[i] & 255
+        ok := (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45
+        if !ok { << false }
     }
-    env_h := strings.trim_space(&os.getenv("FATEXT_HOME"))
-    if env_h.len > 0 {
-        << strings.trim_right(&env_h, "/")
+    << true
+}
+
+pub fn resolve_accounts_root() string {
+    env_r := strings.trim_space(&os.getenv("FATEXT_ACCOUNTS_ROOT"))
+    if env_r.len > 0 {
+        << strings.trim_right(&env_r, "/")
     }
     uh := os.home_dir()
     if uh.len > 0 {
         << strings.trim_right(&uh, "/") + "/.fatext"
     }
     << ".fatext"
+}
+
+pub fn resolve_account_home_dir(acct_name string) string {
+    << resolve_accounts_root() + "/accounts/" + acct_name
+}
+
+pub fn resolve_home_dir(opts &CliOpts) string {
+    if opts.home_dir.len > 0 {
+        << strings.trim_right(&opts.home_dir, "/")
+    }
+    if opts.account.len > 0 {
+        << resolve_account_home_dir(opts.account + "")
+    }
+    env_a := strings.trim_space(&os.getenv("FATEXT_ACCOUNT"))
+    if env_a.len > 0 && is_safe_account_or_session_name(&env_a) {
+        << resolve_account_home_dir(env_a + "")
+    }
+    env_h := strings.trim_space(&os.getenv("FATEXT_HOME"))
+    if env_h.len > 0 {
+        << strings.trim_right(&env_h, "/")
+    }
+    << resolve_accounts_root()
+}
+
+pub fn resolve_session_id(opts &CliOpts, explicit_sid &string) string {
+    $s := strings.trim_space(explicit_sid)
+    if s.len == 0 { s = strings.trim_space(&opts.session_id) }
+    if s.len == 0 { s = strings.trim_space(&os.getenv("FATEXT_SESSION")) }
+    if s.len > 0 && is_safe_account_or_session_name(&s) {
+        << s
+    }
+    << "default"
 }
 
 pub fn ensure_home_dirs(home string) int {
@@ -34,6 +74,10 @@ pub fn ensure_home_dirs(home string) int {
     chmod_quiet(home + "/contacts", 448)
     _ := os.mkdir_all(home + "/devices") >>>
     chmod_quiet(home + "/devices", 448)
+    _ := os.mkdir_all(home + "/inbox") >>>
+    chmod_quiet(home + "/inbox", 448)
+    _ := os.mkdir_all(home + "/sessions") >>>
+    chmod_quiet(home + "/sessions", 448)
     << 0
 }
 
@@ -108,8 +152,7 @@ pub fn save_config(home string, cfg &Config) int {
         ",\"seeds\":" + format_str_array_json(&cfg.seeds) +
         ",\"v\":4}\n"
     p := home + "/config.json"
-    _ := os.write(p + "", body) >>>
-    chmod_quiet(p + "", 384)
+    _ := write_atomic_file(p + "", body, 384) >>>
     << 0
 }
 

@@ -48,8 +48,7 @@ pub fn save_room_state(home string, rs &RoomState) int {
         ",\"room_key\":" + json.quote(&rs.room_key_b64) +
         ",\"tree_eks\":" + format_str_array_json(&rs.tree_eks) +
         ",\"v\":4}\n"
-    _ := os.write(room_path(home + "", rs.room_id + ""), body) >>>
-    chmod_quiet(room_path(home + "", rs.room_id + ""), 384)
+    _ := write_atomic_file(room_path(home + "", rs.room_id + ""), body, 384) >>>
     << 0
 }
 

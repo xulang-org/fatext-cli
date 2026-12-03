@@ -31,6 +31,8 @@ pub fn default_static_site_url() string {
 
 pub struct CliOpts {
     pub home_dir string
+    pub account string
+    pub session_id string
     pub json_mode bool
     pub quiet bool
     pub timeout_sec int
@@ -63,6 +65,8 @@ pub struct Config {
 pub fn default_cli_opts() CliOpts {
     << CliOpts{
         home_dir: "",
+        account: "",
+        session_id: "",
         json_mode: false,
         quiet: false,
         timeout_sec: 10,
@@ -166,10 +170,7 @@ pub fn chmod_quiet(p string, mode int) {
 }
 
 pub fn write_quiet(p string, content string) {
-    _ := os.write(p, content) >>> (err) {
-        _ := err
-        <<
-    }
+    write_atomic_quiet(p + "", content, 384)
 }
 
 pub fn remove_quiet(p string) {

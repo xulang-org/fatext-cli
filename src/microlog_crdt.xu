@@ -40,7 +40,7 @@ pub fn parse_events_json_array(raw &string) []string {
 pub fn save_self_microlog(home string, events &[]string) int {
     _ := ensure_home_dirs(home + "") >>>
     body := "{\"microlog\":" + format_events_json_array(events) + ",\"v\":4}\n"
-    _ := os.write(home + "/microlog.json", body) >>>
+    _ := write_atomic_file(home + "/microlog.json", body, 384) >>>
     << 0
 }
 

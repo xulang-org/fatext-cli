@@ -143,7 +143,16 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
     empty_udps := []string{}
     while true {
         _ := dht_publish_self_reach(opts, home + "", &cfg, &mlog, &dk.sk_id_bytes, &empty_udps)
-        _ := cmd_inbox(opts, []string{})
+        $lf := acquire_home_lock(home + "", 15000) >>> (err) {
+            _ := err
+            time.sleep(iv * 1000000000)
+            ->
+        }
+        sr := sync_remote_inbox_locked(opts, home + "", true)
+        release_home_lock($&lf)
+        if sr.ok {
+            println("{\"new_messages\":" + strconv.itoa(sr.added) + ",\"ok\":true,\"synced\":" + strconv.itoa(sr.dms_synced) + "}")
+        }
         if once_fl { <- }
         time.sleep(iv * 1000000000)
     }

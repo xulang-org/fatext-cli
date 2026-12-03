@@ -13,6 +13,8 @@ fn print_main_help() {
     println("")
     println("Global Flags:")
     println("  --home <dir>            Identity & local mesh state directory (default ~/.fatext)")
+    println("  --account <name>        Named account under ~/.fatext/accounts/<name> (or FATEXT_ACCOUNT)")
+    println("  --session <id>          Session cursor ID for concurrent shared-account inbox reads")
     println("  --seed <url[,url...]>   Explicit Seed HTTP URL(s) for DHT, Drop-Box & Relay")
     println("  --relay-registry <url>  Signed public relay registry URL or path")
     println("  --offline               Disable network fallback to builtin public seeds")
@@ -21,6 +23,7 @@ fn print_main_help() {
     println("  --quiet                 Suppress informational stderr logs")
     println("")
     println("Commands:")
+    println("  account                 Manage named accounts and session cursors (list | path | sessions)")
     println("  init                    Generate self-certifying ftx_ identity (ristretto255 + ML-KEM-768 + PoW)")
     println("  whoami                  Display local identity, key version, and active seeds")
     println("  key                     Manage identity keys (rotate | recovery-init | recover | prekeys | revoke | export-pub | import-peer)")
@@ -84,6 +87,46 @@ fn dispatch_cli(raw_args []string) int {
             }
             if strings.has_prefix(&a, "--home=") {
                 opts.home_dir = a[7:a.len]
+                i += 1
+                ->
+            }
+            if a == "--account" && i + 1 < raw_args.len {
+                raw_a := raw_args[i + 1] + ""
+                aname := strings.trim_space(&raw_a)
+                if !is_safe_account_or_session_name(&aname) {
+                    << emit_err(&opts, "ERR_USAGE", 0, "invalid --account name", 0, EXIT_USAGE)
+                }
+                opts.account = aname + ""
+                i += 2
+                ->
+            }
+            if strings.has_prefix(&a, "--account=") {
+                raw_a := a[10:a.len]
+                aname := strings.trim_space(&raw_a)
+                if !is_safe_account_or_session_name(&aname) {
+                    << emit_err(&opts, "ERR_USAGE", 0, "invalid --account name", 0, EXIT_USAGE)
+                }
+                opts.account = aname + ""
+                i += 1
+                ->
+            }
+            if a == "--session" && i + 1 < raw_args.len {
+                raw_s := raw_args[i + 1] + ""
+                sname := strings.trim_space(&raw_s)
+                if !is_safe_account_or_session_name(&sname) {
+                    << emit_err(&opts, "ERR_USAGE", 0, "invalid --session id", 0, EXIT_USAGE)
+                }
+                opts.session_id = sname + ""
+                i += 2
+                ->
+            }
+            if strings.has_prefix(&a, "--session=") {
+                raw_s := a[10:a.len]
+                sname := strings.trim_space(&raw_s)
+                if !is_safe_account_or_session_name(&sname) {
+                    << emit_err(&opts, "ERR_USAGE", 0, "invalid --session id", 0, EXIT_USAGE)
+                }
+                opts.session_id = sname + ""
                 i += 1
                 ->
             }
@@ -164,6 +207,46 @@ fn dispatch_cli(raw_args []string) int {
             i += 1
             ->
         }
+        if a == "--account" && i + 1 < raw_args.len {
+            raw_a := raw_args[i + 1] + ""
+            aname := strings.trim_space(&raw_a)
+            if !is_safe_account_or_session_name(&aname) {
+                << emit_err(&opts, "ERR_USAGE", 0, "invalid --account name", 0, EXIT_USAGE)
+            }
+            opts.account = aname + ""
+            i += 2
+            ->
+        }
+        if strings.has_prefix(&a, "--account=") {
+            raw_a := a[10:a.len]
+            aname := strings.trim_space(&raw_a)
+            if !is_safe_account_or_session_name(&aname) {
+                << emit_err(&opts, "ERR_USAGE", 0, "invalid --account name", 0, EXIT_USAGE)
+            }
+            opts.account = aname + ""
+            i += 1
+            ->
+        }
+        if a == "--session" && i + 1 < raw_args.len {
+            raw_s := raw_args[i + 1] + ""
+            sname := strings.trim_space(&raw_s)
+            if !is_safe_account_or_session_name(&sname) {
+                << emit_err(&opts, "ERR_USAGE", 0, "invalid --session id", 0, EXIT_USAGE)
+            }
+            opts.session_id = sname + ""
+            i += 2
+            ->
+        }
+        if strings.has_prefix(&a, "--session=") {
+            raw_s := a[10:a.len]
+            sname := strings.trim_space(&raw_s)
+            if !is_safe_account_or_session_name(&sname) {
+                << emit_err(&opts, "ERR_USAGE", 0, "invalid --session id", 0, EXIT_USAGE)
+            }
+            opts.session_id = sname + ""
+            i += 1
+            ->
+        }
         if cmd != "daemon" && a == "--seed" && i + 1 < raw_args.len {
             push_csv_urls($&opts.seed_urls, raw_args[i + 1] + "")
             i += 2
@@ -190,6 +273,7 @@ fn dispatch_cli(raw_args []string) int {
         }
         << EXIT_OK
     }
+    if cmd == "account" { << cmd_account(&opts, cmd_args) }
     if cmd == "init" { << cmd_init(&opts, cmd_args) }
     if cmd == "whoami" { << cmd_whoami(&opts, cmd_args) }
     if cmd == "key" { << cmd_key(&opts, cmd_args) }

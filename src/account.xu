@@ -1,0 +1,97 @@
+@main
+
+#encoding/json
+#os
+#strconv
+#strings
+
+fn account_summary_json(name string, home_path string) string {
+    cfg := load_config(home_path + "") >>> (err) {
+        _ := err
+        << ""
+    }
+    << "{\"actor_kind\":" + json.quote(&cfg.actor_kind) +
+        ",\"agent_id\":" + json.quote(&cfg.agent_id) +
+        ",\"device_id\":" + json.quote(&cfg.device_id) +
+        ",\"handle\":" + json.quote(&cfg.handle) +
+        ",\"home\":" + json.quote(&home_path) +
+        ",\"homeserver\":" + json.quote(&cfg.homeserver) +
+        ",\"name\":" + json.quote(&name) + "}"
+}
+
+pub fn cmd_account(opts &CliOpts, args []string) int {
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext account <list|path <name>|sessions>", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    root := resolve_accounts_root()
+
+    if sub == "list" {
+        $items := []string{}
+        def_j := account_summary_json("default", root + "")
+        if def_j.len > 0 { items.push(def_j) }
+        adir := root + "/accounts"
+        ents := os.entries(adir + "") >>> (err) {
+            _ := err
+            ents_empty := []os.DirEntry{}
+            println("{\"accounts\":[" + strings.join(items, ",") + "],\"ok\":true,\"root\":" + json.quote(&root) + "}")
+            _ := ents_empty
+            << EXIT_OK
+        }
+        for i in 0:ents.len {
+            if !ents[i].is_dir { -> }
+            nm := ents[i].name + ""
+            if !is_safe_account_or_session_name(&nm) { -> }
+            aj := account_summary_json(nm + "", adir + "/" + nm)
+            if aj.len > 0 { items.push(aj) }
+        }
+        println("{\"accounts\":[" + strings.join(items, ",") + "],\"ok\":true,\"root\":" + json.quote(&root) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "path" {
+        if args.len < 2 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext account path <name>", 0, EXIT_USAGE)
+        }
+        nm := strings.trim_space(&args[1])
+        if !is_safe_account_or_session_name(&nm) {
+            << emit_err(opts, "ERR_USAGE", 0, "invalid account name", 0, EXIT_USAGE)
+        }
+        hp := resolve_account_home_dir(nm + "")
+        if opts.json_mode {
+            println("{\"home\":" + json.quote(&hp) + ",\"name\":" + json.quote(&nm) + ",\"ok\":true}")
+        } else {
+            println(hp)
+        }
+        << EXIT_OK
+    }
+
+    if sub == "sessions" {
+        home := resolve_home_dir(opts)
+        sdir := home + "/sessions"
+        $sitems := []string{}
+        ents := os.entries(sdir + "") >>> (err) {
+            _ := err
+            println("{\"home\":" + json.quote(&home) + ",\"ok\":true,\"sessions\":[]}")
+            << EXIT_OK
+        }
+        for i in 0:ents.len {
+            nm := ents[i].name + ""
+            if ents[i].is_dir || !strings.has_suffix(&nm, ".cursor") { -> }
+            raw := read_file_or_empty(sdir + "/" + nm)
+            doc := json.parse(&raw)
+            if !doc.ok() || !doc.is_dict(doc.root()) { -> }
+            rt := doc.root()
+            sid := json_str_or(&doc, doc.get(rt, "session_id"), nm[0:(nm.len - 7)])
+            cseq := json_int_or(&doc, doc.get(rt, "cursor_seq"), 0)
+            upd := json_int_or(&doc, doc.get(rt, "updated_at"), 0)
+            sitems.push("{\"cursor_seq\":" + strconv.itoa(cseq) +
+                ",\"session_id\":" + json.quote(&sid) +
+                ",\"updated_at\":" + strconv.itoa(upd) + "}")
+        }
+        println("{\"home\":" + json.quote(&home) + ",\"ok\":true,\"sessions\":[" + strings.join(sitems, ",") + "]}")
+        << EXIT_OK
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "unknown account subcommand: " + sub, 0, EXIT_USAGE)
+}

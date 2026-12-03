@@ -95,6 +95,10 @@ pub fn generate_and_publish_prekeys(
     $n := count
     if n < 1 { n = 1 }
     if n > 16 { n = 16 }
+    $lf := acquire_home_lock(home + "", 15000) >>> (err) {
+        _ := err
+        << 0
+    }
     $local_items := load_local_opks(home + "")
     if local_items.len > 64 {
         $trimmed := []LocalOpkEntry{}
@@ -153,6 +157,7 @@ pub fn generate_and_publish_prekeys(
         }
     }
     save_local_opks(home + "", &local_items)
+    release_home_lock($&lf)
     << ok_seeds
 }
 

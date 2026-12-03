@@ -1,5 +1,5 @@
 @main
 
-pub const CLI_VERSION = "2.1.0"
+pub const CLI_VERSION = "2.2.0"
 pub const BUILD_COMMIT = "dev"
 pub const BUILD_TARGET = "dev"

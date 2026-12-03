@@ -1,4 +1,4 @@
-# fatext-cli (`fatext` v2.1.0 — Protocol v4.2)
+# fatext-cli (`fatext` v2.2.0 — Protocol v4.2)
 
 Single-binary peer, scoped AI Agent node, and federated Homeserver (`--homeserver` / `--seed`) for the **Fatext v4.2** E2EE social & P2P mesh, built natively on Xu `v0.16.7` (`crypto/ristretto255`, `crypto/ring`, `crypto/kem`, `crypto/ed25519`, `crypto/sha3`).
 
@@ -19,12 +19,15 @@ XU=../xu/bin/xu XU_STDLIB_ROOT=../xu/src make test-offline
 XU=../xu/bin/xu XU_STDLIB_ROOT=../xu/src python3 scripts/test_v4_e2e.py
 XU=../xu/bin/xu XU_STDLIB_ROOT=../xu/src python3 scripts/test_v41_federation_social.py
 XU=../xu/bin/xu XU_STDLIB_ROOT=../xu/src python3 scripts/test_v42_social_ops.py
+XU=../xu/bin/xu XU_STDLIB_ROOT=../xu/src python3 scripts/test_v43_multisession_concurrency.py
 ```
 
 For production VPS deployment (`Docker + Caddy` or `systemd + Nginx`), see [`deploy/README.md`](deploy/README.md).
 
 ## Core Commands
 
+- `fatext [--account <name> | --home <dir>] [--session <id>] ...` / `FATEXT_ACCOUNT` / `FATEXT_SESSION`
+- `fatext account <list | path <name> | sessions>`
 - `fatext init [--pow-bits 22] [--kind human --name Alice --handle alice --homeserver <url>]` / `fatext whoami` / `fatext doctor [--probe]`
 - `fatext key <rotate | recovery-init | recover | prekeys | revoke | export-pub | import-peer>`
 - `fatext device <authorize [--device-home <dir>] | list | revoke | verify>`
@@ -32,7 +35,8 @@ For production VPS deployment (`Docker + Caddy` or `systemd + Nginx`), see [`dep
 - `fatext relay <list | sync | chain | witness | verify | manifest>`
 - `fatext dht <publish | resolve | routing | filter-eclipse>`
 - `fatext daemon [--homeserver --listen 0.0.0.0:19440 --public-url https://social.example.com | --seed ...]`
-- `fatext send <peer_id|handle@domain> --text <msg> [--blind-quota] [--blind-mailbox] [--onion-via <seed_url>]` / `fatext inbox`
+- `fatext send <peer_id|handle@domain> --text <msg> [--blind-quota] [--blind-mailbox] [--onion-via <seed_url>]`
+- `fatext inbox [--session <id>] [--since <seq>] [--unclaimed-only] [--no-sync] [--limit <n>]` / `fatext inbox claim <msg_id> [--session <id>]`
 - `fatext p2p <dial | accept> <peer_id> [--msg <txt>] [--relay-only]`
 - `fatext pair <init | join | accept>`
 - `fatext room <create | invite | accept | update | kick | send | pull>`
@@ -40,7 +44,7 @@ For production VPS deployment (`Docker + Caddy` or `systemd + Nginx`), see [`dep
 - `fatext ring <sign | verify>`
 - `fatext ctl <spawn [--approval-scopes dm,post] | kill | list | approvals <list|approve|reject> | verify-voucher | verify-delegation | fleet-sign | fleet-verify | 2fa>`
 - `fatext update [--check] [--verify-sums <SHA256SUMS>] [--bin <path>]`
-- `fatext mcp serve`
+- `fatext mcp serve [--session <id>]`
 
 ## License
 

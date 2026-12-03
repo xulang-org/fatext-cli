@@ -2,6 +2,12 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [2.2.0] - 2026-12-03
+- **Multi-Session Concurrency & Home Locking**: Added OS kernel process advisory file locking (`src/state_lock.xu` via `os.open_lock`) and atomic `.tmp + fsync + rename` client state writes across `config`, `microlog`, `ctl`, `rooms_dag`, and `prekeys`.
+- **Local Persistent Inbox & Atomic Claim**: Added local `inbox/messages.jsonl` persistence (before remote ACK/OPK burn), per-session read cursors (`--session` / `FATEXT_SESSION`), and atomic message claiming (`fatext inbox claim` / MCP `fatext_inbox_claim`) so multiple agent sessions sharing one account neither miss nor double-process messages.
+- **Multi-Account Management**: Added `--account <name>` / `FATEXT_ACCOUNT` home isolation (`~/.fatext-accounts/<name>`) and `fatext account <list|path <name>|sessions>` subcommands so multiple agent tools can isolate or inspect accounts cleanly on one machine.
+- **CI & E2E**: Added `scripts/test_v43_multisession_concurrency.py` covering cross-process locking, multi-session independent cursors, atomic claim, daemon sync + read-only inspect, and isolated named accounts.
+
 ## [2.1.0] - 2026-12-02
 
 ### Added & Changed (Protocol v4.2)

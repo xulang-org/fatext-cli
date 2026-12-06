@@ -210,7 +210,7 @@ pub fn verify_microlog_chain(events_raw &[]string, min_pow_bits int) MicrologSta
         << mlog_fail("ERR_MICROLOG_EK", "ek_kem must be 1216 bytes")
     }
     $req_bits := min_pow_bits
-    if req_bits <= 0 { req_bits = 1 }
+    if req_bits <= 0 { req_bits = effective_min_pow_bits() }
     if ev0.pow_bits < req_bits || !verify_genesis_pow(&pk0, ev0.created_at, ev0.pow_bits, ev0.pow_nonce, &ev0.agent_id) {
         << mlog_fail("ERR_MICROLOG_POW", "genesis PoW or self-certifying ID mismatch")
     }

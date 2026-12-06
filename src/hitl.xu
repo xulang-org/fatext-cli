@@ -1,0 +1,373 @@
+@main
+
+#crypto/rand
+#crypto/sha3
+#encoding/hex
+#encoding/json
+#flag
+#os
+#strconv
+#strings
+#time
+
+pub struct HitlCheckResult {
+    pub approved bool
+    pub req_id string
+    pub payload_hash string
+    pub payload_len int
+    pub decision string
+}
+
+struct HitlPendingItem {
+    req_id string
+    action string
+    target string
+    payload_hash string
+    payload_len int
+    created_at int
+}
+
+struct HitlApprovalItem {
+    req_id string
+    action string
+    target string
+    payload_hash string
+    approved_at int
+    expires_at int
+    used bool
+}
+
+fn hitl_policy_path(home string) string {
+    << home + "/hitl_policy.json"
+}
+
+fn hitl_pending_path(home string) string {
+    << home + "/hitl_pending.json"
+}
+
+fn hitl_approvals_path(home string) string {
+    << home + "/hitl_approvals.json"
+}
+
+pub fn hitl_payload_hash(action string, target string, payload &string) string {
+    pre := "fatext-v4-hitl-payload\n" + action + "\n" + target + "\n" + (payload + "")
+    << hex.encode_to_string(sha3.sum256_bytes(pre))
+}
+
+// Fail-closed policy loader: missing, unreadable, malformed, or unknown values ALWAYS return "deny".
+pub fn hitl_default_decision(home string) string {
+    raw := os.read(hitl_policy_path(home + "")) >>> (err) {
+        _ := err
+        << "deny"
+    }
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << "deny"
+    }
+    dec := strings.to_lower(&strings.trim_space(&json_str_or(&doc, doc.get(doc.root(), "default_decision"), "deny")))
+    if dec == "allow" {
+        << "allow"
+    }
+    << "deny"
+}
+
+fn hitl_save_policy(home string, dec string) int {
+    _ := ensure_home_dirs(home + "") >>>
+    $clean := "deny"
+    if dec == "allow" { clean = "allow" }
+    body := "{\"default_decision\":" + json.quote(&clean) + ",\"plaintext_upload\":false,\"updated_at\":" + strconv.itoa(time.now_time().unix()) + ",\"v\":4}\n"
+    p := hitl_policy_path(home + "")
+    _ := os.write(p + "", body) >>>
+    chmod_quiet(p + "", 384)
+    << 0
+}
+
+fn hitl_load_pending(home string) []HitlPendingItem {
+    $out := []HitlPendingItem{}
+    raw := read_file_or_empty(hitl_pending_path(home + ""))
+    if raw.len == 0 { << out }
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.has(doc.root(), "items") { << out }
+    arr := doc.get(doc.root(), "items")
+    for i in 0:doc.count(arr) {
+        it := doc.at(arr, i)
+        rid := json_str_or(&doc, doc.get(it, "req_id"), "")
+        act := json_str_or(&doc, doc.get(it, "action"), "")
+        tgt := json_str_or(&doc, doc.get(it, "target"), "")
+        ph := json_str_or(&doc, doc.get(it, "payload_hash"), "")
+        plen := json_int_or(&doc, doc.get(it, "payload_len"), 0)
+        cat := json_int_or(&doc, doc.get(it, "created_at"), 0)
+        if rid.len > 0 && act.len > 0 && ph.len == 64 {
+            out.push(HitlPendingItem{req_id: rid, action: act, target: tgt, payload_hash: ph, payload_len: plen, created_at: cat})
+        }
+    }
+    << out
+}
+
+fn hitl_save_pending(home string, items &[]HitlPendingItem) {
+    _ := ensure_home_dirs(home + "") >>> (err) {
+        _ := err
+        <<
+    }
+    $parts := []string{}
+    for i in 0:items.len {
+        parts.push("{\"action\":" + json.quote(&items[i].action) +
+            ",\"created_at\":" + strconv.itoa(items[i].created_at) +
+            ",\"payload_hash\":" + json.quote(&items[i].payload_hash) +
+            ",\"payload_len\":" + strconv.itoa(items[i].payload_len) +
+            ",\"req_id\":" + json.quote(&items[i].req_id) +
+            ",\"target\":" + json.quote(&items[i].target) + "}")
+    }
+    p := hitl_pending_path(home + "")
+    write_quiet(p + "", "{\"items\":[" + strings.join(parts, ",") + "],\"plaintext_omitted\":true,\"v\":4}\n")
+    chmod_quiet(p + "", 384)
+}
+
+fn hitl_load_approvals(home string) []HitlApprovalItem {
+    $out := []HitlApprovalItem{}
+    raw := read_file_or_empty(hitl_approvals_path(home + ""))
+    if raw.len == 0 { << out }
+    doc := json.parse(&raw)
+    if !doc.ok() || !doc.has(doc.root(), "items") { << out }
+    arr := doc.get(doc.root(), "items")
+    now := time.now_time().unix()
+    for i in 0:doc.count(arr) {
+        it := doc.at(arr, i)
+        rid := json_str_or(&doc, doc.get(it, "req_id"), "")
+        act := json_str_or(&doc, doc.get(it, "action"), "")
+        tgt := json_str_or(&doc, doc.get(it, "target"), "")
+        ph := json_str_or(&doc, doc.get(it, "payload_hash"), "")
+        aat := json_int_or(&doc, doc.get(it, "approved_at"), 0)
+        exp := json_int_or(&doc, doc.get(it, "expires_at"), 0)
+        used := json_bool_or(&doc, doc.get(it, "used"), false)
+        if rid.len > 0 && act.len > 0 && ph.len == 64 && !used && exp >= now {
+            out.push(HitlApprovalItem{req_id: rid, action: act, target: tgt, payload_hash: ph, approved_at: aat, expires_at: exp, used: false})
+        }
+    }
+    << out
+}
+
+fn hitl_save_approvals(home string, items &[]HitlApprovalItem) {
+    _ := ensure_home_dirs(home + "") >>> (err) {
+        _ := err
+        <<
+    }
+    $parts := []string{}
+    for i in 0:items.len {
+        if items[i].used { -> }
+        parts.push("{\"action\":" + json.quote(&items[i].action) +
+            ",\"approved_at\":" + strconv.itoa(items[i].approved_at) +
+            ",\"expires_at\":" + strconv.itoa(items[i].expires_at) +
+            ",\"payload_hash\":" + json.quote(&items[i].payload_hash) +
+            ",\"req_id\":" + json.quote(&items[i].req_id) +
+            ",\"target\":" + json.quote(&items[i].target) +
+            ",\"used\":false}")
+    }
+    p := hitl_approvals_path(home + "")
+    write_quiet(p + "", "{\"items\":[" + strings.join(parts, ",") + "],\"plaintext_omitted\":true,\"v\":4}\n")
+    chmod_quiet(p + "", 384)
+}
+
+// hitl_check_and_consume enforces fail-closed HITL approval without ever storing or transmitting plaintext.
+pub fn hitl_check_and_consume(home string, action string, target string, payload &string) HitlCheckResult {
+    ph := hitl_payload_hash(action + "", target + "", payload)
+    plen := payload.len
+    dec := hitl_default_decision(home + "")
+    if dec == "allow" {
+        << HitlCheckResult{approved: true, req_id: "", payload_hash: ph, payload_len: plen, decision: "allow"}
+    }
+
+    now := time.now_time().unix()
+    $apps := hitl_load_approvals(home + "")
+    for i in 0:apps.len {
+        if !apps[i].used && apps[i].expires_at >= now && apps[i].action == action && apps[i].target == target && apps[i].payload_hash == ph {
+            rid := apps[i].req_id + ""
+            apps[i].used = true
+            hitl_save_approvals(home + "", &apps)
+            << HitlCheckResult{approved: true, req_id: rid, payload_hash: ph, payload_len: plen, decision: "approved"}
+        }
+    }
+
+    // Fail-closed: record hash-only pending request (NEVER store raw plaintext).
+    $pend := hitl_load_pending(home + "")
+    for i in 0:pend.len {
+        if pend[i].action == action && pend[i].target == target && pend[i].payload_hash == ph {
+            << HitlCheckResult{approved: false, req_id: pend[i].req_id + "", payload_hash: ph, payload_len: plen, decision: "deny"}
+        }
+    }
+    rnd := rand.read(8) >>> (err) {
+        _ := err
+        << HitlCheckResult{approved: false, req_id: "hitl_fallback", payload_hash: ph, payload_len: plen, decision: "deny"}
+    }
+    rid := "hitl_" + hex.encode_to_string(rnd)
+    pend.push(HitlPendingItem{
+        req_id: rid + "",
+        action: action + "",
+        target: target + "",
+        payload_hash: ph + "",
+        payload_len: plen,
+        created_at: now
+    })
+    hitl_save_pending(home + "", &pend)
+    << HitlCheckResult{approved: false, req_id: rid, payload_hash: ph, payload_len: plen, decision: "deny"}
+}
+
+pub fn cmd_ctl_hitl(opts &CliOpts, args []string) int {
+    if args.len < 1 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl hitl <status|pending|approve|deny|policy> ...", 0, EXIT_USAGE)
+    }
+    act := args[0] + ""
+    rest := slice_args(&args, 1)
+    home := resolve_home_dir(opts)
+
+    if act == "status" {
+        dec := hitl_default_decision(home + "")
+        pend := hitl_load_pending(home + "")
+        apps := hitl_load_approvals(home + "")
+        println("{\"active_approvals\":" + strconv.itoa(apps.len) +
+            ",\"default_decision\":" + json.quote(&dec) +
+            ",\"fail_closed\":true" +
+            ",\"ok\":true" +
+            ",\"pending_count\":" + strconv.itoa(pend.len) +
+            ",\"plaintext_upload\":false}")
+        << EXIT_OK
+    }
+
+    if act == "pending" {
+        pend := hitl_load_pending(home + "")
+        $items := []string{}
+        for i in 0:pend.len {
+            items.push("{\"action\":" + json.quote(&pend[i].action) +
+                ",\"created_at\":" + strconv.itoa(pend[i].created_at) +
+                ",\"payload_hash\":" + json.quote(&pend[i].payload_hash) +
+                ",\"payload_len\":" + strconv.itoa(pend[i].payload_len) +
+                ",\"req_id\":" + json.quote(&pend[i].req_id) +
+                ",\"target\":" + json.quote(&pend[i].target) + "}")
+        }
+        println("{\"items\":[" + strings.join(items, ",") + "],\"ok\":true,\"plaintext_omitted\":true}")
+        << EXIT_OK
+    }
+
+    if act == "approve" {
+        $fs := flag.new_set("ctl hitl approve")
+        fs.define_int("ttl", 300, "Approval validity window in seconds")
+        fs.define_string("totp", "", "6-digit controller TOTP code (required when 2FA is enabled)")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext ctl hitl approve <req_id> [--ttl 300] [--totp <6digits>]")
+        ttl_fl := fs.get_int("ttl")
+        totp_fl := strings.trim_space(&fs.get_string("totp"))
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK || fs.narg() < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl hitl approve <req_id> [--ttl 300] [--totp <6digits>]", 0, EXIT_USAGE)
+        }
+        rid := fs.arg(0)
+        if totp_exists(home + "") {
+            tcfg := load_totp_config(home + "") >>> (err) {
+                << emit_err(opts, "ERR_HITL_AUTH", 403, "failed loading controller 2FA: " + err.msg(), 0, EXIT_AUTH)
+            }
+            if !totp_verify(tcfg.secret_b32 + "", totp_fl + "", time.now_time().unix(), 1) {
+                << emit_err(opts, "ERR_HITL_TOTP_REQUIRED", 403, "valid controller --totp code required to approve HITL request", 0, EXIT_AUTH)
+            }
+        }
+        pend := hitl_load_pending(home + "")
+        $found := -1
+        for i in 0:pend.len {
+            if pend[i].req_id == rid {
+                found = i
+                <-
+            }
+        }
+        if found < 0 {
+            << emit_err(opts, "ERR_NOT_FOUND", 404, "pending HITL request not found: " + rid, 0, EXIT_NOT_FOUND)
+        }
+        $ttl := ttl_fl
+        if ttl <= 0 { ttl = 300 }
+        if ttl > 3600 { ttl = 3600 }
+        now := time.now_time().unix()
+        exp := now + ttl
+        $apps := hitl_load_approvals(home + "")
+        apps.push(HitlApprovalItem{
+            req_id: pend[found].req_id + "",
+            action: pend[found].action + "",
+            target: pend[found].target + "",
+            payload_hash: pend[found].payload_hash + "",
+            approved_at: now,
+            expires_at: exp,
+            used: false
+        })
+        hitl_save_approvals(home + "", &apps)
+        $rem := []HitlPendingItem{}
+        for i in 0:pend.len {
+            if i != found {
+                rem.push(HitlPendingItem{
+                    req_id: pend[i].req_id + "",
+                    action: pend[i].action + "",
+                    target: pend[i].target + "",
+                    payload_hash: pend[i].payload_hash + "",
+                    payload_len: pend[i].payload_len,
+                    created_at: pend[i].created_at
+                })
+            }
+        }
+        hitl_save_pending(home + "", &rem)
+        println("{\"action\":" + json.quote(&pend[found].action) +
+            ",\"approved\":true" +
+            ",\"expires_at\":" + strconv.itoa(exp) +
+            ",\"ok\":true" +
+            ",\"payload_hash\":" + json.quote(&pend[found].payload_hash) +
+            ",\"req_id\":" + json.quote(&rid) +
+            ",\"target\":" + json.quote(&pend[found].target) + "}")
+        << EXIT_OK
+    }
+
+    if act == "deny" {
+        if rest.len < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl hitl deny <req_id>", 0, EXIT_USAGE)
+        }
+        rid := rest[0] + ""
+        pend := hitl_load_pending(home + "")
+        $rem := []HitlPendingItem{}
+        $removed := false
+        for i in 0:pend.len {
+            if pend[i].req_id == rid {
+                removed = true
+            } else {
+                rem.push(HitlPendingItem{
+                    req_id: pend[i].req_id + "",
+                    action: pend[i].action + "",
+                    target: pend[i].target + "",
+                    payload_hash: pend[i].payload_hash + "",
+                    payload_len: pend[i].payload_len,
+                    created_at: pend[i].created_at
+                })
+            }
+        }
+        if !removed {
+            << emit_err(opts, "ERR_NOT_FOUND", 404, "pending HITL request not found: " + rid, 0, EXIT_NOT_FOUND)
+        }
+        hitl_save_pending(home + "", &rem)
+        println("{\"denied\":true,\"ok\":true,\"req_id\":" + json.quote(&rid) + "}")
+        << EXIT_OK
+    }
+
+    if act == "policy" {
+        $fs := flag.new_set("ctl hitl policy")
+        fs.define_string("default", "", "Set default HITL decision (deny|allow)")
+        rc := parse_flags(opts, $&fs, rest, false, "usage: fatext ctl hitl policy [--default deny|allow]")
+        def_fl := strings.to_lower(&strings.trim_space(&fs.get_string("default")))
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+        if def_fl.len > 0 {
+            if def_fl != "deny" && def_fl != "allow" {
+                << emit_err(opts, "ERR_USAGE", 0, "--default must be 'deny' or 'allow' (fail-closed)", 0, EXIT_USAGE)
+            }
+            _ := hitl_save_policy(home + "", def_fl + "") >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+            }
+        }
+        cur := hitl_default_decision(home + "")
+        println("{\"default_decision\":" + json.quote(&cur) + ",\"fail_closed\":true,\"ok\":true,\"plaintext_upload\":false}")
+        << EXIT_OK
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl hitl <status|pending|approve|deny|policy>", 0, EXIT_USAGE)
+}

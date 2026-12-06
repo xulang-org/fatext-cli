@@ -14,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "build", "fatext")
 FATEXT_STATIC_WWW = os.path.abspath(os.path.join(ROOT, "..", "fatext", "www"))
 HTTP_PREF = "http" + ":" + "//"
+os.environ.setdefault("FATEXT_MIN_POW_BITS", "10")
 
 
 def run_cli(args, home=None, seeds=None, stdin_data=None, timeout=20):
@@ -179,8 +180,24 @@ def main():
         print("[N2] Testing static transparency chain, C2SP 2-of-3 witness quorum, anti-rollback & split-view equivocation...")
         sys.path.insert(0, os.path.abspath(os.path.join(ROOT, "..", "fatext", "scripts")))
         import base64 as _b64
-        from v4_crypto_ref import DEFAULT_OFFICIAL_ED25519_SEED, ed25519_sign
-        from verify_relay_registry import build_witness_cosigs, compute_registry_link_hash, sign_registry_entry_hash
+        from v4_crypto_ref import DEFAULT_OFFICIAL_ED25519_SEED, DEFAULT_WITNESS_SEEDS, ed25519_sign
+        from verify_relay_registry import build_witness_cosigs as _raw_build_wcos, compute_registry_link_hash, sign_registry_entry_hash
+        _kdir = os.path.abspath(os.path.join(ROOT, "..", ".fatext-keys"))
+        _skip_local_keys = os.environ.get("FATEXT_TEST_NO_LOCAL_KEYS", "").strip() == "1"
+        has_signing_keys = (
+            (not _skip_local_keys)
+            and os.path.isfile(os.path.join(_kdir, "official_ed25519.seed"))
+            and all(os.path.isfile(os.path.join(_kdir, f"witness-{i}.seed")) for i in (1, 2, 3))
+        )
+        if has_signing_keys:
+            OFFICIAL_SEED = bytes.fromhex(open(os.path.join(_kdir, "official_ed25519.seed")).read().strip())
+            WITNESS_SEEDS = {f"witness-{i}": bytes.fromhex(open(os.path.join(_kdir, f"witness-{i}.seed")).read().strip()) for i in (1, 2, 3)}
+        else:
+            OFFICIAL_SEED = DEFAULT_OFFICIAL_ED25519_SEED
+            WITNESS_SEEDS = DEFAULT_WITNESS_SEEDS
+        def build_witness_cosigs(ep, rh):
+            return _raw_build_wcos(ep, rh, witness_seeds=WITNESS_SEEDS)
+        DEFAULT_OFFICIAL_ED25519_SEED = OFFICIAL_SEED
 
         reg_src = os.path.join(FATEXT_STATIC_WWW, ".well-known", "relays.json")
         chain_src = os.path.join(FATEXT_STATIC_WWW, ".well-known", "relays-chain.json")
@@ -190,9 +207,6 @@ def main():
         chain_info = must_ok(["relay", "chain"], home=h_alice)
         assert chain_info["chain_entries"] == 12 and chain_info["registry_hash"] == sync_ok["registry_hash"]
 
-        # 2a. Valid forward chain advance (epoch 12 -> 13) with unbroken prev_registry_hash + 2-of-3 witness cosigs
-        ep13_dir = os.path.join(tmp, "ep13_ok")
-        os.makedirs(ep13_dir, exist_ok=True)
         base_reg_obj = json.loads(open(reg_src).read())
         base_chain_obj = json.loads(open(chain_src).read())
         ep12_hash = base_reg_obj["registry_hash"]
@@ -202,6 +216,8 @@ def main():
         ep13_esig = sign_registry_entry_hash(DEFAULT_OFFICIAL_ED25519_SEED, ep13_hash)
         ep13_wcos = build_witness_cosigs(13, ep13_hash)
 
+        ep13_dir = os.path.join(tmp, "ep13_ok")
+        os.makedirs(ep13_dir, exist_ok=True)
         reg13 = dict(base_reg_obj)
         reg13["registry_epoch"] = 13
         reg13["prev_registry_hash"] = ep12_hash
@@ -234,33 +250,42 @@ def main():
         open(os.path.join(ep13_dir, "relays-chain.json.sig"), "w").write(
             _b64.b64encode(ed25519_sign(DEFAULT_OFFICIAL_ED25519_SEED, b"fatext-v4-relays-chain\n" + chain13_bytes)).decode() + "\n"
         )
-        h_fwd = os.path.join(tmp, "peer_fwd")
-        must_ok(["--offline", "init", "--pow-bits", "10"], home=h_fwd)
-        sync13 = must_ok(["relay", "sync", "--url", os.path.join(ep13_dir, "relays.json")], home=h_fwd)
-        assert sync13["epoch"] == 13 and sync13["prev_registry_hash"] == ep12_hash
-        # Rollback from epoch 13 -> 12 must fail with EXIT_CRYPTO=8
-        rb_res = run_cli(["relay", "sync", "--url", reg_src], home=h_fwd)
-        assert rb_res.returncode == 8, f"Expected EXIT_CRYPTO=8 on rollback 13->12, got {rb_res.returncode}"
 
-        # 2b. Broken prev_registry_hash on epoch 13 (even with valid cold-key sig + witness cosigs!) -> EXIT_CRYPTO=8
-        brk_dir = os.path.join(tmp, "ep13_broken_prev")
-        os.makedirs(brk_dir, exist_ok=True)
-        bad_prev = "e" * 64
-        brk_hash = compute_registry_link_hash(13, bad_prev, base_reg_obj["state_hash"], "bad-prev", ep13_gen)
-        brk_esig = sign_registry_entry_hash(DEFAULT_OFFICIAL_ED25519_SEED, brk_hash)
-        brk_reg = dict(reg13)
-        brk_reg["prev_registry_hash"] = bad_prev
-        brk_reg["op_summary"] = "bad-prev"
-        brk_reg["registry_hash"] = brk_hash
-        brk_reg["entry_sig"] = brk_esig
-        brk_reg["witness_cosigs"] = build_witness_cosigs(13, brk_hash)
-        brk_bytes = (json.dumps(brk_reg, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        open(os.path.join(brk_dir, "relays.json"), "wb").write(brk_bytes)
-        open(os.path.join(brk_dir, "relays.json.sig"), "w").write(
-            _b64.b64encode(ed25519_sign(DEFAULT_OFFICIAL_ED25519_SEED, b"fatext-v4-relays-registry\n" + brk_bytes)).decode() + "\n"
-        )
-        brk_res = run_cli(["relay", "sync", "--url", os.path.join(brk_dir, "relays.json")], home=h_alice)
-        assert brk_res.returncode == 8, f"Expected EXIT_CRYPTO=8 on broken prev_registry_hash, got {brk_res.returncode}"
+        if has_signing_keys:
+            # 2a. Valid forward chain advance (epoch 12 -> 13) with unbroken prev_registry_hash + 2-of-3 witness cosigs
+            h_fwd = os.path.join(tmp, "peer_fwd")
+            must_ok(["--offline", "init", "--pow-bits", "10"], home=h_fwd)
+            sync13 = must_ok(["relay", "sync", "--url", os.path.join(ep13_dir, "relays.json")], home=h_fwd)
+            assert sync13["epoch"] == 13 and sync13["prev_registry_hash"] == ep12_hash
+            # Rollback from epoch 13 -> 12 must fail with EXIT_CRYPTO=8
+            rb_res = run_cli(["relay", "sync", "--url", reg_src], home=h_fwd)
+            assert rb_res.returncode == 8, f"Expected EXIT_CRYPTO=8 on rollback 13->12, got {rb_res.returncode}"
+
+            # 2b. Broken prev_registry_hash on epoch 13 (even with valid cold-key sig + witness cosigs!) -> EXIT_CRYPTO=8
+            brk_dir = os.path.join(tmp, "ep13_broken_prev")
+            os.makedirs(brk_dir, exist_ok=True)
+            bad_prev = "e" * 64
+            brk_hash = compute_registry_link_hash(13, bad_prev, base_reg_obj["state_hash"], "bad-prev", ep13_gen)
+            brk_esig = sign_registry_entry_hash(DEFAULT_OFFICIAL_ED25519_SEED, brk_hash)
+            brk_reg = dict(reg13)
+            brk_reg["prev_registry_hash"] = bad_prev
+            brk_reg["op_summary"] = "bad-prev"
+            brk_reg["registry_hash"] = brk_hash
+            brk_reg["entry_sig"] = brk_esig
+            brk_reg["witness_cosigs"] = build_witness_cosigs(13, brk_hash)
+            brk_bytes = (json.dumps(brk_reg, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            open(os.path.join(brk_dir, "relays.json"), "wb").write(brk_bytes)
+            open(os.path.join(brk_dir, "relays.json.sig"), "w").write(
+                _b64.b64encode(ed25519_sign(DEFAULT_OFFICIAL_ED25519_SEED, b"fatext-v4-relays-registry\n" + brk_bytes)).decode() + "\n"
+            )
+            brk_res = run_cli(["relay", "sync", "--url", os.path.join(brk_dir, "relays.json")], home=h_alice)
+            assert brk_res.returncode == 8, f"Expected EXIT_CRYPTO=8 on broken prev_registry_hash, got {brk_res.returncode}"
+        else:
+            print("  -> [N2] Keyless CI mode: verifying dev-key-signed epoch 13 is rejected with EXIT_CRYPTO=8 (skipping production-key synthetic epoch 13 subtests 2a/2b/2d/2e/2f)")
+            h_dev_rej = os.path.join(tmp, "peer_dev_rej")
+            must_ok(["--offline", "init", "--pow-bits", "10"], home=h_dev_rej)
+            dev_rej = run_cli(["relay", "sync", "--url", os.path.join(ep13_dir, "relays.json")], home=h_dev_rej)
+            assert dev_rej.returncode == 8, f"Expected EXIT_CRYPTO=8 on dev-key-signed epoch 13, got {dev_rej.returncode}: {dev_rej.stdout}"
 
         # 2c. Tampered relays.json signature must fail with EXIT_CRYPTO=8
         bad_reg = os.path.join(tmp, "bad_relays.json")
@@ -272,52 +297,53 @@ def main():
         tamper_res = run_cli(["relay", "sync", "--url", bad_reg], home=h_alice)
         assert tamper_res.returncode == 8, f"Expected EXIT_CRYPTO=8 on tampered registry, got {tamper_res.returncode}"
 
-        # 2d. Under-quorum C2SP witness cosignatures (< 2 valid independent witnesses) rejected offline with EXIT_CRYPTO=8!
-        uq_dir = os.path.join(tmp, "ep13_under_quorum")
-        os.makedirs(uq_dir, exist_ok=True)
-        uq_reg = dict(reg13)
-        uq_reg["witness_cosigs"] = ep13_wcos[:1]
-        uq_bytes = (json.dumps(uq_reg, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        open(os.path.join(uq_dir, "relays.json"), "wb").write(uq_bytes)
-        open(os.path.join(uq_dir, "relays.json.sig"), "w").write(
-            _b64.b64encode(ed25519_sign(DEFAULT_OFFICIAL_ED25519_SEED, b"fatext-v4-relays-registry\n" + uq_bytes)).decode() + "\n"
-        )
-        uq_res = run_cli(["relay", "sync", "--url", os.path.join(uq_dir, "relays.json")], home=h_alice)
-        assert uq_res.returncode == 8, f"Expected EXIT_CRYPTO=8 on <2 witness quorum, got {uq_res.returncode}: {uq_res.stdout}"
+        if has_signing_keys:
+            # 2d. Under-quorum C2SP witness cosignatures (< 2 valid independent witnesses) rejected offline with EXIT_CRYPTO=8!
+            uq_dir = os.path.join(tmp, "ep13_under_quorum")
+            os.makedirs(uq_dir, exist_ok=True)
+            uq_reg = dict(reg13)
+            uq_reg["witness_cosigs"] = ep13_wcos[:1]
+            uq_bytes = (json.dumps(uq_reg, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            open(os.path.join(uq_dir, "relays.json"), "wb").write(uq_bytes)
+            open(os.path.join(uq_dir, "relays.json.sig"), "w").write(
+                _b64.b64encode(ed25519_sign(DEFAULT_OFFICIAL_ED25519_SEED, b"fatext-v4-relays-registry\n" + uq_bytes)).decode() + "\n"
+            )
+            uq_res = run_cli(["relay", "sync", "--url", os.path.join(uq_dir, "relays.json")], home=h_alice)
+            assert uq_res.returncode == 8, f"Expected EXIT_CRYPTO=8 on <2 witness quorum, got {uq_res.returncode}: {uq_res.stdout}"
 
-        # 2e. Split-View Equivocation (cold-key + witnesses sign conflicting epoch=12 registry_hash!) -> EXIT_EQUIVOCATION=9!
-        split_dir = os.path.join(tmp, "ep12_split_view")
-        os.makedirs(split_dir, exist_ok=True)
-        split_hash = compute_registry_link_hash(
-            12, base_reg_obj["prev_registry_hash"], base_reg_obj["state_hash"], "split-view-eclipse-target", base_reg_obj["generated_at"]
-        )
-        split_esig = sign_registry_entry_hash(DEFAULT_OFFICIAL_ED25519_SEED, split_hash)
-        split_reg = dict(base_reg_obj)
-        split_reg["op_summary"] = "split-view-eclipse-target"
-        split_reg["registry_hash"] = split_hash
-        split_reg["entry_sig"] = split_esig
-        split_reg["witness_cosigs"] = build_witness_cosigs(12, split_hash)
-        split_bytes = (json.dumps(split_reg, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        open(os.path.join(split_dir, "relays.json"), "wb").write(split_bytes)
-        open(os.path.join(split_dir, "relays.json.sig"), "w").write(
-            _b64.b64encode(ed25519_sign(DEFAULT_OFFICIAL_ED25519_SEED, b"fatext-v4-relays-registry\n" + split_bytes)).decode() + "\n"
-        )
-        h_victim = os.path.join(tmp, "peer_split_victim")
-        must_ok(["--offline", "init", "--pow-bits", "10"], home=h_victim)
-        eq_sync = run_cli(["relay", "sync", "--url", os.path.join(split_dir, "relays.json")], home=h_victim)
-        assert eq_sync.returncode == 9, f"Expected EXIT_EQUIVOCATION=9 on split-view relays.json, got {eq_sync.returncode}: {eq_sync.stdout}"
-        assert os.path.exists(os.path.join(h_victim, "relays.equivocation.json"))
-        eq_frozen = run_cli(["relay", "sync", "--url", reg_src], home=h_victim)
-        assert eq_frozen.returncode == 9
-        doc_frozen = run_cli(["--offline", "doctor"], home=h_victim)
-        assert doc_frozen.returncode == 1
+            # 2e. Split-View Equivocation (cold-key + witnesses sign conflicting epoch=12 registry_hash!) -> EXIT_EQUIVOCATION=9!
+            split_dir = os.path.join(tmp, "ep12_split_view")
+            os.makedirs(split_dir, exist_ok=True)
+            split_hash = compute_registry_link_hash(
+                12, base_reg_obj["prev_registry_hash"], base_reg_obj["state_hash"], "split-view-eclipse-target", base_reg_obj["generated_at"]
+            )
+            split_esig = sign_registry_entry_hash(DEFAULT_OFFICIAL_ED25519_SEED, split_hash)
+            split_reg = dict(base_reg_obj)
+            split_reg["op_summary"] = "split-view-eclipse-target"
+            split_reg["registry_hash"] = split_hash
+            split_reg["entry_sig"] = split_esig
+            split_reg["witness_cosigs"] = build_witness_cosigs(12, split_hash)
+            split_bytes = (json.dumps(split_reg, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            open(os.path.join(split_dir, "relays.json"), "wb").write(split_bytes)
+            open(os.path.join(split_dir, "relays.json.sig"), "w").write(
+                _b64.b64encode(ed25519_sign(DEFAULT_OFFICIAL_ED25519_SEED, b"fatext-v4-relays-registry\n" + split_bytes)).decode() + "\n"
+            )
+            h_victim = os.path.join(tmp, "peer_split_victim")
+            must_ok(["--offline", "init", "--pow-bits", "10"], home=h_victim)
+            eq_sync = run_cli(["relay", "sync", "--url", os.path.join(split_dir, "relays.json")], home=h_victim)
+            assert eq_sync.returncode == 9, f"Expected EXIT_EQUIVOCATION=9 on split-view relays.json, got {eq_sync.returncode}: {eq_sync.stdout}"
+            assert os.path.exists(os.path.join(h_victim, "relays.equivocation.json"))
+            eq_frozen = run_cli(["relay", "sync", "--url", reg_src], home=h_victim)
+            assert eq_frozen.returncode == 9
+            doc_frozen = run_cli(["--offline", "doctor"], home=h_victim)
+            assert doc_frozen.returncode == 1
 
-        # 2f. Gossip witness cross-check (`fatext relay witness`) catches split-view head with EXIT_EQUIVOCATION=9
-        h_wit = os.path.join(tmp, "peer_witness")
-        must_ok(["--offline", "init", "--pow-bits", "10"], home=h_wit)
-        must_ok(["relay", "witness", "--epoch", "12", "--hash", ep12_hash, "--sig", base_reg_obj["entry_sig"]], home=h_wit)
-        wit_eq = run_cli(["relay", "witness", "--epoch", "12", "--hash", split_hash, "--sig", split_esig], home=h_wit)
-        assert wit_eq.returncode == 9, f"Expected EXIT_EQUIVOCATION=9 on conflicting gossip witness, got {wit_eq.returncode}"
+            # 2f. Gossip witness cross-check (`fatext relay witness`) catches split-view head with EXIT_EQUIVOCATION=9
+            h_wit = os.path.join(tmp, "peer_witness")
+            must_ok(["--offline", "init", "--pow-bits", "10"], home=h_wit)
+            must_ok(["relay", "witness", "--epoch", "12", "--hash", ep12_hash, "--sig", base_reg_obj["entry_sig"]], home=h_wit)
+            wit_eq = run_cli(["relay", "witness", "--epoch", "12", "--hash", split_hash, "--sig", split_esig], home=h_wit)
+            assert wit_eq.returncode == 9, f"Expected EXIT_EQUIVOCATION=9 on conflicting gossip witness, got {wit_eq.returncode}"
 
         # 2g. S/Kademlia /24 IPv4 & /48 IPv6 subnet-diversity Eclipse filter
         eclipse_urls = ",".join([
@@ -474,29 +500,30 @@ def main():
         imp_relay = run_cli(["relay", "verify", "--url", u1, "--pk", bob["pk_id"]], home=h_alice)
         assert imp_relay.returncode == 8, f"Expected EXIT_CRYPTO=8 on impostor relay pk, got {imp_relay.returncode}"
 
-        ep13_b_hash = compute_registry_link_hash(13, ep12_hash, base_reg_obj["state_hash"], "admit:epoch13-split-view-B", ep13_gen)
-        ep13_b_esig = sign_registry_entry_hash(DEFAULT_OFFICIAL_ED25519_SEED, ep13_b_hash)
-        h_s_split = os.path.join(tmp, "seed_split_ep13")
-        must_ok(["--offline", "init", "--pow-bits", "10"], home=h_s_split)
-        with open(os.path.join(h_s_split, "relays_head.json"), "w") as f:
-            json.dump({
-                "v": 4,
-                "epoch": 13,
-                "prev_registry_hash": ep12_hash,
-                "registry_hash": ep13_b_hash,
-                "entry_sig": ep13_b_esig,
-            }, f)
-        p_sp, u_sp = start_seed(h_s_split, 19544, quota=10, window=600)
-        procs.append(p_sp)
-        h_probe_peer = os.path.join(tmp, "peer_live_probe")
-        must_ok(["--offline", "init", "--pow-bits", "10"], home=h_probe_peer)
-        must_ok(["relay", "sync", "--url", os.path.join(ep13_dir, "relays.json")], home=h_probe_peer)
-        live_eq = run_cli(["relay", "verify", "--url", u_sp], home=h_probe_peer)
-        assert live_eq.returncode == 9, f"Expected EXIT_EQUIVOCATION=9 on live split-view seed gossip, got {live_eq.returncode}: {live_eq.stdout}"
-        assert os.path.exists(os.path.join(h_probe_peer, "relays.equivocation.json"))
-        p_sp.terminate()
-        p_sp.wait(timeout=3)
-        procs.remove(p_sp)
+        if has_signing_keys:
+            ep13_b_hash = compute_registry_link_hash(13, ep12_hash, base_reg_obj["state_hash"], "admit:epoch13-split-view-B", ep13_gen)
+            ep13_b_esig = sign_registry_entry_hash(DEFAULT_OFFICIAL_ED25519_SEED, ep13_b_hash)
+            h_s_split = os.path.join(tmp, "seed_split_ep13")
+            must_ok(["--offline", "init", "--pow-bits", "10"], home=h_s_split)
+            with open(os.path.join(h_s_split, "relays_head.json"), "w") as f:
+                json.dump({
+                    "v": 4,
+                    "epoch": 13,
+                    "prev_registry_hash": ep12_hash,
+                    "registry_hash": ep13_b_hash,
+                    "entry_sig": ep13_b_esig,
+                }, f)
+            p_sp, u_sp = start_seed(h_s_split, 19544, quota=10, window=600)
+            procs.append(p_sp)
+            h_probe_peer = os.path.join(tmp, "peer_live_probe")
+            must_ok(["--offline", "init", "--pow-bits", "10"], home=h_probe_peer)
+            must_ok(["relay", "sync", "--url", os.path.join(ep13_dir, "relays.json")], home=h_probe_peer)
+            live_eq = run_cli(["relay", "verify", "--url", u_sp], home=h_probe_peer)
+            assert live_eq.returncode == 9, f"Expected EXIT_EQUIVOCATION=9 on live split-view seed gossip, got {live_eq.returncode}: {live_eq.stdout}"
+            assert os.path.exists(os.path.join(h_probe_peer, "relays.equivocation.json"))
+            p_sp.terminate()
+            p_sp.wait(timeout=3)
+            procs.remove(p_sp)
 
         print("  -> N2 PASS (C2SP 2-of-3 witness quorum, tamper/rollback rc=8, live split-view gossip rc=9, /24+/48 Eclipse guard)")
 
@@ -651,12 +678,14 @@ def main():
         assert q_next["ok"] is True
         _ = must_ok(["inbox"], home=h_bob, seeds=[u1])
 
-        # PQ-TreeKEM Room + concurrent same-epoch BFT-CRDT tie-breaking + SAG/bLSAG anonymity + Kick eviction
+        # PQ-TreeKEM Room + signed invites + join-time rekey + SAG/bLSAG anonymity + Kick eviction
         rm = must_ok(["room", "create"], home=h_alice, seeds=[u2])
         assert rm["epoch"] == 1
         rid = rm["room_id"]
-        must_ok(["room", "invite", rid, bob["agent_id"]], home=h_alice, seeds=[u2])
-        must_ok(["room", "invite", rid, carol["agent_id"]], home=h_alice, seeds=[u2])
+        inv_b = must_ok(["room", "invite", rid, bob["agent_id"]], home=h_alice, seeds=[u2])
+        assert inv_b["rekeyed"] is True and inv_b["epoch"] == 2
+        inv_c = must_ok(["room", "invite", rid, carol["agent_id"]], home=h_alice, seeds=[u2])
+        assert inv_c["rekeyed"] is True and inv_c["epoch"] == 3
         must_ok(["room", "invite", rid, bob["agent_id"]], home=h_alice, seeds=[u2])
         must_ok(["room", "accept"], home=h_bob, seeds=[u2])
         must_ok(["room", "accept"], home=h_carol, seeds=[u2])
@@ -665,28 +694,28 @@ def main():
         pulled = must_ok(["room", "pull", rid], home=h_alice, seeds=[u2])
         assert any(m["text"] == "untraceable-room-msg" for m in pulled["messages"])
 
-        # PQ-TreeKEM self-healing `room update` (epoch 1 -> 2)
+        # PQ-TreeKEM self-healing `room update` (epoch 3 -> 4)
         up1 = must_ok(["room", "update", rid], home=h_alice, seeds=[u2])
-        assert up1["proto"] == "PQ-TreeKEM-v4" and up1["epoch"] == 2
-        assert must_ok(["room", "pull", rid], home=h_bob, seeds=[u2])["epoch"] == 2
-        assert must_ok(["room", "pull", rid], home=h_carol, seeds=[u2])["epoch"] == 2
+        assert up1["proto"] == "PQ-TreeKEM-v4" and up1["epoch"] == 4
+        assert must_ok(["room", "pull", rid], home=h_bob, seeds=[u2])["epoch"] == 4
+        assert must_ok(["room", "pull", rid], home=h_carol, seeds=[u2])["epoch"] == 4
 
         # Non-admin Bob cannot kick Carol!
         bob_kick = run_cli(["room", "kick", rid, carol["agent_id"]], home=h_bob, seeds=[u2])
         assert bob_kick.returncode != 0 and "ERR_NOT_ROOM_ADMIN" in bob_kick.stdout
 
-        # Single-Host-Server Serialized PQ-TreeKEM: Alice commits epoch 3 -> Bob's concurrent stale epoch 3 is rejected!
+        # Single-Host-Server Serialized PQ-TreeKEM: Alice commits epoch 5 -> Bob's concurrent stale epoch 5 is rejected!
         up_a = must_ok(["room", "update", rid], home=h_alice, seeds=[u2])
-        assert up_a["epoch"] == 3
+        assert up_a["epoch"] == 5
         up_b_stale = run_cli(["room", "update", rid], home=h_bob, seeds=[u2])
         assert up_b_stale.returncode != 0 and "ERR_EPOCH_CONFLICT" in up_b_stale.stdout
 
-        # Bob pulls epoch 3, then advances to epoch 4 cleanly -> all members converge!
-        assert must_ok(["room", "pull", rid], home=h_bob, seeds=[u2])["epoch"] == 3
+        # Bob pulls epoch 5, then advances to epoch 6 cleanly -> all members converge!
+        assert must_ok(["room", "pull", rid], home=h_bob, seeds=[u2])["epoch"] == 5
         up_b = must_ok(["room", "update", rid], home=h_bob, seeds=[u2])
-        assert up_b["epoch"] == 4
-        assert must_ok(["room", "pull", rid], home=h_alice, seeds=[u2])["epoch"] == 4
-        assert must_ok(["room", "pull", rid], home=h_carol, seeds=[u2])["epoch"] == 4
+        assert up_b["epoch"] == 6
+        assert must_ok(["room", "pull", rid], home=h_alice, seeds=[u2])["epoch"] == 6
+        assert must_ok(["room", "pull", rid], home=h_carol, seeds=[u2])["epoch"] == 6
         rs_a = json.loads(open(os.path.join(h_alice, "rooms", f"{rid}.json")).read())
         rs_b = json.loads(open(os.path.join(h_bob, "rooms", f"{rid}.json")).read())
         rs_c = json.loads(open(os.path.join(h_carol, "rooms", f"{rid}.json")).read())
@@ -697,15 +726,15 @@ def main():
         pulled_e4 = must_ok(["room", "pull", rid], home=h_alice, seeds=[u2])
         assert any(m["text"] == "converged-epoch4-msg" for m in pulled_e4["messages"])
 
-        # Admin Alice kicks Carol -> epoch rotates 4 -> 5; Carol's stale epoch send is rejected!
+        # Admin Alice kicks Carol -> epoch rotates 6 -> 7; Carol's stale epoch send is rejected!
         rk = must_ok(["room", "kick", rid, carol["agent_id"]], home=h_alice, seeds=[u2])
-        assert rk["epoch"] == 5 and rk["proto"] == "PQ-TreeKEM-v4"
+        assert rk["epoch"] == 7 and rk["proto"] == "PQ-TreeKEM-v4"
         carol_stale = run_cli(["room", "send", rid, "--anon", "sag", "--text", "kicked-attempt"], home=h_carol, seeds=[u2])
         assert carol_stale.returncode != 0, "Expected kicked member stale-epoch room send to fail"
         _ = must_ok(["room", "pull", rid], home=h_bob, seeds=[u2])
         must_ok(["room", "send", rid, "--anon", "ring", "--slot", "1", "--text", "post-kick-msg"], home=h_bob, seeds=[u2])
         pulled2 = must_ok(["room", "pull", rid], home=h_alice, seeds=[u2])
-        assert pulled2["epoch"] == 5 and any(m["text"] == "post-kick-msg" for m in pulled2["messages"])
+        assert pulled2["epoch"] == 7 and any(m["text"] == "post-kick-msg" for m in pulled2["messages"])
 
         # Secret guard check + Anonymous Topic Post + Scoped bLSAG 1-vote-per-key-image
         leak_try = run_cli(["post", "sec", "--text", "leak sk-proj-1234567890abcdefghijklmnop"], home=h_alice, seeds=[u2])

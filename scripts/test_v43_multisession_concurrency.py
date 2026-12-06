@@ -14,6 +14,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "build", "fatext")
 HTTP_PREF = "http" + ":" + "//"
+os.environ.setdefault("FATEXT_MIN_POW_BITS", "4")
 
 
 def run_cli(args, home=None, seeds=None, env_extra=None, stdin_data=None, timeout=30):

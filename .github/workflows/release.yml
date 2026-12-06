@@ -128,19 +128,42 @@ jobs:
           merge-multiple: true
           path: release-assets
 
-      - name: Generate SHA256SUMS and optional RSA-PSS signature
+      - name: Generate SHA256SUMS and v4 Ed25519 signature (fail-closed on tag push)
         env:
-          SIGN_KEY: ${{ secrets.FATEXT_RELEASE_SIGNING_KEY }}
+          SEED_HEX: ${{ secrets.FATEXT_OFFICIAL_KEY_SEED_HEX }}
         run: |
           cd release-assets
           cp ../scripts/install.sh ./install.sh
           sha256sum fatext-* install.sh | sort -k2 > SHA256SUMS
-          if [ -n "$SIGN_KEY" ]; then
-            printf '%s\n' "$SIGN_KEY" > /tmp/sign.pem
-            chmod 600 /tmp/sign.pem
-            openssl dgst -sha256 -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32 -sigopt rsa_mgf1_md:sha256 -sign /tmp/sign.pem -out /tmp/sums.sig SHA256SUMS
-            openssl base64 -A -in /tmp/sums.sig -out SHA256SUMS.sig
-            rm -f /tmp/sign.pem /tmp/sums.sig
+          if [ -z "$SEED_HEX" ]; then
+            if [ "${{ github.event_name }}" = "push" ]; then
+              echo "ERROR: FATEXT_OFFICIAL_KEY_SEED_HEX secret is required for tagged release signing" >&2
+              exit 1
+            fi
+            echo "Skipping Ed25519 signing on unsigned workflow_dispatch" >&2
+          else
+            python3 - <<'PY'
+          import base64, os, subprocess, tempfile
+          from pathlib import Path
+          seed = bytes.fromhex(os.environ["SEED_HEX"].strip())
+          assert len(seed) == 32, "FATEXT_OFFICIAL_KEY_SEED_HEX must be 32 bytes"
+          # PKCS#8 Ed25519 private key DER prefix: 302e020100300506032b657004220420
+          pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + seed
+          payload = b"fatext-v4-release-sums\n" + Path("SHA256SUMS").read_bytes()
+          with tempfile.TemporaryDirectory() as td:
+              kpath = Path(td) / "key.der"
+              ppath = Path(td) / "payload.bin"
+              spath = Path(td) / "sig.bin"
+              kpath.write_bytes(pkcs8_der)
+              os.chmod(kpath, 0o600)
+              ppath.write_bytes(payload)
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-sign", "-keyform", "DER", "-inkey", str(kpath), "-rawin", "-in", str(ppath), "-out", str(spath)],
+                  check=True,
+              )
+              sig_b64 = base64.b64encode(spath.read_bytes()).decode("ascii")
+          Path("SHA256SUMS.sig").write_text(sig_b64 + "\n", encoding="utf-8")
+          PY
           fi
 
       - name: Publish GitHub Release

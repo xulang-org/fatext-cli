@@ -56,7 +56,7 @@ pub fn load_self_microlog(home string) MicrologState {
         }
     }
     evs := parse_events_json_array(&raw)
-    << verify_microlog_chain(&evs, 1)
+    << verify_microlog_chain(&evs, effective_min_pow_bits())
 }
 
 fn peer_file_path(home string, agent_id string) string {
@@ -96,7 +96,7 @@ pub fn load_peer_unfrozen(home string, agent_id string) MicrologState {
         }
     }
     evs := parse_events_json_array(&raw)
-    $st := verify_microlog_chain(&evs, 1)
+    $st := verify_microlog_chain(&evs, effective_min_pow_bits())
     req_raw := os.read(peer_revoke_equivocation_path(home + "", agent_id + "")) >>> (err) { << st }
     if st.ok && st.revoked && req_raw.len > 0 {
         st.revoke_equivocated = true

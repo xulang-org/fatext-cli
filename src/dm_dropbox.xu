@@ -69,7 +69,7 @@ pub fn fed_resolve_peer_remote(
                 rs := json_stringify_node(&doc, doc.get(doc.root(), "reach"))
                 cand := verify_reach_descriptor(&rs, 1)
                 if cand.ok && cand.agent_id == pid {
-                    mst := merge_peer_microlog(home + "", &cand.microlog, 1)
+                    mst := merge_peer_microlog(home + "", &cand.microlog, effective_min_pow_bits())
                     if mst.ok && !mst.revoked && !mst.frozen_equivocation {
                         << cand
                     }
@@ -85,7 +85,7 @@ pub fn fed_resolve_peer_remote(
                 rs := json_stringify_node(&dd, dd.get(dd.root(), "record"))
                 cand := verify_reach_descriptor(&rs, 1)
                 if cand.ok && cand.agent_id == pid {
-                    mst := merge_peer_microlog(home + "", &cand.microlog, 1)
+                    mst := merge_peer_microlog(home + "", &cand.microlog, effective_min_pow_bits())
                     if mst.ok && !mst.revoked && !mst.frozen_equivocation {
                         << cand
                     }

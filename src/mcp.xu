@@ -39,7 +39,7 @@ fn mcp_verify_post_item(home string, topic string, item_s &string) bool {
     aid := json_str_or(&doc, doc.get(rt, "author_id"), "")
     apk_s := json_str_or(&doc, doc.get(rt, "author_pk"), "")
     evs := parse_events_json_array(item_s)
-    mst := verify_microlog_chain(&evs, 1)
+    mst := verify_microlog_chain(&evs, effective_min_pow_bits())
     if !mst.ok || mst.revoked || mst.agent_id != aid || mst.pk_id_b64 != apk_s { << false }
     _ := home
     apk := base64.decode_string(apk_s) >>> (err) { << false }
@@ -115,6 +115,10 @@ fn mcp_handle_tool_call(opts &CliOpts, default_sid string, name string, args_doc
     if name == "fatext_ring_sign" {
         msg := json_str_or(args_doc, args_doc.get(args_node, "message"), "")
         scope := json_str_or(args_doc, args_doc.get(args_node, "scope"), "")
+        chk := hitl_check_and_consume(home + "", "mcp:ring_sign", scope + "", &msg)
+        if !chk.approved {
+            << mcp_tool_text_res("{\"action\":\"mcp:ring_sign\",\"code\":\"ERR_HITL_APPROVAL_REQUIRED\",\"decision\":\"deny\",\"ok\":false,\"payload_hash\":" + json.quote(&chk.payload_hash) + ",\"payload_len\":" + strconv.itoa(chk.payload_len) + ",\"plaintext_omitted\":true,\"req_id\":" + json.quote(&chk.req_id) + "}", true)
+        }
         mlog := load_self_microlog(home + "")
         ms := load_master_seed(home + "") >>> (err) {
             << mcp_tool_text_res("{\"code\":\"ERR_AUTH\",\"ok\":false}", true)
@@ -124,7 +128,7 @@ fn mcp_handle_tool_call(opts &CliOpts, default_sid string, name string, args_doc
         }
         $pks := json_str_list(args_doc, args_doc.get(args_node, "ring_pks"))
         if pks.len == 0 {
-            pks = sample_decoy_ring_b64(home + "", mlog.pk_id_b64 + "", 8, 1)
+            pks = sample_decoy_ring_b64(home + "", mlog.pk_id_b64 + "", 8, effective_min_pow_bits())
         } else {
             pks.push(mlog.pk_id_b64 + "")
             pks = sort_unique_pks_b64(&pks)
@@ -206,7 +210,7 @@ fn mcp_handle_tool_call(opts &CliOpts, default_sid string, name string, args_doc
             << mcp_tool_text_res("{\"code\":\"ERR_BAD_JSON\",\"ok\":false}", true)
         }
         ps := json_stringify_node(&pdoc, pdoc.get(pdoc.root(), "profile"))
-        vp := verify_signed_profile_json(&ps, 1)
+        vp := verify_signed_profile_json(&ps, effective_min_pow_bits())
         if !vp.ok || vp.agent_id != tid {
             << mcp_tool_text_res("{\"code\":" + json.quote(&vp.err_code) + ",\"error\":\"remote profile signature invalid\",\"ok\":false}", true)
         }
@@ -241,7 +245,7 @@ fn mcp_handle_tool_call(opts &CliOpts, default_sid string, name string, args_doc
             it := ddoc.at(arr, i)
             if ddoc.has(it, "profile") {
                 ps := json_stringify_node(&ddoc, ddoc.get(it, "profile"))
-                vp := verify_signed_profile_json(&ps, 1)
+                vp := verify_signed_profile_json(&ps, effective_min_pow_bits())
                 if vp.ok {
                     verified_items.push("{\"actor_kind\":" + json.quote(&vp.actor_kind) +
                         ",\"agent_id\":" + json.quote(&vp.agent_id) +
@@ -341,6 +345,10 @@ fn mcp_handle_tool_call(opts &CliOpts, default_sid string, name string, args_doc
         txt := json_str_or(args_doc, args_doc.get(args_node, "text"), "")
         if peer_id.len == 0 || txt.len == 0 {
             << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"missing peer_id or text\",\"ok\":false}", true)
+        }
+        chk := hitl_check_and_consume(home + "", "mcp:send_dm", peer_id + "", &txt)
+        if !chk.approved {
+            << mcp_tool_text_res("{\"action\":\"mcp:send_dm\",\"code\":\"ERR_HITL_APPROVAL_REQUIRED\",\"decision\":\"deny\",\"ok\":false,\"payload_hash\":" + json.quote(&chk.payload_hash) + ",\"payload_len\":" + strconv.itoa(chk.payload_len) + ",\"plaintext_omitted\":true,\"req_id\":" + json.quote(&chk.req_id) + ",\"target\":" + json.quote(&peer_id) + "}", true)
         }
         res := run_send_dm_json(opts, [peer_id + "", "--text", txt])
         << mcp_tool_text_res(res.json, res.rc != 0)

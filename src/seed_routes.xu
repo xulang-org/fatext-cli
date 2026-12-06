@@ -474,6 +474,10 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
                 seed_reply_json(c, 401, "{\"code\":\"ERR_AUTH\",\"ok\":false}")
                 <<
             }
+            if !seed_rate_limit_ok(st, &c, "profile", pid + "", st.ring_quota) {
+                seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+                <<
+            }
             vp := verify_signed_profile_json(&body, st.min_pow_bits)
             if !vp.ok || vp.agent_id != pid {
                 seed_reply_json(c, 403, "{\"code\":" + json.quote(&vp.err_code) + ",\"error\":" + json.quote(&vp.err_msg) + ",\"ok\":false}")
@@ -579,6 +583,10 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
     }
 
     if meth == "POST" && p == "/v4/onion" {
+        if !seed_rate_limit_ok(st, &c, "onion", "", st.ring_quota) {
+            seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+            <<
+        }
         dk := kem.new_decapsulation_key(&st.kem_seed96) >>> (err) {
             seed_reply_json(c, 500, "{\"code\":\"ERR_KEM\",\"ok\":false}")
             <<
@@ -696,6 +704,12 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
     }
 
     if meth == "POST" && p == "/v4/ring-pool/admit" {
+        $dht_lim := st.ring_quota * 4
+        if dht_lim < 32 { dht_lim = 32 }
+        if !seed_rate_limit_ok(st, &c, "ring-admit", "", dht_lim) {
+            seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+            <<
+        }
         evs := parse_events_json_array(&body)
         mst := verify_microlog_chain(&evs, st.min_pow_bits)
         if !mst.ok || mst.revoked {
@@ -716,6 +730,12 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
     }
 
     if meth == "POST" && p == "/v4/dht/put" {
+        $dht_lim := st.ring_quota * 4
+        if dht_lim < 32 { dht_lim = 32 }
+        if !seed_rate_limit_ok(st, &c, "dht-put", "", dht_lim) {
+            seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+            <<
+        }
         doc := json.parse(&body)
         if !doc.ok() || !doc.is_dict(doc.root()) {
             seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
@@ -831,6 +851,10 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
                     seed_reply_json(c, srep.code, srep.body)
                     <<
                 }
+                if !seed_rate_limit_ok(st, &c, "dropbox-post", caller_aid + "", st.ring_quota) {
+                    seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+                    <<
+                }
             }
             rep := seed_store_call(st, STORE_DBOX_PUT, rec_id, "", body + "", 0)
             seed_reply_json(c, rep.code, rep.body)
@@ -874,6 +898,10 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
             <<
         }
         if meth == "POST" {
+            if !seed_rate_limit_ok(st, &c, "topic-post", "", st.ring_quota) {
+                seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+                <<
+            }
             doc := json.parse(&body)
             if !doc.ok() || !doc.is_dict(doc.root()) {
                 seed_reply_json(c, 400, "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}")
@@ -979,6 +1007,10 @@ pub fn handle_seed_data_routes(st &SeedState, c http.Context, meth string, p str
             <<
         }
         if meth == "POST" {
+            if !seed_rate_limit_ok(st, &c, "room-post", rid + "", st.ring_quota * 2) {
+                seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+                <<
+            }
             handle_room_post_body(st, c, rid + "", &body)
             <<
         }

@@ -117,17 +117,17 @@ pub fn sample_seed_canonical_ring_b64(
     if n < 2 { n = 2 }
     if n > 256 { n = 256 }
     if seeds.len == 0 {
-        << sample_decoy_ring_b64(home + "", self_pk_b64 + "", n, 1)
+        << sample_decoy_ring_b64(home + "", self_pk_b64 + "", n, effective_min_pow_bits())
     }
     admit_self_to_seed_ring_pools(seeds, timeout_sec, self_mlog_events)
     empty := ""
     r := http_call_anon(seeds[0] + "", timeout_sec, "GET", "/v4/ring-pool", &empty, "")
     if !r.ok {
-        << sample_decoy_ring_b64(home + "", self_pk_b64 + "", n, 1)
+        << sample_decoy_ring_b64(home + "", self_pk_b64 + "", n, effective_min_pow_bits())
     }
     doc := json.parse(&r.body)
     if !doc.ok() || !doc.is_dict(doc.root()) {
-        << sample_decoy_ring_b64(home + "", self_pk_b64 + "", n, 1)
+        << sample_decoy_ring_b64(home + "", self_pk_b64 + "", n, effective_min_pow_bits())
     }
     pool := json_str_list(&doc, doc.get(doc.root(), "pks"))
     $cands := []string{}
@@ -216,7 +216,7 @@ pub fn cmd_ring(opts &CliOpts, args []string) int {
             parts.push(dk.pk_id_b64 + "")
             ring_pks = sort_unique_pks_b64(&parts)
         } else {
-            ring_pks = sample_decoy_ring_b64(home + "", dk.pk_id_b64 + "", size_fl, 1)
+            ring_pks = sample_decoy_ring_b64(home + "", dk.pk_id_b64 + "", size_fl, effective_min_pow_bits())
         }
         if ring_pks.len < 2 {
             << emit_err(opts, "ERR_RING_TOO_SMALL", 0, "ring requires at least 2 distinct verified members", 0, EXIT_CRYPTO)

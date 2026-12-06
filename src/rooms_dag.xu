@@ -226,24 +226,104 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
         if rs.admins.len == 0 {
             rs.admins.push(cfg.agent_id + "")
         }
+        $added_member := false
         if !str_in_list(&rs.member_ids, &pid) {
             rs.member_ids.push(pid + "")
             rs.member_pks.push(rd.pk_id_b64 + "")
             rs.member_eks.push(rd.ek_kem_b64 + "")
-            rs.tree_eks = []string{}
-            rs.node_secrets_b64 = []string{}
-            rs.prev_node_secrets_b64 = []string{}
-            save_room_state_quiet(home + "", &rs)
+            added_member = true
         }
-        inv_plain := "{\"admins\":" + format_str_array_json(&rs.admins) +
+        // Join-time PQ-TreeKEM rekey: advance epoch and mint a fresh room key so the
+        // newly invited member never receives the previous epoch's room key.
+        if added_member {
+            my_idx := find_member_index(&rs.member_ids, &cfg.agent_id)
+            if my_idx >= 0 {
+                next_ep := rs.epoch + 1
+                empty_teks := []string{}
+                empty_nsecs := []string{}
+                tk := build_treekem_commit(
+                    rid + "", next_ep, my_idx, &rs.member_ids, &rs.member_eks, &empty_teks, &empty_nsecs, -1
+                )
+                if !tk.ok {
+                    << emit_err(opts, "ERR_CRYPTO", 0, "PQ-TreeKEM join rekey failed", 0, EXIT_CRYPTO)
+                }
+                unsigned_rekey := "{\"committer_id\":" + json.quote(&cfg.agent_id) +
+                    ",\"committer_pk\":" + json.quote(&mlog.pk_id_b64) +
+                    ",\"epoch\":" + strconv.itoa(next_ep) +
+                    ",\"member_eks\":" + format_str_array_json(&rs.member_eks) +
+                    ",\"member_ids\":" + format_str_array_json(&rs.member_ids) +
+                    ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
+                    ",\"parent_commit\":" + json.quote(&rs.last_commit_hash) +
+                    ",\"proto\":\"PQ-TreeKEM-v4\"" +
+                    ",\"room_id\":" + json.quote(&rid) +
+                    ",\"tree_boxes\":" + tk.tree_boxes_json +
+                    ",\"tree_eks\":" + format_str_array_json(&tk.tree_eks) +
+                    ",\"type\":\"rekey\",\"v\":4}"
+                commit_hash := hex.encode_to_string(sha3.sum256_bytes(unsigned_rekey + ""))
+                sig_pre := "fatext-v4-room-rekey\n" + commit_hash
+                sig_b64 := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &sig_pre) >>> (err) {
+                    << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+                })
+                rekey_ev := "{\"commit_hash\":" + json.quote(&commit_hash) +
+                    ",\"committer_id\":" + json.quote(&cfg.agent_id) +
+                    ",\"committer_pk\":" + json.quote(&mlog.pk_id_b64) +
+                    ",\"epoch\":" + strconv.itoa(next_ep) +
+                    ",\"member_eks\":" + format_str_array_json(&rs.member_eks) +
+                    ",\"member_ids\":" + format_str_array_json(&rs.member_ids) +
+                    ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
+                    ",\"parent_commit\":" + json.quote(&rs.last_commit_hash) +
+                    ",\"proto\":\"PQ-TreeKEM-v4\"" +
+                    ",\"room_id\":" + json.quote(&rid) +
+                    ",\"sig\":" + json.quote(&sig_b64) +
+                    ",\"tree_boxes\":" + tk.tree_boxes_json +
+                    ",\"tree_eks\":" + format_str_array_json(&tk.tree_eks) +
+                    ",\"type\":\"rekey\",\"v\":4}"
+                if !opts.offline {
+                    $hs_t := rs.host_server + ""
+                    if hs_t.len == 0 && seeds.len > 0 { hs_t = seeds[0] + "" }
+                    if hs_t.len > 0 {
+                        _ := http_call_v4(hs_t + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/rooms/" + rid, &rekey_ev, "")
+                    }
+                }
+                rs.prev_node_secrets_b64 = clone_str_list(&rs.node_secrets_b64)
+                rs.epoch = next_ep
+                rs.last_commit_hash = commit_hash + ""
+                rs.room_key_b64 = base64.encode_to_string(tk.room_key32)
+                rs.tree_eks = clone_str_list(&tk.tree_eks)
+                rs.node_secrets_b64 = clone_str_list(&tk.node_secrets_b64)
+                save_room_state_quiet(home + "", &rs)
+            }
+        }
+        inv_unsigned := "{\"admins\":" + format_str_array_json(&rs.admins) +
             ",\"epoch\":" + strconv.itoa(rs.epoch) +
             ",\"host_server\":" + json.quote(&rs.host_server) +
+            ",\"inviter_id\":" + json.quote(&cfg.agent_id) +
+            ",\"inviter_pk\":" + json.quote(&mlog.pk_id_b64) +
             ",\"last_commit_hash\":" + json.quote(&rs.last_commit_hash) +
             ",\"member_eks\":" + format_str_array_json(&rs.member_eks) +
             ",\"member_ids\":" + format_str_array_json(&rs.member_ids) +
             ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
             ",\"room_id\":" + json.quote(&rid) +
             ",\"room_key\":" + json.quote(&rs.room_key_b64) +
+            ",\"tree_eks\":" + format_str_array_json(&rs.tree_eks) +
+            ",\"type\":\"room_invite\",\"v\":4}"
+        inv_pre := "fatext-v4-room-invite\n" + inv_unsigned
+        inv_sig := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &inv_pre) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        })
+        inv_plain := "{\"admins\":" + format_str_array_json(&rs.admins) +
+            ",\"epoch\":" + strconv.itoa(rs.epoch) +
+            ",\"host_server\":" + json.quote(&rs.host_server) +
+            ",\"inviter_id\":" + json.quote(&cfg.agent_id) +
+            ",\"inviter_microlog\":" + format_events_json_array(&mlog.events) +
+            ",\"inviter_pk\":" + json.quote(&mlog.pk_id_b64) +
+            ",\"last_commit_hash\":" + json.quote(&rs.last_commit_hash) +
+            ",\"member_eks\":" + format_str_array_json(&rs.member_eks) +
+            ",\"member_ids\":" + format_str_array_json(&rs.member_ids) +
+            ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
+            ",\"room_id\":" + json.quote(&rid) +
+            ",\"room_key\":" + json.quote(&rs.room_key_b64) +
+            ",\"sig\":" + json.quote(&inv_sig) +
             ",\"tree_eks\":" + format_str_array_json(&rs.tree_eks) +
             ",\"type\":\"room_invite\",\"v\":4}"
         env := seal_kem_envelope(rd.ek_kem_b64 + "", rd.kv, "dropbox:" + pid, &inv_plain) >>> (err) {
@@ -269,34 +349,7 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
                 if r.ok { sent += 1 }
             }
         }
-        if !opts.offline {
-            $hs_t := rs.host_server + ""
-            if hs_t.len == 0 && seeds.len > 0 { hs_t = seeds[0] + "" }
-            if hs_t.len > 0 {
-                u_sync := "{\"actor_id\":" + json.quote(&cfg.agent_id) +
-                    ",\"actor_pk\":" + json.quote(&mlog.pk_id_b64) +
-                    ",\"admins\":" + format_str_array_json(&rs.admins) +
-                    ",\"epoch\":" + strconv.itoa(rs.epoch) +
-                    ",\"member_ids\":" + format_str_array_json(&rs.member_ids) +
-                    ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
-                    ",\"room_id\":" + json.quote(&rid) + ",\"type\":\"admin_sync\",\"v\":4}"
-                pre_s := "fatext-v4-room-admin-sync\n" + u_sync
-                sig_s := base64.encode_to_string(schnorr_sign_bytes(&dk.sk_id_bytes, &pre_s) >>> (err) {
-                    << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
-                })
-                sync_ev := "{\"actor_id\":" + json.quote(&cfg.agent_id) +
-                    ",\"actor_pk\":" + json.quote(&mlog.pk_id_b64) +
-                    ",\"admins\":" + format_str_array_json(&rs.admins) +
-                    ",\"epoch\":" + strconv.itoa(rs.epoch) +
-                    ",\"member_ids\":" + format_str_array_json(&rs.member_ids) +
-                    ",\"member_pks\":" + format_str_array_json(&rs.member_pks) +
-                    ",\"room_id\":" + json.quote(&rid) +
-                    ",\"sig\":" + json.quote(&sig_s) +
-                    ",\"type\":\"admin_sync\",\"v\":4}"
-                _ := http_call_anon(hs_t + "", opts.timeout_sec, "POST", "/v4/rooms/" + rid, &sync_ev, "")
-            }
-        }
-        println("{\"delivered_seeds\":" + strconv.itoa(sent) + ",\"epoch\":" + strconv.itoa(rs.epoch) + ",\"host_server\":" + json.quote(&rs.host_server) + ",\"ok\":true,\"peer_id\":" + json.quote(&pid) + ",\"room_id\":" + json.quote(&rid) + "}")
+        println("{\"delivered_seeds\":" + strconv.itoa(sent) + ",\"epoch\":" + strconv.itoa(rs.epoch) + ",\"host_server\":" + json.quote(&rs.host_server) + ",\"ok\":true,\"peer_id\":" + json.quote(&pid) + ",\"rekeyed\":" + json_bool_lit(added_member) + ",\"room_id\":" + json.quote(&rid) + "}")
         << EXIT_OK
     }
 
@@ -319,17 +372,59 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
                 if pd.ok() && json_str_or(&pd, pd.get(pd.root(), "type"), "") == "room_invite" {
                     prt := pd.root()
                     rid := json_str_or(&pd, pd.get(prt, "room_id"), "")
+                    inv_id := json_str_or(&pd, pd.get(prt, "inviter_id"), "")
+                    inv_pk := json_str_or(&pd, pd.get(prt, "inviter_pk"), "")
+                    inv_sig := json_str_or(&pd, pd.get(prt, "sig"), "")
+                    admins := json_str_list(&pd, pd.get(prt, "admins"))
+                    ep := json_int_or(&pd, pd.get(prt, "epoch"), 1)
+                    hs_s := json_str_or(&pd, pd.get(prt, "host_server"), "")
+                    lch := json_str_or(&pd, pd.get(prt, "last_commit_hash"), "")
+                    rk_s := json_str_or(&pd, pd.get(prt, "room_key"), "")
+                    m_ids := json_str_list(&pd, pd.get(prt, "member_ids"))
+                    m_pks := json_str_list(&pd, pd.get(prt, "member_pks"))
+                    m_eks := json_str_list(&pd, pd.get(prt, "member_eks"))
+                    t_eks := json_str_list(&pd, pd.get(prt, "tree_eks"))
+                    // Fail-closed invite signature + admin microlog verification
+                    if inv_id.len == 0 || inv_pk.len == 0 || inv_sig.len == 0 || !str_in_list(&admins, &inv_id) || !pd.has(prt, "inviter_microlog") {
+                        ->
+                    }
+                    iml_raw := json_stringify_node(&pd, pd.get(prt, "inviter_microlog"))
+                    iml_evs := parse_events_json_array(&iml_raw)
+                    iml_st := verify_microlog_chain(&iml_evs, effective_min_pow_bits())
+                    if !iml_st.ok || iml_st.revoked || iml_st.agent_id != inv_id || iml_st.pk_id_b64 != inv_pk {
+                        ->
+                    }
+                    inv_u := "{\"admins\":" + format_str_array_json(&admins) +
+                        ",\"epoch\":" + strconv.itoa(ep) +
+                        ",\"host_server\":" + json.quote(&hs_s) +
+                        ",\"inviter_id\":" + json.quote(&inv_id) +
+                        ",\"inviter_pk\":" + json.quote(&inv_pk) +
+                        ",\"last_commit_hash\":" + json.quote(&lch) +
+                        ",\"member_eks\":" + format_str_array_json(&m_eks) +
+                        ",\"member_ids\":" + format_str_array_json(&m_ids) +
+                        ",\"member_pks\":" + format_str_array_json(&m_pks) +
+                        ",\"room_id\":" + json.quote(&rid) +
+                        ",\"room_key\":" + json.quote(&rk_s) +
+                        ",\"tree_eks\":" + format_str_array_json(&t_eks) +
+                        ",\"type\":\"room_invite\",\"v\":4}"
+                    inv_pre := "fatext-v4-room-invite\n" + inv_u
+                    pk_raw := base64.decode_string(inv_pk) >>> (err) { -> }
+                    sg_raw := base64.decode_string(inv_sig) >>> (err) { -> }
+                    if !schnorr_verify_bytes(&pk_raw, &inv_pre, &sg_raw) {
+                        ->
+                    }
+                    _ := merge_peer_microlog(home + "", &iml_evs, effective_min_pow_bits())
                     rs := RoomState{
                         ok: true, room_id: rid + "",
-                        host_server: json_str_or(&pd, pd.get(prt, "host_server"), ""),
-                        admins: json_str_list(&pd, pd.get(prt, "admins")),
-                        epoch: json_int_or(&pd, pd.get(prt, "epoch"), 1),
-                        last_commit_hash: json_str_or(&pd, pd.get(prt, "last_commit_hash"), ""),
-                        room_key_b64: json_str_or(&pd, pd.get(prt, "room_key"), ""),
-                        member_ids: json_str_list(&pd, pd.get(prt, "member_ids")),
-                        member_pks: json_str_list(&pd, pd.get(prt, "member_pks")),
-                        member_eks: json_str_list(&pd, pd.get(prt, "member_eks")),
-                        tree_eks: json_str_list(&pd, pd.get(prt, "tree_eks")),
+                        host_server: hs_s + "",
+                        admins: admins,
+                        epoch: ep,
+                        last_commit_hash: lch + "",
+                        room_key_b64: rk_s + "",
+                        member_ids: m_ids,
+                        member_pks: m_pks,
+                        member_eks: m_eks,
+                        tree_eks: t_eks,
                         node_secrets_b64: []string{},
                         prev_node_secrets_b64: []string{},
                         head_hashes: []string{}

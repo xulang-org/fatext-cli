@@ -9,9 +9,11 @@ const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
 
-const OFFICIAL_KEY_PIN_FP = "SHA256:NWAw8jK8DjgH48oD/JuX9O0E438pCC+rpEdGisgMBFk=";
+const OFFICIAL_ED25519_PUB_B64 = "1bBSs9Lun+FP1Dl427VNkjNyo/h9t2MipXuBNutSCpM=";
+const OFFICIAL_KEY_PIN_FP = "SHA256:X6y/SvcN6UuuEEOtAAHwTkO63V+5dAsIvbJokjYs6k8=";
 const DEFAULT_DL_BASE = "https://fatext.com/dl";
-const DEFAULT_KEY_URL = "https://fatext.com/k/ftx_fatextoffice.pem";
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const RELEASE_SUMS_DOMAIN = Buffer.from("fatext-v4-release-sums\n", "utf8");
 
 function targetSpec() {
   const platMap = { darwin: "macos", linux: "linux", win32: "windows" };
@@ -41,7 +43,7 @@ function downloadBuffer(rawUrl, redirectsLeft = 5) {
     const mod = parsed.protocol === "http:" ? http : https;
     const req = mod.get(
       parsed,
-      { headers: { "User-Agent": "fatext-cli-npm-installer/1.0" }, timeout: 30000 },
+      { headers: { "User-Agent": "fatext-cli-npm-installer/2.0" }, timeout: 30000 },
       (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
@@ -88,42 +90,37 @@ function decodeSignature(sigBuf) {
   if (/^[A-Za-z0-9+/=\s]+$/.test(txt) && txt.length >= 64) {
     const cleaned = txt.replace(/\s+/g, "");
     const decoded = Buffer.from(cleaned, "base64");
-    if (decoded.length >= 128) return decoded;
+    if (decoded.length === 64) return decoded;
   }
   return sigBuf;
 }
 
-function verifyOfficialKeyAndSums(keyUrl, pemBuf, sumsBuf, sigBuf) {
-  const pubKey = crypto.createPublicKey(pemBuf);
-  const spkiDer = pubKey.export({ type: "spki", format: "der" });
-  const actualFp = "SHA256:" + crypto.createHash("sha256").update(spkiDer).digest("base64");
+function verifyOfficialKeyAndSums(sumsBuf, sigBuf, pubB64Override, fpOverride) {
+  const pubB64 = (pubB64Override || process.env.FATEXT_OFFICIAL_ED25519_PUB_B64 || OFFICIAL_ED25519_PUB_B64).trim();
+  const expectedFp = (fpOverride || process.env.FATEXT_OFFICIAL_KEY_FP || OFFICIAL_KEY_PIN_FP).trim();
 
-  let expectedFp = (process.env.FATEXT_OFFICIAL_KEY_FP || "").trim();
-  if (!expectedFp) {
-    if (
-      keyUrl === "https://fatext.com/k/ftx_fatextoffice.pem" ||
-      keyUrl === "https://www.fatext.com/k/ftx_fatextoffice.pem"
-    ) {
-      expectedFp = OFFICIAL_KEY_PIN_FP;
-    }
+  const pubRaw = Buffer.from(pubB64, "base64");
+  if (pubRaw.length !== 32) {
+    throw new Error(`Invalid Ed25519 public key length: ${pubRaw.length}`);
   }
-  if (expectedFp && actualFp !== expectedFp) {
-    throw new Error(`Official key fingerprint mismatch: expected=${expectedFp} actual=${actualFp}`);
+  const actualFp = "SHA256:" + crypto.createHash("sha256").update(pubRaw).digest("base64");
+  if (actualFp !== expectedFp) {
+    throw new Error(`Official Ed25519 key fingerprint mismatch: expected=${expectedFp} actual=${actualFp}`);
   }
 
+  const pubKey = crypto.createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, pubRaw]),
+    format: "der",
+    type: "spki",
+  });
   const rawSig = decodeSignature(sigBuf);
-  const ok = crypto.verify(
-    "sha256",
-    sumsBuf,
-    {
-      key: pubKey,
-      padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
-      saltLength: 32,
-    },
-    rawSig
-  );
+  if (rawSig.length !== 64) {
+    throw new Error(`Invalid Ed25519 signature length: ${rawSig.length}`);
+  }
+  const payload = Buffer.concat([RELEASE_SUMS_DOMAIN, sumsBuf]);
+  const ok = crypto.verify(null, payload, pubKey, rawSig);
   if (!ok) {
-    throw new Error("RSA-PSS signature verification failed on SHA256SUMS");
+    throw new Error("Ed25519 signature verification failed on SHA256SUMS");
   }
 }
 
@@ -152,18 +149,16 @@ async function ensureInstalled() {
   const pkg = require("../package.json");
   const version = String(process.env.FATEXT_VERSION || pkg.version || "").replace(/^v/, "");
   const dlBase = (process.env.FATEXT_DL_BASE || DEFAULT_DL_BASE).replace(/\/+$/, "");
-  const keyUrl = process.env.FATEXT_OFFICIAL_KEY_URL || DEFAULT_KEY_URL;
   const { targetOs, targetArch, ext, binName } = targetSpec();
   const asset = version ? `fatext-v${version}-${targetOs}-${targetArch}.${ext}` : `fatext-${targetOs}-${targetArch}.${ext}`;
 
-  const [sumsBuf, sigBuf, pemBuf, archiveBuf] = await Promise.all([
+  const [sumsBuf, sigBuf, archiveBuf] = await Promise.all([
     downloadBuffer(`${dlBase}/SHA256SUMS`),
     downloadBuffer(`${dlBase}/SHA256SUMS.sig`),
-    downloadBuffer(keyUrl),
     downloadBuffer(`${dlBase}/${asset}`),
   ]);
 
-  verifyOfficialKeyAndSums(keyUrl, pemBuf, sumsBuf, sigBuf);
+  verifyOfficialKeyAndSums(sumsBuf, sigBuf);
 
   const expectedSha = findExpectedSha(sumsBuf.toString("utf8"), asset);
   if (!expectedSha) {

@@ -162,7 +162,7 @@ jobs:
               kpath.write_bytes(pkcs8_der)
               os.chmod(kpath, 0o600)
               subprocess.run(
-                  ["openssl", "pkey", "-keyform", "DER", "-in", str(kpath), "-pubout", "-outform", "DER", "-out", str(pubpath)],
+                  ["openssl", "pkey", "-inform", "DER", "-in", str(kpath), "-pubout", "-outform", "DER", "-out", str(pubpath)],
                   check=True,
               )
               pub_der = pubpath.read_bytes()

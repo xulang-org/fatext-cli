@@ -528,9 +528,9 @@ def main():
         print("  -> N2 PASS (C2SP 2-of-3 witness quorum, tamper/rollback rc=8, live split-view gossip rc=9, /24+/48 Eclipse guard)")
 
         print("[N3] Testing DHT fault tolerance, PQXDH OPK burn-after-read, blinded mbx_, 2-hop KEM onion & QAD p2p-v5...")
-        must_ok(["dht", "publish"], home=h_alice, seeds=seeds_all)
-        must_ok(["dht", "publish"], home=h_bob, seeds=seeds_all)
-        must_ok(["dht", "publish"], home=h_carol, seeds=seeds_all)
+        for h_node, name in [(h_alice, "alice"), (h_bob, "bob"), (h_carol, "carol")]:
+            pub_res = must_ok(["dht", "publish"], home=h_node, seeds=seeds_all)
+            assert pub_res.get("published_seeds") == 3, f"{name} expected published_seeds=3, got {pub_res}"
 
         # Stop seed3 to simulate 1-seed outage; resolve must still succeed via seed1/seed2
         p3.terminate()

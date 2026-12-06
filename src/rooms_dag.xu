@@ -181,8 +181,14 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
                 ",\"sig\":" + json.quote(&sig_i) +
                 ",\"type\":\"init\",\"v\":4}"
             ir := http_call_anon(host_srv + "", opts.timeout_sec, "POST", "/v4/rooms/" + rid, &init_ev, "")
-            if !ir.ok && ir.status == 403 {
-                << emit_err(opts, "ERR_SCOPE_DENIED", 403, "host server rejected room creation", 0, EXIT_AUTH)
+            if !ir.ok {
+                if ir.status == 403 {
+                    << emit_err(opts, "ERR_SCOPE_DENIED", 403, "host server rejected room creation", 0, EXIT_AUTH)
+                }
+                if ir.status == 429 {
+                    << emit_err(opts, "ERR_RATE_LIMITED", 429, "host server rate-limited room creation", 0, EXIT_RATE_LIMITED)
+                }
+                << emit_err(opts, "ERR_NETWORK", 502, "failed to create room on host server", 0, EXIT_NETWORK)
             }
         }
         _ := save_room_state(home + "", &rs) >>> (err) {
@@ -282,7 +288,19 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
                     $hs_t := rs.host_server + ""
                     if hs_t.len == 0 && seeds.len > 0 { hs_t = seeds[0] + "" }
                     if hs_t.len > 0 {
-                        _ := http_call_v4(hs_t + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/rooms/" + rid, &rekey_ev, "")
+                        rr := http_call_v4(hs_t + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/rooms/" + rid, &rekey_ev, "")
+                        if !rr.ok {
+                            if rr.status == 409 {
+                                << emit_err(opts, "ERR_EPOCH_CONFLICT", 409, "host server rejected concurrent or stale epoch (run room pull first)", 0, EXIT_ERROR)
+                            }
+                            if rr.status == 403 {
+                                << emit_err(opts, "ERR_NOT_ROOM_ADMIN", 403, "host server rejected room rekey permission or signature", 0, EXIT_AUTH)
+                            }
+                            if rr.status == 429 {
+                                << emit_err(opts, "ERR_RATE_LIMITED", 429, "host server rate-limited room rekey", 0, EXIT_RATE_LIMITED)
+                            }
+                            << emit_err(opts, "ERR_NETWORK", 502, "failed to commit room rekey to host server", 0, EXIT_NETWORK)
+                        }
                     }
                 }
                 rs.prev_node_secrets_b64 = clone_str_list(&rs.node_secrets_b64)
@@ -366,6 +384,7 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
             arr := doc.get(doc.root(), "items")
             for k in 0:doc.count(arr) {
                 it := doc.at(arr, k)
+                eid := json_str_or(&doc, doc.get(it, "id"), "")
                 env_s := json_stringify_node(&doc, doc.get(it, "envelope"))
                 pt := open_kem_envelope(&dk.dk_kem, 0, "dropbox:" + cfg.agent_id, &env_s) >>> (err) { -> }
                 pd := json.parse(&pt)
@@ -384,8 +403,8 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
                     m_pks := json_str_list(&pd, pd.get(prt, "member_pks"))
                     m_eks := json_str_list(&pd, pd.get(prt, "member_eks"))
                     t_eks := json_str_list(&pd, pd.get(prt, "tree_eks"))
-                    // Fail-closed invite signature + admin microlog verification
-                    if inv_id.len == 0 || inv_pk.len == 0 || inv_sig.len == 0 || !str_in_list(&admins, &inv_id) || !pd.has(prt, "inviter_microlog") {
+                    // Fail-closed invite signature + admin microlog + membership verification
+                    if rid.len == 0 || inv_id.len == 0 || inv_pk.len == 0 || inv_sig.len == 0 || !str_in_list(&admins, &inv_id) || !str_in_list(&m_ids, &cfg.agent_id) || !pd.has(prt, "inviter_microlog") {
                         ->
                     }
                     iml_raw := json_stringify_node(&pd, pd.get(prt, "inviter_microlog"))
@@ -413,6 +432,16 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
                     if !schnorr_verify_bytes(&pk_raw, &inv_pre, &sg_raw) {
                         ->
                     }
+                    // Prevent third-party invite spoofing / downgrade against an already-joined room
+                    existing := load_room_state(home + "", rid + "")
+                    if existing.ok {
+                        if existing.admins.len > 0 && !str_in_list(&existing.admins, &inv_id) {
+                            ->
+                        }
+                        if ep < existing.epoch {
+                            ->
+                        }
+                    }
                     _ := merge_peer_microlog(home + "", &iml_evs, effective_min_pow_bits())
                     rs := RoomState{
                         ok: true, room_id: rid + "",
@@ -430,6 +459,10 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
                         head_hashes: []string{}
                     }
                     save_room_state_quiet(home + "", &rs)
+                    if eid.len > 0 {
+                        ack_body := "{\"id\":" + json.quote(&eid) + "}"
+                        _ := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + cfg.agent_id + "/ack", &ack_body, "")
+                    }
                     accepted += 1
                     last_rid = rid + ""
                 }

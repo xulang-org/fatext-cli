@@ -10,6 +10,7 @@ services:
       FATEXT_PUBLIC_URL: "${FATEXT_PUBLIC_URL:-https://social.example.com}"
       FATEXT_SERVER_NAME: "${FATEXT_SERVER_NAME:-Community Homeserver}"
       FATEXT_MIN_POW_BITS: "${FATEXT_MIN_POW_BITS:-22}"
+      FATEXT_ALLOW_INSECURE_HTTP: "${FATEXT_ALLOW_INSECURE_HTTP:-1}"
     volumes:
       - fatext_data:/var/lib/fatext
     expose:

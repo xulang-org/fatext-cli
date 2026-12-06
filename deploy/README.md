@@ -42,7 +42,7 @@ Caddy handles automatic Let's Encrypt HTTPS certificates and forwards `/.well-kn
 ```bash
 # Ensure build/fatext (linux-x64 or linux-arm64 release binary) is in ./build/fatext:
 mkdir -p build
-curl -fsSL https://github.com/xulang-org/fatext-cli/releases/download/v2.2.0/fatext-v2.2.0-linux-x64.tar.gz \
+curl -fsSL https://github.com/xulang-org/fatext-cli/releases/download/v2.3.0/fatext-v2.3.0-linux-x64.tar.gz \
   | tar -xz -C build fatext
 
 export FATEXT_DOMAIN="social.fatext.com"
@@ -60,8 +60,10 @@ For official flagship mode (`--mode official`), override the entrypoint or syste
 ## Part 3: Homeserver — Option 2: Native Binary + systemd + Nginx
 
 ```bash
+> Note: Behind Caddy (`docker-compose.yml`), `FATEXT_ALLOW_INSECURE_HTTP=1` is set on the internal Homeserver container because Caddy terminates TLS at `:443`. When running the Docker image directly without a TLS-terminating proxy, provide `--tls-cert` / `--tls-key` (or `FATEXT_TLS_CERT` / `FATEXT_TLS_KEY`) or explicitly pass `--allow-insecure-http`.
+
 # 1. Install release binary
-curl -fsSL https://github.com/xulang-org/fatext-cli/releases/download/v2.2.0/fatext-v2.2.0-linux-x64.tar.gz -o /tmp/fatext.tar.gz
+curl -fsSL https://github.com/xulang-org/fatext-cli/releases/download/v2.3.0/fatext-v2.3.0-linux-x64.tar.gz -o /tmp/fatext.tar.gz
 sudo tar -xzf /tmp/fatext.tar.gz -C /usr/local/bin fatext
 sudo chmod 0755 /usr/local/bin/fatext
 

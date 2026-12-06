@@ -96,7 +96,7 @@ fn process_pulled_dbox_items(
                 $verify_pk_b64 := mst.pk_id_b64 + ""
                 if from_dev.len > 0 && pd.has(prt, "device_cert") {
                     dc_s := json_stringify_node(&pd, pd.get(prt, "device_cert"))
-                    vc := verify_device_cert_json(&dc_s, 1)
+                    vc := verify_device_cert_json(&dc_s, effective_min_pow_bits())
                     if !vc.ok || vc.owner_id != from_id || vc.device_id != from_dev { -> }
                     verify_pk_b64 = vc.device_pk_b64 + ""
                 }

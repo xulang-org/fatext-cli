@@ -156,11 +156,12 @@ def _ed_is_small_order(pt) -> bool:
     return (p8[0] % _ED_P) == 0
 
 
-def verify_sums_ed25519(sums_bytes: bytes, sig_text: str, pub_b64: str = OFFICIAL_ED25519_PUB_B64) -> None:
+def verify_sums_ed25519(sums_bytes: bytes, sig_text: str, pub_b64: str = "") -> None:
     import base64
     import hashlib
 
-    pub_raw = base64.b64decode(pub_b64.strip(), validate=True)
+    effective_pub = (pub_b64 or os.environ.get("FATEXT_OFFICIAL_ED25519_PUB_B64", OFFICIAL_ED25519_PUB_B64)).strip()
+    pub_raw = base64.b64decode(effective_pub, validate=True)
     if len(pub_raw) != 32:
         raise ValueError("invalid Ed25519 public key length")
     actual_fp = "SHA256:" + base64.b64encode(hashlib.sha256(pub_raw).digest()).decode("ascii")

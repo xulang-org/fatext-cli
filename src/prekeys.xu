@@ -418,7 +418,7 @@ pub fn send_via_kem_onion_hop(
     st_r := http_call_anon(entry_seed_url + "", timeout_sec, "GET", "/v4/status", &empty, "")
     if !st_r.ok { << st_r }
     evs := parse_events_json_array(&st_r.body)
-    mst := verify_microlog_chain(&evs, 1)
+    mst := verify_microlog_chain(&evs, effective_min_pow_bits())
     if !mst.ok || mst.revoked || mst.ek_kem_b64.len == 0 {
         << HttpResp{ok: false, status: 502, body: "", err_msg: "entry seed microlog/ek_kem invalid"}
     }

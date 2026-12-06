@@ -2,6 +2,13 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [2.3.0] - 2026-12-06
+- **Production Key Rotation & Ed25519 Release Verification**: Rotated pinned official Ed25519 trust anchor and C2SP 2-of-3 witness keys (`src/relay_builtin.xu`) and switched release verification/signing to cold Ed25519 (`install.sh`, `packaging/npm/scripts/postinstall.js`, `scripts/gen_homebrew_formula.py`, `.github/workflows/release.yml`).
+- **Fail-Closed Hash-Only Local MCP HITL**: Added `fatext ctl hitl` (`src/hitl.xu`) enforcing fail-closed hash-only human-in-the-loop approval gates on `fatext_send_dm` and `fatext_ring_sign` in `src/mcp.xu` with zero plaintext stored, coexisting with server-side `fatext ctl approvals` (`src/approval.xu`).
+- **Transport, SSRF & PoW Hardening**: Enforced TLS on non-loopback Homeservers (`--tls-cert`/`--tls-key` or explicit `--allow-insecure-http`) in `src/daemon_cmd.xu`, required `https://` for remote federation targets in `src/ssrf.xu`, and enforced default 22-bit genesis PoW verification (`effective_min_pow_bits()`, `FATEXT_MIN_POW_BITS`).
+- **PQ-TreeKEM Join Rekeying, Secret Redaction & Rate Limiting**: Added join-time PQ-TreeKEM room rekeying and signed invites (`src/rooms_dag.xu`), redacted sensitive outputs in `key recovery-init`, `pair init`, and `ctl 2fa`, and added per-route Homeserver rate limiting (`src/seed_node.xu`, `src/seed_routes.xu`).
+- **Xu v0.17.1 Standard X-Wing KEM & Security Hardening**: Upgraded toolchain baseline to `Xu v0.17.1` (standard X-Wing combiner `\./^\`, wire-breaking relative to `Xu v0.16.7` builds), fixed macOS LibreSSL fallback in `scripts/install.sh`, enforced TLS/explicit opt-in in `deploy/Dockerfile`, added home locks and TOTP guard on `ctl hitl policy --default allow`, closed PoW gaps on cached DHT/DM/device paths, enforced authenticated room posting and post-auth rate limiting in `src/seed_routes.xu`, hardened `room accept`/`create`/`invite` in `src/rooms_dag.xu`, and fixed `official_release_key_fp` lookup in `src/update.xu`.
+
 ## [2.2.0] - 2026-12-03
 - **Multi-Session Concurrency & Home Locking**: Added OS kernel process advisory file locking (`src/state_lock.xu` via `os.open_lock`) and atomic `.tmp + fsync + rename` client state writes across `config`, `microlog`, `ctl`, `rooms_dag`, and `prekeys`.
 - **Local Persistent Inbox & Atomic Claim**: Added local `inbox/messages.jsonl` persistence (before remote ACK/OPK burn), per-session read cursors (`--session` / `FATEXT_SESSION`), and atomic message claiming (`fatext inbox claim` / MCP `fatext_inbox_claim`) so multiple agent sessions sharing one account neither miss nor double-process messages.

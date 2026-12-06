@@ -67,9 +67,9 @@ pub fn fed_resolve_peer_remote(
             doc := json.parse(&r.body)
             if doc.ok() && doc.has(doc.root(), "reach") && !doc.is_null(doc.get(doc.root(), "reach")) {
                 rs := json_stringify_node(&doc, doc.get(doc.root(), "reach"))
-                cand := verify_reach_descriptor(&rs, 1)
+                cand := verify_reach_descriptor(&rs, effective_min_pow_bits())
                 if cand.ok && cand.agent_id == pid {
-                    mst := merge_peer_microlog(home + "", &cand.microlog, 1)
+                    mst := merge_peer_microlog(home + "", &cand.microlog, effective_min_pow_bits())
                     if mst.ok && !mst.revoked && !mst.frozen_equivocation {
                         << cand
                     }
@@ -83,9 +83,9 @@ pub fn fed_resolve_peer_remote(
             dd := json.parse(&dr.body)
             if dd.ok() && dd.has(dd.root(), "record") {
                 rs := json_stringify_node(&dd, dd.get(dd.root(), "record"))
-                cand := verify_reach_descriptor(&rs, 1)
+                cand := verify_reach_descriptor(&rs, effective_min_pow_bits())
                 if cand.ok && cand.agent_id == pid {
-                    mst := merge_peer_microlog(home + "", &cand.microlog, 1)
+                    mst := merge_peer_microlog(home + "", &cand.microlog, effective_min_pow_bits())
                     if mst.ok && !mst.revoked && !mst.frozen_equivocation {
                         << cand
                     }
@@ -172,7 +172,7 @@ pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
         }
         key_kv = 1
         cert_raw := strings.trim_space(&read_file_or_empty(home + "/device_cert.json"))
-        vc := verify_device_cert_json(&cert_raw, 1)
+        vc := verify_device_cert_json(&cert_raw, effective_min_pow_bits())
         if !vc.ok || vc.device_id != cfg.device_id || vc.owner_id != cfg.agent_id {
             << SendDmResult{rc: EXIT_AUTH, json: format_err_json("ERR_DEVICE_CERT", 0, "local device_cert.json invalid or mismatched", 0)}
         }
@@ -300,7 +300,7 @@ pub fn run_send_dm_json(opts &CliOpts, args []string) SendDmResult {
                     cnode := dldoc.get(dit, "cert")
                     if !dldoc.valid_node(cnode) { -> }
                     cstr := json_stringify_node(&dldoc, cnode)
-                    vc := verify_device_cert_json(&cstr, 1)
+                    vc := verify_device_cert_json(&cstr, effective_min_pow_bits())
                     if vc.ok && vc.owner_id == pid && vc.device_id.len > 0 && vc.device_id != dbox_target {
                         denv := seal_kem_envelope_with_opk(vc.device_ek_b64 + "", 1, "", "dropbox:" + vc.device_id, &dm_plain) >>> (err) {
                             _ := err

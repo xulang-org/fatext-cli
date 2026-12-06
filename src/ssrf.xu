@@ -55,6 +55,9 @@ pub fn resolve_ssrf_safe_url(raw_url &string, allow_local bool) SsrfCheckRes {
     if sc != "http" && sc != "https" {
         << ssrf_fail("unsupported scheme")
     }
+    if !allow_local && sc != "https" {
+        << ssrf_fail("https required for remote homeserver/federation targets")
+    }
     if u.username().len > 0 || u.has_password() || strings.contains(raw_url, "@") {
         << ssrf_fail("userinfo forbidden in url")
     }

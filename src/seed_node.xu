@@ -211,6 +211,33 @@ pub fn seed_check_agent_scope(st &SeedState, caller_id string, req_scope string)
     << rep.code == 200
 }
 
+pub fn seed_client_ip(c &http.Context) string {
+    ra := strings.trim_space(&c.remote_addr())
+    if ra.len == 0 { << "unknown" }
+    if strings.has_prefix(&ra, "[") {
+        rb := strings.index_of(&ra, "]")
+        if rb > 1 { << ra[1:rb] }
+    }
+    col := strings.last_index(&ra, ":")
+    if col > 0 && strings.index_of(&ra, ":") == col {
+        << ra[0:col]
+    }
+    << ra
+}
+
+pub fn seed_rate_limit_ok(st &SeedState, c &http.Context, bucket string, actor string, max_limit int) bool {
+    $win := st.ring_window_sec
+    if win <= 0 { win = 600 }
+    slot := time.now_time().unix() / win
+    $lim := max_limit
+    if lim <= 0 { lim = st.ring_quota }
+    if lim <= 0 { lim = 120 }
+    $key := strings.trim_space(&actor)
+    if key.len == 0 { key = seed_client_ip(c) }
+    rep := seed_store_call(st, STORE_QUOTA_TAKE, "rl:" + bucket + ":" + strconv.itoa(slot), key + "", "", lim)
+    << rep.code != 429
+}
+
 fn seed_verify_blind_ring_quota_custom(st &SeedState, c &http.Context, body &string, bucket_prefix string, max_limit int) int {
     rsig := strings.trim_space(&c.header("x-ring-sig"))
     rpks := strings.trim_space(&c.header("x-ring-pks"))

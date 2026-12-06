@@ -242,7 +242,7 @@ pub fn check_local_agent_scope(home string, required_scope string) bool {
         }
         << true
     }
-    dr := verify_agent_delegation_json(&raw, 1)
+    dr := verify_agent_delegation_json(&raw, effective_min_pow_bits())
     if !dr.ok { << false }
     req_all := "all"
     if str_in_list(&dr.scopes, &required_scope) || str_in_list(&dr.scopes, &req_all) { << true }
@@ -252,7 +252,7 @@ pub fn check_local_agent_scope(home string, required_scope string) bool {
 pub fn check_local_agent_needs_approval(home string, scope string) bool {
     raw := strings.trim_space(&read_file_or_empty(home + "/agent_delegation.json"))
     if raw.len == 0 { << false }
-    dr := verify_agent_delegation_json(&raw, 1)
+    dr := verify_agent_delegation_json(&raw, effective_min_pow_bits())
     if !dr.ok { << false }
     req_all := "all"
     << str_in_list(&dr.approval_scopes, &scope) || str_in_list(&dr.approval_scopes, &req_all)
@@ -260,7 +260,7 @@ pub fn check_local_agent_needs_approval(home string, scope string) bool {
 
 pub fn cmd_ctl(opts &CliOpts, args []string) int {
     if args.len == 0 {
-        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl <spawn|kill|list|verify-voucher|verify-delegation|approvals|fleet-sign|fleet-verify|2fa>", 0, EXIT_USAGE)
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext ctl <spawn|kill|list|verify-voucher|verify-delegation|approvals|hitl|fleet-sign|fleet-verify|2fa>", 0, EXIT_USAGE)
     }
     sub := args[0] + ""
     rest := slice_args(&args, 1)
@@ -271,6 +271,10 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
     }
     if sub == "approvals" {
         << cmd_ctl_approvals(opts, rest)
+    }
+
+    if sub == "hitl" {
+        << cmd_ctl_hitl(opts, rest)
     }
 
     if sub == "verify-delegation" {
@@ -285,7 +289,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         raw := os.read(fs.arg(0)) >>> (err) {
             << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
         }
-        dr := verify_agent_delegation_json(&raw, 1)
+        dr := verify_agent_delegation_json(&raw, effective_min_pow_bits())
         if !dr.ok {
             << emit_err(opts, dr.err_code + "", 0, dr.err_msg + "", 0, EXIT_CRYPTO)
         }
@@ -535,8 +539,8 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
         }
 
-        _ := merge_peer_microlog(home + "", &w_evs, 1)
-        _ := merge_peer_microlog(whome + "", &ctrl_mlog.events, 1)
+        _ := merge_peer_microlog(home + "", &w_evs, effective_min_pow_bits())
+        _ := merge_peer_microlog(whome + "", &ctrl_mlog.events, effective_min_pow_bits())
         append_ctl_index_line(home + "", "{\"commitment\":" + json.quote(&commit_hex) + ",\"created_at\":" + strconv.itoa(now) + ",\"label\":" + json.quote(&label_fl) + ",\"pk_id\":" + json.quote(&w_dk.pk_id_b64) + ",\"pow_bits\":" + strconv.itoa(bits) + ",\"worker_id\":" + json.quote(&worker_id) + "}")
 
         if !opts.offline && w_seeds.len > 0 {
@@ -594,11 +598,11 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             << emit_err(opts, "ERR_NOT_FOUND", 404, "pre-signed tombstone not found: " + err.msg(), 0, EXIT_NOT_FOUND)
         }
         evs := parse_events_json_array(&raw)
-        mst := verify_microlog_chain(&evs, 1)
+        mst := verify_microlog_chain(&evs, effective_min_pow_bits())
         if !mst.ok || !mst.revoked || mst.agent_id != wid {
             << emit_err(opts, "ERR_INVALID_TOMB", 0, "vaulted tombstone failed verification", 0, EXIT_CRYPTO)
         }
-        _ := merge_peer_microlog(home + "", &evs, 1)
+        _ := merge_peer_microlog(home + "", &evs, effective_min_pow_bits())
         $pub_cnt := 0
         if !opts.offline {
             pub_cnt = dht_publish_raw_tombstone(opts, home + "", &ctrl_cfg, wid + "", &evs)
@@ -661,7 +665,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
         }
         cm_raw := json_stringify_node(&doc, cm_node)
         cm_evs := parse_events_json_array(&cm_raw)
-        cm_st := verify_microlog_chain(&cm_evs, 1)
+        cm_st := verify_microlog_chain(&cm_evs, effective_min_pow_bits())
         if !cm_st.ok || cm_st.revoked || cm_st.agent_id != ctrl_id || !chain_has_kv_pk(&cm_st.events, ctrl_kv, &ctrl_pk_b64) {
             << emit_err(opts, "ERR_VOUCHER_CTRL_MLOG", 0, "controller microlog invalid, revoked, or key mismatch", 0, EXIT_CRYPTO)
         }
@@ -696,7 +700,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
                 << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
             }
             wevs := parse_events_json_array(&praw)
-            wst := verify_microlog_chain(&wevs, 1)
+            wst := verify_microlog_chain(&wevs, effective_min_pow_bits())
             if !wst.ok || wst.revoked || wst.agent_id != worker_id {
                 << emit_err(opts, "ERR_VOUCHER_WORKER_STATE", 0, "worker microlog invalid, revoked, or agent_id mismatch", 0, EXIT_CRYPTO)
             }

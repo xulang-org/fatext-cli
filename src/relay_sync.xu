@@ -160,7 +160,7 @@ pub fn verify_live_relay_handshake_with_home(
     }
     if expected_pk_b64.len == 0 {
         evs := parse_events_json_array(&r.body)
-        mst := verify_microlog_chain(&evs, 1)
+        mst := verify_microlog_chain(&evs, effective_min_pow_bits())
         if !mst.ok || mst.revoked || mst.agent_id != rid || mst.pk_id_b64 != pk_b64 {
             << RelayLiveRes{ok: false, equivocation: false, err_code: "ERR_RELAY_MICROLOG", err_msg: "unpinned seed failed microlog verification", relay_id: rid, pk_id_b64: pk_b64, tier: tier, region: region}
         }

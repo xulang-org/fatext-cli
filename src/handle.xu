@@ -92,7 +92,7 @@ pub fn resolve_and_verify_handle(raw_ref string, timeout_sec int, home string) R
     rt := doc.root()
     claimed_id := json_str_or(&doc, doc.get(rt, "agent_id"), "")
     ps := json_stringify_node(&doc, doc.get(rt, "profile"))
-    vp := verify_signed_profile_json(&ps, 1)
+    vp := verify_signed_profile_json(&ps, effective_min_pow_bits())
     if !vp.ok || vp.agent_id != claimed_id {
         << handle_fail("ERR_HANDLE_SIG_INVALID", "profile signature failed verification during handle resolve")
     }
@@ -105,7 +105,7 @@ pub fn resolve_and_verify_handle(raw_ref string, timeout_sec int, home string) R
         << handle_fail("ERR_HANDLE_BINDING_MISMATCH", "signed profile homeserver does not bind to queried domain")
     }
     evs := parse_events_json_array(&ps)
-    mst := merge_peer_microlog(home + "", &evs, 1)
+    mst := merge_peer_microlog(home + "", &evs, effective_min_pow_bits())
     if !mst.ok || mst.revoked || mst.frozen_equivocation {
         << handle_fail("ERR_IDENTITY_REVOKED", "resolved identity is revoked or equivocated")
     }

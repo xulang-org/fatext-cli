@@ -19,6 +19,18 @@ pub const EXIT_EQUIVOCATION = 9
 pub const CROCKFORD_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
 pub const DEFAULT_POW_BITS = 22
 
+pub fn effective_min_pow_bits() int {
+    raw := strings.trim_space(&os.getenv("FATEXT_MIN_POW_BITS"))
+    if raw.len > 0 {
+        v := strconv.atoi(&raw) >>> (err) {
+            _ := err
+            << DEFAULT_POW_BITS
+        }
+        if v >= 1 && v <= 28 { << v }
+    }
+    << DEFAULT_POW_BITS
+}
+
 pub fn sch_http() string { << "http" + ":" + "//" }
 pub fn sch_https() string { << "https" + ":" + "//" }
 pub fn sch_ws() string { << "ws" + ":" + "//" }

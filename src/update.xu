@@ -141,9 +141,12 @@ pub fn cmd_update(opts &CliOpts, args []string) int {
             << emit_err(opts, "ERR_PROTO", 0, "invalid /.well-known/fatext.json", 0, EXIT_ERROR)
         }
         rt := doc.root()
-        fp := json_str_or(&doc, doc.get(rt, "release_key_fingerprint"), "")
-        if fp.len > 0 && fp != OFFICIAL_RELEASE_KEY_FP {
-            << emit_err(opts, "ERR_RELEASE_KEY_MISMATCH", 0, "static site release_key_fingerprint mismatch", 0, EXIT_CRYPTO)
+        $fp := json_str_or(&doc, doc.get(rt, "official_release_key_fp"), "")
+        if fp.len == 0 {
+            fp = json_str_or(&doc, doc.get(rt, "release_key_fingerprint"), "")
+        }
+        if fp.len == 0 || fp != OFFICIAL_RELEASE_KEY_FP {
+            << emit_err(opts, "ERR_RELEASE_KEY_MISMATCH", 0, "static site official_release_key_fp missing or mismatch", 0, EXIT_CRYPTO)
         }
         ver := json_str_or(&doc, doc.get(rt, "latest_cli_version"), CLI_VERSION)
         println("{\"current_version\":" + json.quote(&CLI_VERSION) + ",\"latest_version\":" + json.quote(&ver) + ",\"ok\":true,\"release_key_fp\":" + json.quote(&OFFICIAL_RELEASE_KEY_FP) + ",\"site\":" + json.quote(&site) + "}")

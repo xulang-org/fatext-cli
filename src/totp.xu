@@ -265,7 +265,11 @@ pub fn cmd_ctl_2fa(opts &CliOpts, args []string) int {
         }
         rem := totp_remaining_sec(now)
         uri := build_otpauth_uri(cfg.agent_id + "", sec_b32 + "")
-        println("{\"code\":" + json.quote(&code) + ",\"controller_id\":" + json.quote(&cfg.agent_id) + ",\"ok\":true,\"otpauth_uri\":" + json.quote(&uri) + ",\"remaining_sec\":" + strconv.itoa(rem) + ",\"secret_b32\":" + json.quote(&sec_b32) + "}")
+        uri_p := home + "/totp_uri.txt"
+        write_quiet(uri_p + "", uri + "\n")
+        chmod_quiet(uri_p + "", 384)
+        tp := totp_path(home + "")
+        println("{\"code\":" + json.quote(&code) + ",\"controller_id\":" + json.quote(&cfg.agent_id) + ",\"ok\":true,\"otpauth_uri_path\":" + json.quote(&uri_p) + ",\"remaining_sec\":" + strconv.itoa(rem) + ",\"secret_redacted\":true,\"totp_path\":" + json.quote(&tp) + "}")
         << EXIT_OK
     }
 

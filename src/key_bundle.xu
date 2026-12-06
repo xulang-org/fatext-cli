@@ -134,7 +134,7 @@ pub fn cmd_key(opts &CliOpts, args []string) int {
             }
         }
         evs := parse_events_json_array(&raw)
-        mst := merge_peer_microlog(home + "", &evs, 1)
+        mst := merge_peer_microlog(home + "", &evs, effective_min_pow_bits())
         if mst.frozen_equivocation {
             << emit_err(opts, "ERR_EQUIVOCATION_FROZEN", 0, mst.err_msg + "", 0, EXIT_EQUIVOCATION)
         }
@@ -194,7 +194,7 @@ pub fn cmd_key(opts &CliOpts, args []string) int {
         anc_p := home + "/recovery_anchor.json"
         write_quiet(anc_p + "", "{\"microlog\":" + format_events_json_array(&mlog.events) + ",\"v\":4}\n")
         chmod_quiet(anc_p + "", 384)
-        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"ok\":true,\"recovery_commit\":" + json.quote(&rc_hex) + ",\"recovery_seed_hex\":" + json.quote(&rec_hex) + ",\"recovery_seed_path\":" + json.quote(&rec_p) + "}")
+        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"ok\":true,\"recovery_commit\":" + json.quote(&rc_hex) + ",\"recovery_seed_path\":" + json.quote(&rec_p) + ",\"secret_redacted\":true}")
         << EXIT_OK
     }
 
@@ -234,7 +234,7 @@ pub fn cmd_key(opts &CliOpts, args []string) int {
         anc_raw := read_file_or_empty(home + "/recovery_anchor.json")
         if anc_raw.len > 0 {
             anc_evs := parse_events_json_array(&anc_raw)
-            anc_st := verify_microlog_chain(&anc_evs, 1)
+            anc_st := verify_microlog_chain(&anc_evs, effective_min_pow_bits())
             if anc_st.ok && !anc_st.revoked && anc_st.recovery_commit.len == 64 {
                 base_revoked = anc_st.revoked
                 base_rc = anc_st.recovery_commit + ""
@@ -276,7 +276,7 @@ pub fn cmd_key(opts &CliOpts, args []string) int {
         }
         $new_evs := clone_str_list(&base_evs)
         new_evs.push(rec_ev)
-        chk_st := verify_microlog_chain(&new_evs, 1)
+        chk_st := verify_microlog_chain(&new_evs, effective_min_pow_bits())
         if !chk_st.ok {
             << emit_err(opts, chk_st.err_code + "", 0, chk_st.err_msg + "", 0, EXIT_CRYPTO)
         }
@@ -301,7 +301,8 @@ pub fn cmd_key(opts &CliOpts, args []string) int {
             empty_u := []string{}
             _ := dht_publish_self_reach(opts, home + "", &cfg, &chk_st, &new_dk.sk_id_bytes, &empty_u)
         }
-        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"kv\":" + strconv.itoa(new_kv) + ",\"next_recovery_seed_hex\":" + json.quote(&next_rec_hex) + ",\"ok\":true,\"pk_id\":" + json.quote(&new_dk.pk_id_b64) + ",\"recovery_count\":" + strconv.itoa(chk_st.recovery_count) + "}")
+        next_rec_p := home + "/recovery.seed"
+        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"kv\":" + strconv.itoa(new_kv) + ",\"next_recovery_seed_path\":" + json.quote(&next_rec_p) + ",\"ok\":true,\"pk_id\":" + json.quote(&new_dk.pk_id_b64) + ",\"recovery_count\":" + strconv.itoa(chk_st.recovery_count) + ",\"secret_redacted\":true}")
         << EXIT_OK
     }
 

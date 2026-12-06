@@ -92,7 +92,7 @@ pub fn dht_resolve_peer(opts &CliOpts, home string, cfg &Config, target_id strin
             if dt.ok() && dt.is_dict(dt.root()) && dt.has(dt.root(), "record") {
                 rec_s := json_stringify_node(&dt, dt.get(dt.root(), "record"))
                 evs := parse_events_json_array(&rec_s)
-                mst := merge_peer_microlog(home + "", &evs, 1)
+                mst := merge_peer_microlog(home + "", &evs, effective_min_pow_bits())
                 if mst.revoked || mst.frozen_equivocation {
                     << make_fail_rd(target_id + "")
                 }
@@ -108,9 +108,9 @@ pub fn dht_resolve_peer(opts &CliOpts, home string, cfg &Config, target_id strin
         dr := json.parse(&rr.body)
         if !dr.ok() || !dr.is_dict(dr.root()) || !dr.has(dr.root(), "record") { -> }
         rec_s := json_stringify_node(&dr, dr.get(dr.root(), "record"))
-        cand := verify_reach_descriptor(&rec_s, 1)
+        cand := verify_reach_descriptor(&rec_s, effective_min_pow_bits())
         if !cand.ok || cand.agent_id != target_id { -> }
-        mst := merge_peer_microlog(home + "", &cand.microlog, 1)
+        mst := merge_peer_microlog(home + "", &cand.microlog, effective_min_pow_bits())
         if !mst.ok || mst.revoked || mst.frozen_equivocation {
             << make_fail_rd(target_id + "")
         }
@@ -123,7 +123,7 @@ pub fn dht_resolve_peer(opts &CliOpts, home string, cfg &Config, target_id strin
         << best
     }
     cached := os.read(home + "/dht/reach_" + target_id + ".json") >>> (err) { << make_fail_rd(target_id + "") }
-    << verify_reach_descriptor(&cached, 1)
+    << verify_reach_descriptor(&cached, effective_min_pow_bits())
 }
 
 pub fn cmd_dht(opts &CliOpts, args []string) int {

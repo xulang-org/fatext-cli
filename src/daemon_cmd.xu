@@ -1,17 +1,48 @@
 @main
 
+#crypto/tls
 #encoding/json
 #flag
 #net/http
+#os
+#os/signal
 #strconv
 #strings
 #time
+
+fn listen_is_loopback(addr &string) bool {
+    a := strings.to_lower(&strings.trim_space(addr))
+    << strings.has_prefix(&a, "127.0.0.1:") || strings.has_prefix(&a, "localhost:") || strings.has_prefix(&a, "[::1]:")
+}
+
+fn ignore_sigpipe_quiet() {
+    _ := signal.ignore(signal.SIGPIPE) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn tls_netpoll_keeper(stop_ch chan int, interval_ns int) {
+    while true {
+        select {
+            _ := <-stop_ch { << }
+            else {}
+        }
+        time.sleep(interval_ns)
+    }
+}
+
+fn tls_netpoll_kick() {
+}
 
 pub fn cmd_daemon(opts &CliOpts, args []string) int {
     $fs := flag.new_set("daemon")
     fs.define_bool("seed", false, "Run as public/private Seed + Drop-Box + WebSocket Relay node")
     fs.define_bool("homeserver", false, "Run as Federated Social Homeserver (alias for --seed)")
     fs.define_string("listen", "127.0.0.1:19440", "Listen host:port for --seed/--homeserver HTTP/WS server")
+    fs.define_string("tls-cert", "", "Path to TLS server certificate PEM file for HTTPS Homeserver")
+    fs.define_string("tls-key", "", "Path to TLS server private key PEM file for HTTPS Homeserver")
+    fs.define_bool("allow-insecure-http", false, "Allow non-loopback plaintext HTTP listener (only behind TLS reverse proxy)")
     fs.define_int("ring-quota", 120, "Scoped bLSAG Drop-Box requests per window per key_image")
     fs.define_int("ring-window", 600, "Scoped bLSAG quota window in seconds")
     fs.define_int("opk-claim-limit", 8, "Maximum OPK claims per caller per window")
@@ -27,9 +58,12 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
     fs.define_string("region", "local", "Geographic region tag")
     fs.define_bool("once", false, "Run one peer DHT publish + inbox poll cycle and exit")
     fs.define_int("interval", 15, "Peer polling interval in seconds")
-    rc := parse_flags(opts, $&fs, args, false, "usage: fatext daemon [--seed|--homeserver --listen 127.0.0.1:19440] [--once]")
+    rc := parse_flags(opts, $&fs, args, false, "usage: fatext daemon [--seed|--homeserver --listen 127.0.0.1:19440 --tls-cert cert.pem --tls-key key.pem] [--once]")
     seed_fl := fs.get_bool("seed") || fs.get_bool("homeserver")
     listen_fl := fs.get_string("listen")
+    tls_cert_fl := strings.trim_space(&fs.get_string("tls-cert"))
+    tls_key_fl := strings.trim_space(&fs.get_string("tls-key"))
+    allow_insecure_fl := fs.get_bool("allow-insecure-http")
     quota_fl := fs.get_int("ring-quota")
     win_fl := fs.get_int("ring-window")
     opk_lim_fl := fs.get_int("opk-claim-limit")
@@ -47,6 +81,7 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
     interval_fl := fs.get_int("interval")
     if rc == FLAG_HELP { << EXIT_OK }
     if rc != FLAG_OK { << EXIT_USAGE }
+    ignore_sigpipe_quiet()
 
     home := resolve_home_dir(opts)
     cfg := load_config(home + "") >>> (err) {
@@ -68,6 +103,25 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
         if addr.len == 0 {
             << emit_err(opts, "ERR_USAGE", 0, "--listen cannot be empty", 0, EXIT_USAGE)
         }
+        has_cert := tls_cert_fl.len > 0
+        has_key := tls_key_fl.len > 0
+        if has_cert != has_key {
+            << emit_err(opts, "ERR_USAGE", 0, "both --tls-cert and --tls-key must be provided together", 0, EXIT_USAGE)
+        }
+        use_tls := has_cert && has_key
+        if !use_tls && !listen_is_loopback(&addr) && !allow_insecure_fl {
+            << emit_err(opts, "ERR_TLS_REQUIRED", 0, "non-loopback Homeserver requires --tls-cert and --tls-key (or --allow-insecure-http behind TLS proxy)", 0, EXIT_AUTH)
+        }
+        $cert_pem := ""
+        $key_pem := ""
+        if use_tls {
+            cert_pem = os.read(tls_cert_fl + "") >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, "failed reading --tls-cert: " + err.msg(), 0, EXIT_ERROR)
+            }
+            key_pem = os.read(tls_key_fl + "") >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, "failed reading --tls-key: " + err.msg(), 0, EXIT_ERROR)
+            }
+        }
         $rq := quota_fl
         if rq <= 0 { rq = 120 }
         $rw := win_fl
@@ -78,7 +132,11 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
         if mpow < 1 { mpow = 1 }
         $hs_url := pub_url_fl + ""
         if hs_url.len == 0 {
-            hs_url = sch_http() + addr
+            if use_tls {
+                hs_url = sch_https() + addr
+            } else {
+                hs_url = sch_http() + addr
+            }
         }
         $smode := mode_fl + ""
         if smode != "official" { smode = "selfhosted" }
@@ -130,10 +188,27 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
             << emit_err(opts, "ERR_LISTEN", 0, err.msg(), 0, EXIT_NETWORK)
         }
         if !opts.quiet {
-            eprintln("{\"listen\":" + json.quote(&addr) + ",\"mode\":\"seed\",\"ok\":true,\"pk_id\":" + json.quote(&mlog.pk_id_b64) + ",\"relay_id\":" + json.quote(&cfg.agent_id) + ",\"v\":4}")
+            eprintln("{\"listen\":" + json.quote(&addr) + ",\"mode\":\"seed\",\"ok\":true,\"pk_id\":" + json.quote(&mlog.pk_id_b64) + ",\"relay_id\":" + json.quote(&cfg.agent_id) + ",\"tls\":" + json_bool_lit(use_tls) + ",\"v\":4}")
         }
-        _ := http.serve_with_state_result(&srv, st, clone_seed_state, handle_seed_http, http.server_options()) >>> (err) {
-            << emit_err(opts, "ERR_SERVER", 0, err.msg(), 0, EXIT_NETWORK)
+        if use_tls {
+            $tcfg := tls.new_config("")
+            tcfg.cert_pem = cert_pem + ""
+            tcfg.key_pem = key_pem + ""
+            tcfg.set_next_protos(["http/1.1"])
+            tls_keep_stop := chan int{cap: 1}
+            xu tls_netpoll_keeper(tls_keep_stop, 200000000)
+            xu tls_netpoll_keeper(tls_keep_stop, 300000000)
+            time.sleep(5000000)
+            xu tls_netpoll_kick()
+            tls_err := http.serve_tls_with_state_result(&srv, &tcfg, clone_seed_state(&st), clone_seed_state, handle_seed_http, http.server_options())
+            close(tls_keep_stop)
+            if tls_err.len > 0 {
+                << emit_err(opts, "ERR_SERVER", 0, tls_err, 0, EXIT_NETWORK)
+            }
+        } else {
+            _ := http.serve_with_state_result(&srv, clone_seed_state(&st), clone_seed_state, handle_seed_http, http.server_options()) >>> (err) {
+                << emit_err(opts, "ERR_SERVER", 0, err.msg(), 0, EXIT_NETWORK)
+            }
         }
         << EXIT_OK
     }

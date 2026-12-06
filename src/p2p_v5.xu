@@ -239,7 +239,7 @@ pub fn cmd_p2p(opts &CliOpts, args []string) int {
                     prt := pd.root()
                     if json_str_or(&pd, pd.get(prt, "sid"), "") != sid { -> }
                     evs := parse_events_json_array(&pt)
-                    mst := merge_peer_microlog(home + "", &evs, 1)
+                    mst := merge_peer_microlog(home + "", &evs, effective_min_pow_bits())
                     if !mst.ok || mst.revoked || mst.frozen_equivocation || mst.agent_id != peer_id { -> }
                     kct_b64 := json_str_or(&pd, pd.get(prt, "kem_ct_eph"), "")
                     cands_n := pd.get(prt, "candidates")
@@ -325,7 +325,7 @@ pub fn cmd_p2p(opts &CliOpts, args []string) int {
                     cand_sid := json_str_or(&pd, pd.get(prt, "sid"), "")
                     if sess_fl.len > 0 && cand_sid != sess_fl { -> }
                     evs := parse_events_json_array(&pt)
-                    mst := merge_peer_microlog(home + "", &evs, 1)
+                    mst := merge_peer_microlog(home + "", &evs, effective_min_pow_bits())
                     if !mst.ok || mst.revoked || mst.frozen_equivocation || mst.agent_id != peer_id { -> }
                     ek_b := json_str_or(&pd, pd.get(prt, "ek_eph"), "")
                     cands_n := pd.get(prt, "candidates")

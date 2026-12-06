@@ -72,7 +72,8 @@ pub fn cmd_pair(opts &CliOpts, args []string) int {
         }
         empty_udps := []string{}
         _ := dht_publish_self_reach(opts, home + "", &cfg, &mlog, &dk.sk_id_bytes, &empty_udps)
-        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"code\":" + json.quote(&code) + ",\"ok\":true,\"secret_b32\":" + json.quote(&b32_sec) + "}")
+        sec_p := home + "/pair_totp.sec"
+        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"code\":" + json.quote(&code) + ",\"ok\":true,\"secret_path\":" + json.quote(&sec_p) + ",\"secret_redacted\":true}")
         << EXIT_OK
     }
 
@@ -161,7 +162,7 @@ pub fn cmd_pair(opts &CliOpts, args []string) int {
                         << emit_err(opts, "ERR_PAIR_TOTP", 403, "invalid 6-digit TOTP pairing code", 0, EXIT_AUTH)
                     }
                     evs := parse_events_json_array(&pt)
-                    mst := merge_peer_microlog(home + "", &evs, 1)
+                    mst := merge_peer_microlog(home + "", &evs, effective_min_pow_bits())
                     if mst.ok && !mst.revoked {
                         paired_peer = mst.agent_id + ""
                         csec_hex := json_str_or(&pd, pd.get(pd.root(), "contact_secret"), "")

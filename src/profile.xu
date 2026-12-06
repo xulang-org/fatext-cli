@@ -324,7 +324,7 @@ pub fn cmd_profile(opts &CliOpts, args []string) int {
                 doc := json.parse(&r.body)
                 if doc.ok() && doc.has(doc.root(), "profile") {
                     ps := json_stringify_node(&doc, doc.get(doc.root(), "profile"))
-                    vp := verify_signed_profile_json(&ps, 1)
+                    vp := verify_signed_profile_json(&ps, effective_min_pow_bits())
                     if vp.ok {
                         println(r.body)
                         << EXIT_OK

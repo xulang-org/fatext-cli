@@ -14,6 +14,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "build", "fatext")
 HTTP_PREF = "http" + ":" + "//"
+os.environ.setdefault("FATEXT_MIN_POW_BITS", "10")
 
 
 def run_cli(args, home=None, seeds=None, stdin_data=None, timeout=20):
@@ -342,8 +343,22 @@ def main():
         prof_mcp = json.loads(mlines[3]["result"]["content"][0]["text"])
         assert prof_mcp["verified"] is True and prof_mcp["profile"]["display_name"] == "Alice"
         dm_mcp = json.loads(mlines[4]["result"]["content"][0]["text"])
-        assert dm_mcp["ok"] is True and dm_mcp["to"] == alice["agent_id"]
-        print("  -> [5] PASS (Cross-server room, full restart persistence, onion OPK blind DM, hardened MCP tools)")
+        # Default fail-closed HITL gate: first send_dm MUST be denied with hash-only req_id (ZERO plaintext!)
+        assert dm_mcp["ok"] is False and dm_mcp["code"] == "ERR_HITL_APPROVAL_REQUIRED" and dm_mcp["decision"] == "deny"
+        assert "mcp-clean-dm" not in json.dumps(dm_mcp) and dm_mcp["plaintext_omitted"] is True
+        pend_raw = open(os.path.join(h_bob, "hitl_pending.json")).read()
+        assert "mcp-clean-dm" not in pend_raw, "HITL pending file must NEVER store plaintext!"
+        # Approve via `ctl hitl approve <req_id>` -> retry MCP send_dm succeeds!
+        app_res = must_ok(["ctl", "hitl", "approve", dm_mcp["req_id"]], home=h_bob)
+        assert app_res["approved"] is True
+        mcp_retry = run_cli(
+            ["mcp"], home=h_bob, seeds=[u_off],
+            stdin_data=json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "fatext_send_dm", "arguments": {"peer_id": alice["agent_id"], "text": "mcp-clean-dm"}}}) + "\n",
+        )
+        assert mcp_retry.returncode == 0
+        dm_mcp_ok = json.loads(json.loads(mcp_retry.stdout.strip())["result"]["content"][0]["text"])
+        assert dm_mcp_ok["ok"] is True and dm_mcp_ok["to"] == alice["agent_id"]
+        print("  -> [5] PASS (Cross-server room, full restart persistence, onion OPK blind DM, fail-closed HITL MCP tools)")
 
         print("\nALL FATEXT v4.1 FEDERATED HOMESERVER & HARDENING E2E GATES PASSED!")
     finally:

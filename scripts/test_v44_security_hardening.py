@@ -69,12 +69,12 @@ def parse_last_json(res):
     return {}
 
 
-def http_req(url, method="GET", data=None, headers=None, ssl_ctx=None):
+def http_req(url, method="GET", data=None, headers=None, ssl_ctx=None, timeout=15):
     hdrs = headers or {}
     raw = data.encode("utf-8") if isinstance(data, str) else data
     req = urllib.request.Request(url, data=raw, method=method, headers=hdrs)
     try:
-        with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
             return resp.status, dict(resp.headers), resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read().decode("utf-8", errors="replace")
@@ -104,7 +104,7 @@ def start_homeserver(home, port, extra_flags=None, use_https=False, ssl_ctx=None
             out, err = proc.communicate(timeout=2)
             raise RuntimeError(f"Homeserver exited early rc={proc.returncode}: {out} {err}")
         try:
-            st, _, body = http_req(f"{url}/v4/status", ssl_ctx=ssl_ctx)
+            st, _, body = http_req(f"{url}/v4/status", ssl_ctx=ssl_ctx, timeout=3)
             if st == 200 and json.loads(body).get("ok") is True:
                 return proc, url
         except Exception:
@@ -243,8 +243,8 @@ def test_tls_enforcement(tmp, procs):
                 pass
             finally:
                 raw_s.close()
-        for _ in range(5):
-            st_p, _, body_p = http_req(f"{url_https}/v4/status", headers={"Connection": "close"}, ssl_ctx=insecure_ssl)
+        for _ in range(15):
+            st_p, _, body_p = http_req(f"{url_https}/v4/status", headers={"Connection": "close"}, ssl_ctx=insecure_ssl, timeout=10)
             assert st_p == 200 and json.loads(body_p)["ok"] is True
             assert p_https.poll() is None, f"TLS Homeserver exited after abrupt client disconnect rc={p_https.returncode}"
         p_https.terminate()

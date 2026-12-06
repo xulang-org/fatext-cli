@@ -5,6 +5,7 @@
 #flag
 #net/http
 #os
+#os/signal
 #strconv
 #strings
 #time
@@ -12,6 +13,13 @@
 fn listen_is_loopback(addr &string) bool {
     a := strings.to_lower(&strings.trim_space(addr))
     << strings.has_prefix(&a, "127.0.0.1:") || strings.has_prefix(&a, "localhost:") || strings.has_prefix(&a, "[::1]:")
+}
+
+fn ignore_sigpipe_quiet() {
+    _ := signal.ignore(signal.SIGPIPE) >>> (err) {
+        _ := err
+        <<
+    }
 }
 
 pub fn cmd_daemon(opts &CliOpts, args []string) int {
@@ -60,6 +68,7 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
     interval_fl := fs.get_int("interval")
     if rc == FLAG_HELP { << EXIT_OK }
     if rc != FLAG_OK { << EXIT_USAGE }
+    ignore_sigpipe_quiet()
 
     home := resolve_home_dir(opts)
     cfg := load_config(home + "") >>> (err) {

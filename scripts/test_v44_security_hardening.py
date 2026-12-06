@@ -232,6 +232,21 @@ def test_tls_enforcement(tmp, procs):
         procs.append(p_https)
         st_s, _, body_s = http_req(f"{url_https}/v4/status", ssl_ctx=insecure_ssl)
         assert st_s == 200 and json.loads(body_s)["ok"] is True
+
+        # Abrupt TLS client disconnects (broken pipe / RST / partial ClientHello) must NOT crash Homeserver with SIGPIPE
+        for _ in range(5):
+            raw_s = socket.create_connection(("127.0.0.1", port_https), timeout=5)
+            try:
+                raw_s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                raw_s.sendall(b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00")
+            except OSError:
+                pass
+            finally:
+                raw_s.close()
+        for _ in range(5):
+            st_p, _, body_p = http_req(f"{url_https}/v4/status", headers={"Connection": "close"}, ssl_ctx=insecure_ssl)
+            assert st_p == 200 and json.loads(body_p)["ok"] is True
+            assert p_https.poll() is None, f"TLS Homeserver exited after abrupt client disconnect rc={p_https.returncode}"
         p_https.terminate()
     p_insec.terminate()
     print("[2] PASS: TLS enforcement, --allow-insecure-http, and HTTPS listener verified.")

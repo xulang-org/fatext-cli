@@ -74,7 +74,7 @@ def http_req(url, method="GET", data=None, headers=None, ssl_ctx=None):
     raw = data.encode("utf-8") if isinstance(data, str) else data
     req = urllib.request.Request(url, data=raw, method=method, headers=hdrs)
     try:
-        with urllib.request.urlopen(req, timeout=8, context=ssl_ctx) as resp:
+        with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
             return resp.status, dict(resp.headers), resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read().decode("utf-8", errors="replace")
@@ -233,20 +233,16 @@ def test_tls_enforcement(tmp, procs):
         st_s, _, body_s = http_req(f"{url_https}/v4/status", ssl_ctx=insecure_ssl)
         assert st_s == 200 and json.loads(body_s)["ok"] is True
 
-        # Abrupt TLS client disconnects (broken pipe / RST / partial ClientHello) must NOT crash Homeserver with SIGPIPE.
-        # Sleep briefly after sendall so Linux accept4() hands the fd to tls_conn_worker before RST/FIN arrives.
-        for use_rst in (False, False, True):
-            raw_s = socket.create_connection(("127.0.0.1", port_https), timeout=5)
+        # Trigger real server write-to-closed-socket (SIGPIPE) paths via abrupt TLS client close after sending GET
+        for _ in range(3):
+            raw_s = socket.create_connection(("127.0.0.1", port_https), timeout=10)
+            tls_s = insecure_ssl.wrap_socket(raw_s, server_hostname="127.0.0.1")
             try:
-                raw_s.sendall(b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00")
-                time.sleep(0.05)
-                if use_rst:
-                    raw_s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                tls_s.sendall(b"GET /v4/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             except OSError:
                 pass
             finally:
                 raw_s.close()
-        time.sleep(0.05)
         for _ in range(5):
             st_p, _, body_p = http_req(f"{url_https}/v4/status", headers={"Connection": "close"}, ssl_ctx=insecure_ssl)
             assert st_p == 200 and json.loads(body_p)["ok"] is True

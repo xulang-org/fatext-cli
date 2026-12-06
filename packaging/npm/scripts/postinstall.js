@@ -9,8 +9,8 @@ const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
 
-const OFFICIAL_ED25519_PUB_B64 = "1bBSs9Lun+FP1Dl427VNkjNyo/h9t2MipXuBNutSCpM=";
-const OFFICIAL_KEY_PIN_FP = "SHA256:X6y/SvcN6UuuEEOtAAHwTkO63V+5dAsIvbJokjYs6k8=";
+const OFFICIAL_ED25519_PUB_B64 = "mX5WRLYV73ppLM2k5t9DZtqSB58GlrItWdiu4HJMySc=";
+const OFFICIAL_KEY_PIN_FP = "SHA256:s8diHkv3wVKhSxvoB+SNb3IJaZ7BNMVEsxtyt/uFTD0=";
 const DEFAULT_DL_BASE = "https://fatext.com/dl";
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const RELEASE_SUMS_DOMAIN = Buffer.from("fatext-v4-release-sums\n", "utf8");

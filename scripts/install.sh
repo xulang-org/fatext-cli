@@ -6,8 +6,8 @@ set -euo pipefail
 # Usage: curl -fsSL https://fatext.com/dl/install.sh -o install.sh && less install.sh && bash install.sh
 
 BASE_URL="${FATEXT_DL_BASE:-https://fatext.com/dl}"
-OFFICIAL_ED25519_PUB_B64="${FATEXT_OFFICIAL_ED25519_PUB_B64:-1bBSs9Lun+FP1Dl427VNkjNyo/h9t2MipXuBNutSCpM=}"
-OFFICIAL_KEY_PIN_FP="${FATEXT_OFFICIAL_KEY_FP:-SHA256:X6y/SvcN6UuuEEOtAAHwTkO63V+5dAsIvbJokjYs6k8=}"
+OFFICIAL_ED25519_PUB_B64="${FATEXT_OFFICIAL_ED25519_PUB_B64:-mX5WRLYV73ppLM2k5t9DZtqSB58GlrItWdiu4HJMySc=}"
+OFFICIAL_KEY_PIN_FP="${FATEXT_OFFICIAL_KEY_FP:-SHA256:s8diHkv3wVKhSxvoB+SNb3IJaZ7BNMVEsxtyt/uFTD0=}"
 INSTALL_DIR="${FATEXT_INSTALL_DIR:-/usr/local/bin}"
 VERSION="${FATEXT_VERSION:-latest}"
 

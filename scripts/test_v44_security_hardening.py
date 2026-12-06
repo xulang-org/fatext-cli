@@ -27,7 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "build", "fatext")
 HTTP_PREF = "http" + ":" + "//"
 HTTPS_PREF = "https" + ":" + "//"
-OFFICIAL_KEY_PIN_FP = "SHA256:X6y/SvcN6UuuEEOtAAHwTkO63V+5dAsIvbJokjYs6k8="
+OFFICIAL_KEY_PIN_FP = "SHA256:s8diHkv3wVKhSxvoB+SNb3IJaZ7BNMVEsxtyt/uFTD0="
 os.environ.setdefault("FATEXT_MIN_POW_BITS", "4")
 
 

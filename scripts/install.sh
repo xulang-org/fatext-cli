@@ -42,8 +42,8 @@ curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${tmp}/SHA256SUMS"
 if [ "${FATEXT_INSECURE_SKIP_SIG:-0}" = "1" ]; then
   echo "Warning: skipping Ed25519 signature verification because FATEXT_INSECURE_SKIP_SIG=1" >&2
 else
-  if ! command -v openssl >/dev/null 2>&1; then
-    echo "Error: openssl is required to verify official Ed25519 signature" >&2
+  if ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+    echo "Error: openssl or python3 is required to verify official Ed25519 signature" >&2
     exit 1
   fi
   if ! curl -fsSL "${BASE_URL}/SHA256SUMS.sig" -o "${tmp}/SHA256SUMS.sig"; then
@@ -52,8 +52,19 @@ else
   fi
 
   # Decode pinned 32-byte raw Ed25519 public key and verify fingerprint
-  printf '%s' "$OFFICIAL_ED25519_PUB_B64" | openssl base64 -d -A > "${tmp}/pub.raw"
-  actual_fp="SHA256:$(openssl dgst -sha256 -binary "${tmp}/pub.raw" | openssl base64 -A)"
+  if command -v openssl >/dev/null 2>&1; then
+    printf '%s' "$OFFICIAL_ED25519_PUB_B64" | openssl base64 -d -A > "${tmp}/pub.raw"
+    actual_fp="SHA256:$(openssl dgst -sha256 -binary "${tmp}/pub.raw" | openssl base64 -A)"
+  else
+    actual_fp="$(python3 - "$OFFICIAL_ED25519_PUB_B64" "${tmp}/pub.raw" <<'PY'
+import base64, hashlib, sys
+raw = base64.b64decode(sys.argv[1].strip(), validate=True)
+assert len(raw) == 32
+open(sys.argv[2], "wb").write(raw)
+print("SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii"))
+PY
+)"
+  fi
   if [ "$actual_fp" != "$OFFICIAL_KEY_PIN_FP" ]; then
     echo "Error: official Ed25519 key fingerprint mismatch (expected=${OFFICIAL_KEY_PIN_FP} actual=${actual_fp})" >&2
     exit 1
@@ -62,15 +73,28 @@ else
 
   # Wrap raw 32-byte Ed25519 key into SubjectPublicKeyInfo DER -> PEM
   # Prefix: 30 2a 30 05 06 03 2b 65 70 03 21 00
-  printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00' > "${tmp}/pub.der"
+  printf '\060\052\060\005\006\003\053\145\160\003\041\000' > "${tmp}/pub.der"
   cat "${tmp}/pub.raw" >> "${tmp}/pub.der"
-  openssl pkey -pubin -inform DER -in "${tmp}/pub.der" -out "${tmp}/official_ed25519.pem" 2>/dev/null
 
-  openssl base64 -d -A -in "${tmp}/SHA256SUMS.sig" -out "${tmp}/sig.bin" 2>/dev/null || cp "${tmp}/SHA256SUMS.sig" "${tmp}/sig.bin"
+  sig_clean="$(tr -d '\r\n ' < "${tmp}/SHA256SUMS.sig")"
+  if command -v openssl >/dev/null 2>&1; then
+    printf '%s' "$sig_clean" | openssl base64 -d -A > "${tmp}/sig.bin" 2>/dev/null || cp "${tmp}/SHA256SUMS.sig" "${tmp}/sig.bin"
+  else
+    python3 - "$sig_clean" "${tmp}/SHA256SUMS.sig" "${tmp}/sig.bin" <<'PY'
+import base64, sys
+try:
+    raw = base64.b64decode(sys.argv[1], validate=True)
+except Exception:
+    raw = open(sys.argv[2], "rb").read()
+open(sys.argv[3], "wb").write(raw)
+PY
+  fi
   printf 'fatext-v4-release-sums\n' > "${tmp}/signed_payload.bin"
   cat "${tmp}/SHA256SUMS" >> "${tmp}/signed_payload.bin"
 
-  if openssl pkeyutl -verify -pubin -inkey "${tmp}/official_ed25519.pem" -rawin -in "${tmp}/signed_payload.bin" -sigfile "${tmp}/sig.bin" >/dev/null 2>&1; then
+  if command -v openssl >/dev/null 2>&1 \
+    && openssl pkey -pubin -inform DER -in "${tmp}/pub.der" -out "${tmp}/official_ed25519.pem" >/dev/null 2>&1 \
+    && openssl pkeyutl -verify -pubin -inkey "${tmp}/official_ed25519.pem" -rawin -in "${tmp}/signed_payload.bin" -sigfile "${tmp}/sig.bin" >/dev/null 2>&1; then
     echo "Official v4 Ed25519 signature verified (openssl)"
   elif command -v python3 >/dev/null 2>&1 && python3 - "${tmp}/pub.raw" "${tmp}/signed_payload.bin" "${tmp}/sig.bin" <<'PY'
 import hashlib, sys

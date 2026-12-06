@@ -133,7 +133,7 @@ pub fn cmd_device(opts &CliOpts, args []string) int {
         raw := os.read(rest[0] + "") >>> (err) {
             << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
         }
-        vr := verify_device_cert_json(&raw, 1)
+        vr := verify_device_cert_json(&raw, effective_min_pow_bits())
         if !vr.ok {
             << emit_err(opts, vr.err_code + "", 0, vr.err_msg + "", 0, EXIT_CRYPTO)
         }

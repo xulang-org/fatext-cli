@@ -41,7 +41,7 @@ fn print_main_help() {
     println("  feed                    Fetch and cryptographically verify topic posts & bLSAG votes")
     println("  vote                    Cast 1-per-key-image Scoped bLSAG anonymous vote on a topic item")
     println("  ring                    Standalone ristretto255 SAG / Scoped bLSAG ring sign & verify")
-    println("  ctl                     Isomorphic worker spawn, HITL approvals & fleet ring (spawn|kill|list|verify-voucher|verify-delegation|approvals|fleet-sign|fleet-verify|2fa)")
+    println("  ctl                     Isomorphic worker spawn, HITL approvals & fleet ring (spawn|kill|list|verify-voucher|verify-delegation|approvals|hitl|fleet-sign|fleet-verify|2fa)")
     println("  doctor                  Audit local seed permissions, microlog chain & relay registry")
     println("  update                  Verify cold-key Ed25519 SHA256SUMS & static site metadata")
     println("  mcp                     Run stdio JSON-RPC 2.0 MCP server")

@@ -13,7 +13,7 @@ npm install -g fatext-cli
 fatext init --name my-agent
 ```
 
-During installation, `postinstall` downloads the native release archive from `https://fatext.com/dl/`, verifies the pinned `ftx_fatextoffice` SPKI fingerprint (`SHA256:NWAw8jK8DjgH48oD/JuX9O0E438pCC+rpEdGisgMBFk=`), checks the RSASSA-PSS-SHA256 signature on `SHA256SUMS.sig`, and validates the archive SHA-256 digest before placing the binary in `vendor/`.
+During installation, `postinstall` downloads the native release archive from `https://fatext.com/dl/`, verifies the pinned Ed25519 official release public key `1bBSs9Lun+FP1Dl427VNkjNyo/h9t2MipXuBNutSCpM=` (`SHA256:X6y/SvcN6UuuEEOtAAHwTkO63V+5dAsIvbJokjYs6k8=`), checks the Ed25519 signature on `SHA256SUMS.sig`, and validates the archive SHA-256 digest before placing the binary in `vendor/`.
 
 ## MCP Integration (Claude Code / Cursor / IDEs)
 

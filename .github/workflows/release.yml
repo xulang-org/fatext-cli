@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 env:
-  XU_VERSION: v0.16.7
+  XU_VERSION: v0.17.1
 
 jobs:
   verify-tag:
@@ -143,22 +143,42 @@ jobs:
             echo "Skipping Ed25519 signing on unsigned workflow_dispatch" >&2
           else
             python3 - <<'PY'
-          import base64, os, subprocess, tempfile
+          import base64, os, re, subprocess, tempfile
           from pathlib import Path
           seed = bytes.fromhex(os.environ["SEED_HEX"].strip())
           assert len(seed) == 32, "FATEXT_OFFICIAL_KEY_SEED_HEX must be 32 bytes"
+          builtin_txt = Path("../src/relay_builtin.xu").read_text(encoding="utf-8")
+          m = re.search(r'pub const OFFICIAL_ED25519_PUB_B64 = "([^"]+)"', builtin_txt)
+          assert m, "OFFICIAL_ED25519_PUB_B64 not found in src/relay_builtin.xu"
+          expected_pub_b64 = m.group(1).strip()
           # PKCS#8 Ed25519 private key DER prefix: 302e020100300506032b657004220420
           pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + seed
           payload = b"fatext-v4-release-sums\n" + Path("SHA256SUMS").read_bytes()
           with tempfile.TemporaryDirectory() as td:
               kpath = Path(td) / "key.der"
+              pubpath = Path(td) / "pub.der"
               ppath = Path(td) / "payload.bin"
               spath = Path(td) / "sig.bin"
               kpath.write_bytes(pkcs8_der)
               os.chmod(kpath, 0o600)
+              subprocess.run(
+                  ["openssl", "pkey", "-keyform", "DER", "-in", str(kpath), "-pubout", "-outform", "DER", "-out", str(pubpath)],
+                  check=True,
+              )
+              pub_der = pubpath.read_bytes()
+              assert len(pub_der) == 44, f"unexpected Ed25519 SPKI DER length: {len(pub_der)}"
+              actual_pub_b64 = base64.b64encode(pub_der[-32:]).decode("ascii")
+              if actual_pub_b64 != expected_pub_b64:
+                  raise SystemExit(
+                      f"ERROR: FATEXT_OFFICIAL_KEY_SEED_HEX derives pub={actual_pub_b64} != pinned OFFICIAL_ED25519_PUB_B64={expected_pub_b64}"
+                  )
               ppath.write_bytes(payload)
               subprocess.run(
                   ["openssl", "pkeyutl", "-sign", "-keyform", "DER", "-inkey", str(kpath), "-rawin", "-in", str(ppath), "-out", str(spath)],
+                  check=True,
+              )
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(pubpath), "-rawin", "-in", str(ppath), "-sigfile", str(spath)],
                   check=True,
               )
               sig_b64 = base64.b64encode(spath.read_bytes()).decode("ascii")

@@ -100,6 +100,17 @@ fn stop_signal_quiet(ch chan int) {
     }
 }
 
+fn parse_positive_env_int(name string) int {
+    raw := strings.trim_space(&os.getenv(name))
+    if raw.len == 0 { << 0 }
+    v := strconv.atoi(&raw) >>> (err) {
+        _ := err
+        << 0
+    }
+    if v > 0 { << v }
+    << 0
+}
+
 pub fn cmd_daemon(opts &CliOpts, args []string) int {
     $fs := flag.new_set("daemon")
     fs.define_bool("seed", false, "Run as public/private Seed + Drop-Box + WebSocket Relay node")
@@ -294,13 +305,20 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
         if max_h < 64 { max_h = 64 }
         if max_h > 4096 { max_h = 4096 }
         sopts.max_active_handlers = max_h
+        $avail_procs := os.num_cpu()
+        env_procs := parse_positive_env_int("XU_PROCS")
+        if env_procs > 0 { avail_procs = env_procs }
+        if avail_procs < 1 { avail_procs = 1 }
+        $max_safe_w := avail_procs - 1
+        if max_safe_w < 1 { max_safe_w = 1 }
         $eff_w := workers_fl
         if eff_w <= 0 {
-            eff_w = os.num_cpu()
+            eff_w = avail_procs / 2
             if eff_w > 4 { eff_w = 4 }
         }
         if eff_w < 1 { eff_w = 1 }
         if eff_w > 16 { eff_w = 16 }
+        if eff_w > max_safe_w { eff_w = max_safe_w }
         if use_tls || !poller.event_set_supported() { eff_w = 1 }
         sopts.workers = eff_w
 

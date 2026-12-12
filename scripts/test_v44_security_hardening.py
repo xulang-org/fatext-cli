@@ -80,7 +80,7 @@ def http_req(url, method="GET", data=None, headers=None, ssl_ctx=None, timeout=1
         return e.code, dict(e.headers), e.read().decode("utf-8", errors="replace")
 
 
-def start_homeserver(home, port, extra_flags=None, use_https=False, ssl_ctx=None):
+def start_homeserver(home, port, extra_flags=None, use_https=False, ssl_ctx=None, env_extra=None):
     if not os.path.exists(os.path.join(home, "config.json")):
         must_ok(["--offline", "init", "--pow-bits", "4", "--name", "HS-Hardening"], home=home)
     addr = f"127.0.0.1:{port}"
@@ -97,7 +97,11 @@ def start_homeserver(home, port, extra_flags=None, use_https=False, ssl_ctx=None
     ]
     if extra_flags:
         cmd += extra_flags
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    env = None
+    if env_extra:
+        env = os.environ.copy()
+        env.update(env_extra)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     deadline = time.time() + 10.0
     while time.time() < deadline:
         if proc.poll() is not None:
@@ -1175,6 +1179,29 @@ def test_ha_high_concurrency_and_graceful_shutdown(tmp, procs):
     assert expected_pks.issubset(set(rp2.get("pks") or []))
     feed2 = must_ok(["feed", "stress"], home=u_homes[1][1], seeds=[u_ha2])
     assert expected_posts.issubset({it.get("text") for it in feed2.get("items", [])})
+
+    # 5) Low-core CI runner simulation: ensure HTTP worker count stays < XU_PROCS so SIGTERM never starves
+    for procs_val, extra_w in [("3", []), ("4", []), ("4", ["--workers", "4"])]:
+        p_low, u_low = start_homeserver(
+            ha_home,
+            free_port(),
+            extra_flags=extra_w,
+            env_extra={"XU_PROCS": procs_val},
+        )
+        procs.append(p_low)
+        assert http_req(f"{u_low}/healthz")[0] == 200
+        p_low.terminate()
+        rc_low = p_low.wait(timeout=4)
+        procs.remove(p_low)
+        assert rc_low == 0, f"expected clean SIGTERM exit with XU_PROCS={procs_val} {extra_w}, got rc={rc_low}"
+        _, err_low = p_low.communicate(timeout=2)
+        startup_line = next((ln for ln in err_low.splitlines() if ln.strip().startswith("{")), "")
+        assert startup_line, f"missing startup JSON in stderr for XU_PROCS={procs_val}: {err_low}"
+        startup_info = json.loads(startup_line)
+        assert startup_info["workers"] < int(procs_val), (
+            f"workers={startup_info['workers']} must stay < XU_PROCS={procs_val} to avoid signal starvation"
+        )
+
     print(f"[9] PASS: HA probes, 82 concurrent ops ({elapsed:.2f}s), zero equivocation races & graceful SIGTERM checkpoint verified.")
 
 

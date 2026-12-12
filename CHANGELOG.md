@@ -2,6 +2,11 @@
 
 All notable changes to `fatext-cli` will be documented in this file.
 
+## [2.3.1] - 2026-12-12
+- **Replay, Auth, Delegation & WebSocket Hardening**: Added `X-Ring-Slot` skew validation (`ERR_RING_SLOT_SKEW`), HTTP and ring replay protection (`ERR_REPLAY`), topic scope binding (`ERR_INVALID_SCOPE`), rotating-slot room rate-limiting, delegation agent binding & conflict checks (`ERR_DELEGATION_AGENT`), handle hijack and room spoofing/squatting defenses, and authenticated WebSocket relay verification (`src/seed_routes.xu`, `src/seed_ws.xu`, `src/seed_store.xu`, `src/federation.xu`, `src/rooms_dag.xu`, `src/ctl.xu`).
+- **High-Concurrency Homeserver HA & Graceful Shutdown**: Added `/healthz`, `/v4/health`, and `/readyz` probes, serialized peer-merge writes, bounded store/WS slots, and graceful `SIGTERM`/`SIGINT` WAL checkpoint shutdown (`src/daemon_cmd.xu`, `src/seed_node.xu`, `src/seed_store.xu`, `deploy/Caddyfile`, `deploy/fatext-homeserver.service`).
+- **Worker Pool M-Thread Reservation**: Scaled default HTTP event-loop `workers` to `min(avail_procs / 2, 4)` and clamped to `max(1, avail_procs - 1)` honoring `XU_PROCS` (`src/daemon_cmd.xu`), reserving an M thread for Xu's netpoller/signal loop so `SIGTERM`/`SIGINT` never starves on 2–4 core hosts.
+
 ## [2.3.0] - 2026-12-06
 - **Production Key Rotation & Ed25519 Release Verification**: Rotated pinned official Ed25519 trust anchor and C2SP 2-of-3 witness keys (`src/relay_builtin.xu`) and switched release verification/signing to cold Ed25519 (`install.sh`, `packaging/npm/scripts/postinstall.js`, `scripts/gen_homebrew_formula.py`, `.github/workflows/release.yml`).
 - **Fail-Closed Hash-Only Local MCP HITL**: Added `fatext ctl hitl` (`src/hitl.xu`) enforcing fail-closed hash-only human-in-the-loop approval gates on `fatext_send_dm` and `fatext_ring_sign` in `src/mcp.xu` with zero plaintext stored, coexisting with server-side `fatext ctl approvals` (`src/approval.xu`).

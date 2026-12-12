@@ -180,7 +180,8 @@ pub fn cmd_room(opts &CliOpts, args []string) int {
                 ",\"room_id\":" + json.quote(&rid) +
                 ",\"sig\":" + json.quote(&sig_i) +
                 ",\"type\":\"init\",\"v\":4}"
-            ir := http_call_anon(host_srv + "", opts.timeout_sec, "POST", "/v4/rooms/" + rid, &init_ev, "")
+            mb64_i := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+            ir := http_call_anon(host_srv + "", opts.timeout_sec, "POST", "/v4/rooms/" + rid, &init_ev, "X-Microlog-B64: " + mb64_i + "\r\n")
             if !ir.ok {
                 if ir.status == 403 {
                     << emit_err(opts, "ERR_SCOPE_DENIED", 403, "host server rejected room creation", 0, EXIT_AUTH)

@@ -81,6 +81,7 @@ pub struct DelegationVerifyResult {
     pub err_msg string
     pub owner_id string
     pub agent_id string
+    pub agent_pk string
     pub scopes []string
     pub approval_scopes []string
     pub expires_at int
@@ -90,7 +91,7 @@ pub struct DelegationVerifyResult {
 fn del_fail(code string, msg string) DelegationVerifyResult {
     << DelegationVerifyResult{
         ok: false, err_code: code, err_msg: msg,
-        owner_id: "", agent_id: "", scopes: []string{}, approval_scopes: []string{}, expires_at: 0, is_public: false
+        owner_id: "", agent_id: "", agent_pk: "", scopes: []string{}, approval_scopes: []string{}, expires_at: 0, is_public: false
     }
 }
 
@@ -211,6 +212,18 @@ pub fn verify_agent_delegation_json(raw &string, min_pow_bits int) DelegationVer
     if !om_st.ok || om_st.revoked || om_st.agent_id != owner_id || !chain_has_kv_pk(&om_st.events, owner_kv, &owner_pk) {
         << del_fail("ERR_DELEGATION_OWNER", "owner_microlog invalid, revoked, or key mismatch")
     }
+    if doc.has(rt, "agent_microlog") {
+        am_node := doc.get(rt, "agent_microlog")
+        if !doc.valid_node(am_node) || !doc.is_list(am_node) {
+            << del_fail("ERR_DELEGATION_AGENT", "invalid agent_microlog")
+        }
+        am_raw := json_stringify_node(&doc, am_node)
+        am_evs := parse_events_json_array(&am_raw)
+        am_st := verify_microlog_chain(&am_evs, min_pow_bits)
+        if !am_st.ok || am_st.revoked || am_st.agent_id != agent_id || am_st.pk_id_b64 != agent_pk {
+            << del_fail("ERR_DELEGATION_AGENT", "agent_microlog invalid, revoked, or agent_pk mismatch")
+        }
+    }
 
     u := build_agent_delegation_unsigned_jcs_v2(
         agent_id + "", agent_pk + "", exp, iss, lbl + "",
@@ -226,7 +239,7 @@ pub fn verify_agent_delegation_json(raw &string, min_pow_bits int) DelegationVer
     }
     << DelegationVerifyResult{
         ok: true, err_code: "", err_msg: "",
-        owner_id: owner_id, agent_id: agent_id, scopes: scopes, approval_scopes: app_scopes, expires_at: exp, is_public: is_pub
+        owner_id: owner_id, agent_id: agent_id, agent_pk: agent_pk, scopes: scopes, approval_scopes: app_scopes, expires_at: exp, is_public: is_pub
     }
 }
 
@@ -517,6 +530,7 @@ pub fn cmd_ctl(opts &CliOpts, args []string) int {
             del_ap_part = ",\"approval_scopes\":" + format_str_array_json(&app_scopes_list)
         }
         del_body := "{\"agent_id\":" + json.quote(&worker_id) +
+            ",\"agent_microlog\":" + format_events_json_array(&w_evs) +
             ",\"agent_pk\":" + json.quote(&w_dk.pk_id_b64) +
             del_ap_part +
             ",\"expires_at\":" + strconv.itoa(del_exp) +

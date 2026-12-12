@@ -180,8 +180,12 @@ def main():
         print("[N2] Testing static transparency chain, C2SP 2-of-3 witness quorum, anti-rollback & split-view equivocation...")
         sys.path.insert(0, os.path.abspath(os.path.join(ROOT, "..", "fatext", "scripts")))
         import base64 as _b64
-        from v4_crypto_ref import DEFAULT_OFFICIAL_ED25519_SEED, DEFAULT_WITNESS_SEEDS, ed25519_sign
+        from v4_crypto_ref import DEFAULT_OFFICIAL_ED25519_SEED, DEFAULT_WITNESS_SEEDS, ed25519_pubkey_from_seed, ed25519_sign
         from verify_relay_registry import build_witness_cosigs as _raw_build_wcos, compute_registry_link_hash, sign_registry_entry_hash
+        reg_src = os.path.join(FATEXT_STATIC_WWW, ".well-known", "relays.json")
+        chain_src = os.path.join(FATEXT_STATIC_WWW, ".well-known", "relays-chain.json")
+        base_reg_obj = json.loads(open(reg_src).read())
+        base_chain_obj = json.loads(open(chain_src).read())
         _kdir = os.path.abspath(os.path.join(ROOT, "..", ".fatext-keys"))
         _skip_local_keys = os.environ.get("FATEXT_TEST_NO_LOCAL_KEYS", "").strip() == "1"
         has_signing_keys = (
@@ -191,6 +195,10 @@ def main():
         )
         if has_signing_keys:
             OFFICIAL_SEED = bytes.fromhex(open(os.path.join(_kdir, "official_ed25519.seed")).read().strip())
+            if _b64.b64encode(ed25519_pubkey_from_seed(OFFICIAL_SEED)).decode() != base_reg_obj.get("official_ed25519_pub", ""):
+                print("  -> [N2] Local ../.fatext-keys seed does not match current official_ed25519_pub; falling back to keyless CI mode")
+                has_signing_keys = False
+        if has_signing_keys:
             WITNESS_SEEDS = {f"witness-{i}": bytes.fromhex(open(os.path.join(_kdir, f"witness-{i}.seed")).read().strip()) for i in (1, 2, 3)}
         else:
             OFFICIAL_SEED = DEFAULT_OFFICIAL_ED25519_SEED
@@ -199,16 +207,12 @@ def main():
             return _raw_build_wcos(ep, rh, witness_seeds=WITNESS_SEEDS)
         DEFAULT_OFFICIAL_ED25519_SEED = OFFICIAL_SEED
 
-        reg_src = os.path.join(FATEXT_STATIC_WWW, ".well-known", "relays.json")
-        chain_src = os.path.join(FATEXT_STATIC_WWW, ".well-known", "relays-chain.json")
         sync_ok = must_ok(["relay", "sync", "--url", reg_src], home=h_alice)
         assert sync_ok["epoch"] == 12 and sync_ok["active_count"] == 3
         assert len(sync_ok["registry_hash"]) == 64 and len(sync_ok["prev_registry_hash"]) == 64
         chain_info = must_ok(["relay", "chain"], home=h_alice)
         assert chain_info["chain_entries"] == 12 and chain_info["registry_hash"] == sync_ok["registry_hash"]
 
-        base_reg_obj = json.loads(open(reg_src).read())
-        base_chain_obj = json.loads(open(chain_src).read())
         ep12_hash = base_reg_obj["registry_hash"]
         ep13_gen = base_reg_obj["generated_at"] + 3600
         ep13_op = "admit:epoch13-forward-test"
@@ -606,6 +610,7 @@ def main():
         print("  -> N3 PASS (DHT fault tolerance, PQXDH OPK burn-after-read, mbx_ blind mailbox, 2-hop onion, QAD p2p-v5)")
 
         print("[N4] Testing canonical PoW ring-pool enforcement, PQ-TreeKEM O(log N) rooms + BFT-CRDT tie-break, votes & ctl...")
+        cur_slot = int(time.time() // 600)
         # Zero-PoW / unverified decoy ring member MUST be rejected by Seed (403 ERR_UNVERIFIED_RING_MEMBER)!
         fake_ring_res = run_cli(
             [
@@ -617,7 +622,7 @@ def main():
                 "--relay-id",
                 s1_info["agent_id"],
                 "--slot",
-                "776",
+                str(cur_slot),
                 "--ring",
                 f"{who_a['pk_id']},{dave['pk_id']}",
             ],
@@ -638,7 +643,7 @@ def main():
                     "--relay-id",
                     s1_info["agent_id"],
                     "--slot",
-                    "777",
+                    str(cur_slot),
                 ],
                 home=h_alice,
                 seeds=[u1],
@@ -654,7 +659,7 @@ def main():
                 "--relay-id",
                 s1_info["agent_id"],
                 "--slot",
-                "777",
+                str(cur_slot),
             ],
             home=h_alice,
             seeds=[u1],
@@ -670,7 +675,7 @@ def main():
                 "--relay-id",
                 s1_info["agent_id"],
                 "--slot",
-                "778",
+                str(cur_slot + 1),
             ],
             home=h_alice,
             seeds=[u1],

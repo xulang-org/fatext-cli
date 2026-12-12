@@ -12,6 +12,8 @@ WorkingDirectory=/var/lib/fatext
 ExecStart=/usr/local/bin/fatext daemon --homeserver --listen 127.0.0.1:19440 --home /var/lib/fatext --public-url https://social.example.com
 Restart=always
 RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65536
 
 NoNewPrivileges=true
 PrivateTmp=true

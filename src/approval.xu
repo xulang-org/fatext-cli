@@ -119,7 +119,7 @@ pub fn seed_execute_approved_item(st &SeedState, item_json &string) SeedStoreRep
                 << SeedStoreReply{code: 403, body: prep.body}
             }
         }
-        _ := merge_peer_microlog(st.home_dir + "", &pevs, st.min_pow_bits)
+        _ := seed_merge_peer_microlog(st, &pevs)
         << seed_store_call(st, STORE_TOPIC_POST, topic + "", "", pstr + "", 0)
     }
 

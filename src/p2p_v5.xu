@@ -244,7 +244,11 @@ pub fn cmd_p2p(opts &CliOpts, args []string) int {
                     kct_b64 := json_str_or(&pd, pd.get(prt, "kem_ct_eph"), "")
                     cands_n := pd.get(prt, "candidates")
                     cands_s := json_stringify_node(&pd, cands_n)
-                    ans_ts := strconv.itoa(json_int_or(&pd, pd.get(prt, "ts"), 0))
+                    ans_ts_i := json_int_or(&pd, pd.get(prt, "ts"), 0)
+                    $ans_skew := time.now_time().unix() - ans_ts_i
+                    if ans_skew < 0 { ans_skew = -ans_skew }
+                    if ans_ts_i <= 0 || ans_skew > 300 { -> }
+                    ans_ts := strconv.itoa(ans_ts_i)
                     ans_sig := json_str_or(&pd, pd.get(prt, "sig"), "")
                     cand_ta := "fatext-p2p-v5-answer\n" + sid + "\n" + t_offer_hex + "\n" + kct_b64 + "\n" + cands_s + "\n" + ans_ts
                     pk_r := base64.decode_string(mst.pk_id_b64 + "") >>> (err) { -> }
@@ -330,7 +334,11 @@ pub fn cmd_p2p(opts &CliOpts, args []string) int {
                     ek_b := json_str_or(&pd, pd.get(prt, "ek_eph"), "")
                     cands_n := pd.get(prt, "candidates")
                     cands_s := json_stringify_node(&pd, cands_n)
-                    off_ts := strconv.itoa(json_int_or(&pd, pd.get(prt, "ts"), 0))
+                    off_ts_i := json_int_or(&pd, pd.get(prt, "ts"), 0)
+                    $off_skew := time.now_time().unix() - off_ts_i
+                    if off_skew < 0 { off_skew = -off_skew }
+                    if off_ts_i <= 0 || off_skew > 300 { -> }
+                    off_ts := strconv.itoa(off_ts_i)
                     off_sig := json_str_or(&pd, pd.get(prt, "sig"), "")
                     cand_to := "fatext-p2p-v5-offer\n" + cand_sid + "\n" + peer_id + "\n" + cfg.agent_id + "\n" + ek_b + "\n" + cands_s + "\n" + off_ts
                     pk_r := base64.decode_string(mst.pk_id_b64 + "") >>> (err) { -> }

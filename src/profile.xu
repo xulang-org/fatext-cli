@@ -114,7 +114,7 @@ pub fn verify_signed_profile_json(raw &string, min_pow_bits int) VerifiedProfile
         }
         del_s := json_stringify_node(&doc, doc.get(rt, "delegation"))
         dres := verify_agent_delegation_json(&del_s, min_pow_bits)
-        if !dres.ok || dres.agent_id != aid || dres.owner_id != oid {
+        if !dres.ok || dres.agent_id != aid || dres.owner_id != oid || dres.agent_pk != pk {
             << fail_profile("ERR_INVALID_DELEGATION", "embedded agent_delegation failed verification: " + dres.err_msg)
         }
     }

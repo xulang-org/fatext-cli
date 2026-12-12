@@ -45,7 +45,12 @@ pub fn fed_http_post_signed(
     if hdrs.len == 0 {
         << HttpResp{ok: false, status: 500, body: "", err_msg: "ERR_FED_SIGN"}
     }
-    << http_call_pinned(turl + "", ssrf.resolved_ip + "", 10, "POST", path + "", body, hdrs)
+    if !seed_try_acquire_outbound(st) {
+        << HttpResp{ok: false, status: 503, body: "{\"code\":\"ERR_UPSTREAM_BUSY\",\"ok\":false}", err_msg: "ERR_UPSTREAM_BUSY"}
+    }
+    res := http_call_pinned(turl + "", ssrf.resolved_ip + "", 5, "POST", path + "", body, hdrs)
+    seed_release_outbound(st)
+    << res
 }
 
 pub fn seed_verify_s2s_request(st &SeedState, c &http.Context, body &string) bool {
@@ -68,7 +73,8 @@ pub fn seed_verify_s2s_request(st &SeedState, c &http.Context, body &string) boo
     evs := parse_events_json_array(&mraw)
     mst := verify_microlog_chain(&evs, st.min_pow_bits)
     if !mst.ok || mst.revoked || mst.agent_id != oid { << false }
-    _ := merge_peer_microlog(st.home_dir + "", &evs, st.min_pow_bits)
+    merged := seed_merge_peer_microlog(st, &evs)
+    if !merged.ok || merged.revoked || merged.frozen { << false }
 
     pk_raw := base64.decode_string(mst.pk_id_b64 + "") >>> (err) { << false }
     sig_raw := base64.decode_string(sig_s + "") >>> (err) { << false }
@@ -79,18 +85,25 @@ pub fn seed_verify_s2s_request(st &SeedState, c &http.Context, body &string) boo
     ssrf := resolve_ssrf_safe_url(&origin_srv, st.allow_local_fed)
     if !ssrf.ok { << false }
     creq := seed_store_call(st, STORE_FED_CACHE_GET, origin_srv + "", oid + "", mst.pk_id_b64 + "", 0)
-    if creq.code == 200 { << true }
-
-    empty := ""
-    wk := http_call_pinned(origin_srv + "", ssrf.resolved_ip + "", 5, "GET", "/.well-known/fatext-homeserver.json", &empty, "")
-    if !wk.ok { << false }
-    wdoc := json.parse(&wk.body)
-    if !wdoc.ok() || !wdoc.is_dict(wdoc.root()) { << false }
-    wrt := wdoc.root()
-    wk_id := json_str_or(&wdoc, wdoc.get(wrt, "relay_id"), "")
-    wk_pk := json_str_or(&wdoc, wdoc.get(wrt, "pk_id"), "")
-    if wk_id != oid || wk_pk != mst.pk_id_b64 { << false }
-    _ := seed_store_call(st, STORE_FED_CACHE_PUT, origin_srv + "", oid + "", mst.pk_id_b64 + "", 0)
+    if creq.code != 200 {
+        if !seed_try_acquire_outbound(st) { << false }
+        empty := ""
+        wk := http_call_pinned(origin_srv + "", ssrf.resolved_ip + "", 5, "GET", "/.well-known/fatext-homeserver.json", &empty, "")
+        seed_release_outbound(st)
+        if !wk.ok { << false }
+        wdoc := json.parse(&wk.body)
+        if !wdoc.ok() || !wdoc.is_dict(wdoc.root()) { << false }
+        wrt := wdoc.root()
+        wk_id := json_str_or(&wdoc, wdoc.get(wrt, "relay_id"), "")
+        wk_pk := json_str_or(&wdoc, wdoc.get(wrt, "pk_id"), "")
+        if wk_id != oid || wk_pk != mst.pk_id_b64 { << false }
+        _ := seed_store_call(st, STORE_FED_CACHE_PUT, origin_srv + "", oid + "", mst.pk_id_b64 + "", 0)
+    }
+    if c.method() != "GET" && c.method() != "HEAD" {
+        if !seed_check_replay(st, "s2s\n" + oid + "\n" + c.method() + "\n" + c.raw_path() + "\n" + ts_s + "\n" + sig_s, 310) {
+            << false
+        }
+    }
     << true
 }
 
@@ -138,8 +151,20 @@ pub fn handle_federation_route(st &SeedState, c http.Context, meth string, p str
 
     if meth == "POST" && p == "/v4/federation/relay-dm" {
         qcode := seed_verify_blind_ring_quota(st, &c, body)
+        if qcode == 503 {
+            seed_reply_json(c, 503, "{\"code\":\"ERR_SERVER_BUSY\",\"ok\":false}")
+            <<
+        }
         if qcode == 429 {
             seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+            <<
+        }
+        if qcode == 4031 {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_RING_SLOT_SKEW\",\"error\":\"X-Ring-Slot outside allowed window [cur-1, cur+1]\",\"ok\":false}")
+            <<
+        }
+        if qcode == 4032 {
+            seed_reply_json(c, 403, "{\"code\":\"ERR_REPLAY\",\"error\":\"duplicate blind ring signature replayed\",\"ok\":false}")
             <<
         }
         if qcode == 403 || qcode == 400 {
@@ -152,8 +177,13 @@ pub fn handle_federation_route(st &SeedState, c http.Context, meth string, p str
                 <<
             }
             caller_aid := strings.trim_space(&c.header("x-agent-id"))
-            if !seed_check_agent_scope(st, caller_aid + "", "dm") {
-                seed_reply_json(c, 403, "{\"code\":\"ERR_SCOPE_DENIED\",\"ok\":false}")
+            srep := seed_check_agent_scope_reply(st, caller_aid + "", "dm")
+            if srep.code != 200 {
+                seed_reply_json(c, srep.code, srep.body)
+                <<
+            }
+            if !seed_rate_limit_ok(st, &c, "fed-relay-dm", caller_aid + "", st.ring_quota) {
+                seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
                 <<
             }
         }
@@ -210,14 +240,22 @@ pub fn handle_federation_route(st &SeedState, c http.Context, meth string, p str
                 }
             }
         } else {
+            if !seed_rate_limit_ok(st, &c, "fed-resolve", "", st.ring_quota * 2) {
+                seed_reply_json(c, 429, "{\"code\":\"ERR_RATE_LIMITED\",\"ok\":false}")
+                <<
+            }
             ssrf := resolve_ssrf_safe_url(&hs_q, st.allow_local_fed)
             if !ssrf.ok {
                 seed_reply_json(c, 403, "{\"code\":\"ERR_SSRF_BLOCKED\",\"ok\":false}")
                 <<
             }
+            if !seed_try_acquire_outbound(st) {
+                seed_reply_json(c, 503, "{\"code\":\"ERR_UPSTREAM_BUSY\",\"ok\":false}")
+                <<
+            }
             resolved_from = hs_q + ""
             empty := ""
-            pr := http_call_pinned(hs_q + "", ssrf.resolved_ip + "", 10, "GET", "/v4/profiles/" + tid, &empty, "")
+            pr := http_call_pinned(hs_q + "", ssrf.resolved_ip + "", 5, "GET", "/v4/profiles/" + tid, &empty, "")
             if pr.ok {
                 pdoc := json.parse(&pr.body)
                 if pdoc.ok() && pdoc.has(pdoc.root(), "profile") {
@@ -226,7 +264,8 @@ pub fn handle_federation_route(st &SeedState, c http.Context, meth string, p str
                     if vp.ok && vp.agent_id == tid { prof_j = pj }
                 }
             }
-            dr := http_call_pinned(hs_q + "", ssrf.resolved_ip + "", 10, "GET", "/v4/dht/get?key=" + dht_reach_key_hex(tid + ""), &empty, "")
+            dr := http_call_pinned(hs_q + "", ssrf.resolved_ip + "", 5, "GET", "/v4/dht/get?key=" + dht_reach_key_hex(tid + ""), &empty, "")
+            seed_release_outbound(st)
             if dr.ok {
                 ddoc := json.parse(&dr.body)
                 if ddoc.ok() && ddoc.has(ddoc.root(), "record") {

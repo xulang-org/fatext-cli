@@ -3,6 +3,7 @@
 #crypto/sha3
 #encoding/hex
 #encoding/json
+#maps
 #os
 #strconv
 #strings
@@ -42,8 +43,37 @@ pub const STORE_APPROVAL_CREATE = 31
 pub const STORE_APPROVAL_LIST = 32
 pub const STORE_APPROVAL_DECIDE = 33
 pub const STORE_DEVICE_VERIFY = 34
+pub const STORE_REPLAY_CHECK = 35
+pub const STORE_PEER_STATUS = 36
+pub const STORE_RING_POOL_GET = 37
+pub const STORE_RING_CHECK = 38
+pub const STORE_PEER_MERGE = 39
+pub const STORE_CHECKPOINT = 40
 
-const WAL_CHECKPOINT_EVERY = 64
+const WAL_CHECKPOINT_EVERY = 256
+
+const DIRTY_DHT = 1
+const DIRTY_DBOX = 2
+const DIRTY_TOPICS = 4
+const DIRTY_ROOMS = 8
+const DIRTY_OPKS = 16
+const DIRTY_PROFILES = 32
+const DIRTY_DEVICES = 64
+const DIRTY_DELEGATIONS = 128
+const DIRTY_PROMOS = 256
+const DIRTY_APPROVALS = 512
+const DIRTY_KT = 1024
+const DIRTY_ALL = 2047
+
+const STORE_DHT_MAX = 16384
+const STORE_DBOX_MAX = 65536
+const STORE_TOPICS_MAX = 4096
+const STORE_ROOMS_MAX = 4096
+const STORE_OPK_BUCKETS_MAX = 32768
+const STORE_PROFILES_MAX = 32768
+const STORE_DEVICES_MAX = 65536
+const STORE_DELEGATIONS_MAX = 32768
+const STORE_PEERS_CACHE_MAX = 32768
 
 pub struct SeedStoreReply {
     pub code int
@@ -77,6 +107,12 @@ struct DboxMemItem {
 struct QuotaMemItem {
     scope_ki string
     count int
+    expires_at int
+}
+
+struct ReplayMemItem {
+    digest string
+    expires_at int
 }
 
 struct TopicMemBucket {
@@ -162,22 +198,212 @@ struct ApprovalMemItem {
     decided_at int
 }
 
+struct PeerCacheEntry {
+    agent_id string
+    pk_id_b64 string
+    pow_bits int
+    ok bool
+    revoked bool
+    frozen bool
+    head_hash string
+    events_len int
+}
+
 struct StoreState {
     dht []DhtMemItem
+    dht_idx maps.StrInt
     dbox_seq int
     dbox []DboxMemItem
+    dbox_rec_cnt maps.StrInt
+    dbox_acked_cnt int
     topics []TopicMemBucket
+    topic_idx maps.StrInt
     rooms []RoomMemBucket
+    room_idx maps.StrInt
     opks []OpkMemBucket
+    opk_idx maps.StrInt
     profiles []ProfileMemItem
+    profile_idx maps.StrInt
+    handle_idx maps.StrInt
     devices []DeviceMemItem
+    device_idx maps.StrInt
     delegations []DelegationMemItem
+    delegation_idx maps.StrInt
     promos []PromoGrantItem
+    promo_idx maps.StrInt
     approvals_seq int
     approvals []ApprovalMemItem
     kt_epoch int
     kt_head string
     kt_entries []string
+}
+
+fn map_get_or(m &maps.StrInt, k &string, def int) int {
+    << m.get((*k) + "") >>> (err) {
+        _ := err
+        << def
+    }
+}
+
+fn map_set_i(m $&maps.StrInt, k &string, v int) {
+    m.set((*k) + "", v)
+}
+
+fn map_del_i(m $&maps.StrInt, k &string) {
+    m.del((*k) + "")
+}
+
+fn map_clear_i(m $&maps.StrInt) {
+    m.clear()
+}
+
+struct MemCacheState {
+    quotas []QuotaMemItem
+    quota_idx maps.StrInt
+    replays []ReplayMemItem
+    replay_idx maps.StrInt
+    fed_cache []FedOriginCacheItem
+    fed_idx maps.StrInt
+    peers []PeerCacheEntry
+    peer_idx maps.StrInt
+    relay_ring_pks []string
+    ring_pool_dirty bool
+    ring_pool_set maps.StrInt
+    ring_pool_json string
+}
+
+fn store_rebuild_indexes(st $&StoreState) {
+    map_clear_i($&st.dht_idx)
+    for i in 0:st.dht.len {
+        dk := st.dht[i].key + ""
+        map_set_i($&st.dht_idx, &dk, i)
+    }
+    map_clear_i($&st.dbox_rec_cnt)
+    st.dbox_acked_cnt = 0
+    for i in 0:st.dbox.len {
+        if st.dbox[i].acked {
+            st.dbox_acked_cnt += 1
+        } else {
+            dr := st.dbox[i].recipient + ""
+            cur := map_get_or(&st.dbox_rec_cnt, &dr, 0)
+            map_set_i($&st.dbox_rec_cnt, &dr, cur + 1)
+        }
+    }
+    map_clear_i($&st.topic_idx)
+    for i in 0:st.topics.len {
+        tk := st.topics[i].topic + ""
+        map_set_i($&st.topic_idx, &tk, i)
+    }
+    map_clear_i($&st.room_idx)
+    for i in 0:st.rooms.len {
+        rk := st.rooms[i].room_id + ""
+        map_set_i($&st.room_idx, &rk, i)
+    }
+    map_clear_i($&st.opk_idx)
+    for i in 0:st.opks.len {
+        ok := st.opks[i].agent_id + ""
+        map_set_i($&st.opk_idx, &ok, i)
+    }
+    map_clear_i($&st.profile_idx)
+    map_clear_i($&st.handle_idx)
+    for i in 0:st.profiles.len {
+        pk := st.profiles[i].agent_id + ""
+        map_set_i($&st.profile_idx, &pk, i)
+        hl := strings.to_lower(&strings.trim_space(&st.profiles[i].handle))
+        if hl.len > 0 {
+            map_set_i($&st.handle_idx, &hl, i)
+        }
+    }
+    map_clear_i($&st.device_idx)
+    for i in 0:st.devices.len {
+        dvk := st.devices[i].device_id + ""
+        map_set_i($&st.device_idx, &dvk, i)
+    }
+    map_clear_i($&st.delegation_idx)
+    for i in 0:st.delegations.len {
+        dlk := st.delegations[i].agent_id + ""
+        map_set_i($&st.delegation_idx, &dlk, i)
+    }
+    map_clear_i($&st.promo_idx)
+    for i in 0:st.promos.len {
+        pmk := st.promos[i].agent_id + ""
+        map_set_i($&st.promo_idx, &pmk, i)
+    }
+}
+
+fn store_compact_dht(st $&StoreState, now_ts int) {
+    $idx := maps.new_str_int()
+    $out := []DhtMemItem{}
+    for i in 0:st.dht.len {
+        if st.dht[i].expires_at == 0 || now_ts <= st.dht[i].expires_at {
+            out.push(DhtMemItem{
+                key: st.dht[i].key + "",
+                kind: st.dht[i].kind + "",
+                record_json: st.dht[i].record_json + "",
+                expires_at: st.dht[i].expires_at
+            })
+            li := out.len - 1
+            map_set_i($&idx, &out[li].key, li)
+        }
+    }
+    st.dht = out
+    st.dht_idx = idx
+}
+
+fn store_compact_dbox(st $&StoreState, now_ts int) {
+    $rec_cnt := maps.new_str_int()
+    $out := []DboxMemItem{}
+    for i in 0:st.dbox.len {
+        expired := (st.dbox[i].created_at > 0 && now_ts - st.dbox[i].created_at > 604800)
+        if !st.dbox[i].acked && !expired {
+            out.push(DboxMemItem{
+                id: st.dbox[i].id + "",
+                recipient: st.dbox[i].recipient + "",
+                env_json: st.dbox[i].env_json + "",
+                acked: false,
+                created_at: st.dbox[i].created_at
+            })
+            cur := map_get_or(&rec_cnt, &st.dbox[i].recipient, 0)
+            map_set_i($&rec_cnt, &st.dbox[i].recipient, cur + 1)
+        }
+    }
+    st.dbox = out
+    st.dbox_rec_cnt = rec_cnt
+    st.dbox_acked_cnt = 0
+}
+
+fn trim_str_tail(src &[]string, max_len int) []string {
+    $start := 0
+    if src.len > max_len { start = src.len - max_len }
+    $out := []string{}
+    for i in start:src.len {
+        out.push(src[i] + "")
+    }
+    << out
+}
+
+fn shift_str_slice(src &[]string) []string {
+    $out := []string{}
+    for i in 1:src.len {
+        out.push(src[i] + "")
+    }
+    << out
+}
+
+fn trim_approvals(src &[]ApprovalMemItem, max_len int) []ApprovalMemItem {
+    $start := 0
+    if src.len > max_len { start = src.len - max_len }
+    $out := []ApprovalMemItem{}
+    for i in start:src.len {
+        ap := &src[i]
+        out.push(ApprovalMemItem{
+            id: ap.id + "", owner_id: ap.owner_id + "", agent_id: ap.agent_id + "",
+            action: ap.action + "", target: ap.target + "", target_homeserver: ap.target_homeserver + "",
+            preview_text: ap.preview_text + "", payload_json: ap.payload_json + "",
+            status: ap.status + "", created_at: ap.created_at, decided_at: ap.decided_at
+        })
+    }
+    << out
 }
 
 fn store_rename_q(tmp string, dst string) {
@@ -196,40 +422,50 @@ fn store_remove_q(p string) {
 
 fn store_save_private(dir string, fname string, content string) {
     if dir.len == 0 { << }
-    p := dir + "/" + fname
-    tmp := p + ".tmp"
-    write_quiet(tmp + "", content)
-    chmod_quiet(tmp + "", 384)
-    store_rename_q(tmp + "", p + "")
-    chmod_quiet(p + "", 384)
+    write_atomic_quiet(dir + "/" + fname, content, 384)
 }
 
-fn store_wal_append(dir string, op int, k1 &string, k2 &string, val &string, limit int, ts int) {
-    if dir.len == 0 { << }
-    wp := dir + "/ops.wal"
-    line := "{\"k1\":" + json.quote(k1) +
+fn store_wal_format_line(op int, k1 &string, k2 &string, val &string, limit int, ts int) string {
+    << "{\"k1\":" + json.quote(k1) +
         ",\"k2\":" + json.quote(k2) +
         ",\"limit\":" + strconv.itoa(limit) +
         ",\"op\":" + strconv.itoa(op) +
         ",\"ts\":" + strconv.itoa(ts) +
         ",\"val\":" + json.quote(val) + "}\n"
-    $f := os.open_append(wp + "") >>> (err) {
-        _ := err
-        <<
-    }
-    _ := f.write(line) >>> (err) {
-        _ := err
-        <<
-    }
-    _ := f.sync() >>> (err) {
-        _ := err
-        <<
-    }
+}
+
+fn wal_close_file(f $&os.File) {
     _ := f.close() >>> (err) {
         _ := err
         <<
     }
-    chmod_quiet(wp + "", 384)
+}
+
+fn wal_open_append(wp string) os.File {
+    << os.open_append(wp + "") >>> (err) {
+        _ := err
+        << os.closed_file()
+    }
+}
+
+fn wal_is_open(f &os.File) bool {
+    d := f.descriptor() >>> (err) {
+        _ := err
+        << false
+    }
+    << d >= 0
+}
+
+fn wal_write_and_sync(f &os.File, buf &string) bool {
+    _ := f.write(buf + "") >>> (err) {
+        _ := err
+        << false
+    }
+    _ := f.sync() >>> (err) {
+        _ := err
+        << false
+    }
+    << true
 }
 
 fn store_save_dht(dir string, dht &[]DhtMemItem) {
@@ -358,20 +594,27 @@ fn store_save_kt(dir string, kt_epoch int, kt_head string, kt_entries &[]string)
     store_save_private(dir, "kt_log.json", body)
 }
 
-fn store_checkpoint_all(dir string, st &StoreState) {
-    if dir.len == 0 { << }
-    store_save_dht(dir + "", &st.dht)
-    store_save_dbox(dir + "", st.dbox_seq, &st.dbox)
-    store_save_topics(dir + "", &st.topics)
-    store_save_rooms(dir + "", &st.rooms)
-    store_save_opks(dir + "", &st.opks)
-    store_save_profiles(dir + "", &st.profiles)
-    store_save_devices(dir + "", &st.devices)
-    store_save_delegations(dir + "", &st.delegations)
-    store_save_promos(dir + "", &st.promos)
-    store_save_approvals(dir + "", st.approvals_seq, &st.approvals)
-    store_save_kt(dir + "", st.kt_epoch, st.kt_head + "", &st.kt_entries)
+fn store_checkpoint_dirty(dir string, st $&StoreState, dirty_mask int) {
+    if dir.len == 0 || dirty_mask == 0 { << }
+    if (dirty_mask & DIRTY_DBOX) != 0 && st.dbox_acked_cnt > 0 {
+        store_compact_dbox(st, time.now_time().unix())
+    }
+    if (dirty_mask & DIRTY_DHT) != 0 { store_save_dht(dir + "", &st.dht) }
+    if (dirty_mask & DIRTY_DBOX) != 0 { store_save_dbox(dir + "", st.dbox_seq, &st.dbox) }
+    if (dirty_mask & DIRTY_TOPICS) != 0 { store_save_topics(dir + "", &st.topics) }
+    if (dirty_mask & DIRTY_ROOMS) != 0 { store_save_rooms(dir + "", &st.rooms) }
+    if (dirty_mask & DIRTY_OPKS) != 0 { store_save_opks(dir + "", &st.opks) }
+    if (dirty_mask & DIRTY_PROFILES) != 0 { store_save_profiles(dir + "", &st.profiles) }
+    if (dirty_mask & DIRTY_DEVICES) != 0 { store_save_devices(dir + "", &st.devices) }
+    if (dirty_mask & DIRTY_DELEGATIONS) != 0 { store_save_delegations(dir + "", &st.delegations) }
+    if (dirty_mask & DIRTY_PROMOS) != 0 { store_save_promos(dir + "", &st.promos) }
+    if (dirty_mask & DIRTY_APPROVALS) != 0 { store_save_approvals(dir + "", st.approvals_seq, &st.approvals) }
+    if (dirty_mask & DIRTY_KT) != 0 { store_save_kt(dir + "", st.kt_epoch, st.kt_head + "", &st.kt_entries) }
     store_remove_q(dir + "/ops.wal")
+}
+
+fn store_checkpoint_all(dir string, st $&StoreState) {
+    store_checkpoint_dirty(dir + "", st, DIRTY_ALL)
 }
 
 fn parse_profile_mem_item(raw_json string) ProfileMemItem {
@@ -653,17 +896,32 @@ fn store_clone_dht(src &[]DhtMemItem) []DhtMemItem {
     << out
 }
 
+fn compact_room_events(evs &[]string) []string {
+    $ev_kept := []string{}
+    $msg_seen := 0
+    total_e := evs.len
+    for ei in 0:total_e {
+        ev_s := evs[ei] + ""
+        is_ctrl := strings.contains(&ev_s, "\"type\":\"rekey\"") || strings.contains(&ev_s, "\"type\":\"init\"") || strings.contains(&ev_s, "\"type\":\"admin_sync\"")
+        if is_ctrl || (total_e - ei <= 4000) {
+            ev_kept.push(ev_s)
+        } else {
+            msg_seen += 1
+        }
+    }
+    if msg_seen > 0 {
+        << ev_kept
+    }
+    << clone_str_list(evs)
+}
+
 fn store_kt_record(st $&StoreState, kind string, target_key string, entry_raw &string, now_ts int) {
     eh := hex.encode_to_string(sha3.sum256_bytes(entry_raw + ""))
     st.kt_epoch += 1
     st.kt_head = hex.encode_to_string(sha3.sum256_bytes(st.kt_head + "\n" + strconv.itoa(st.kt_epoch) + "\n" + kind + "\n" + target_key + "\n" + eh))
     st.kt_entries.push("{\"entry_hash\":" + json.quote(&eh) + ",\"epoch\":" + strconv.itoa(st.kt_epoch) + ",\"head_hash\":" + json.quote(&st.kt_head) + ",\"kind\":" + json.quote(&kind) + ",\"ts\":" + strconv.itoa(now_ts) + "}")
     if st.kt_entries.len > 64 {
-        $k2 := []string{}
-        for ki in (st.kt_entries.len - 64):st.kt_entries.len {
-            k2.push(st.kt_entries[ki] + "")
-        }
-        st.kt_entries = k2
+        st.kt_entries = trim_str_tail(&st.kt_entries, 64)
     }
 }
 
@@ -676,11 +934,44 @@ fn store_op_is_mutating(op int) bool {
        op == STORE_APPROVAL_CREATE || op == STORE_APPROVAL_DECIDE
 }
 
-fn store_exec_room_post(k1 string, k2 string, val string, limit int, st $&StoreState) SeedStoreReply {
-    $ri := -1
-    for i in 0:st.rooms.len {
-        if st.rooms[i].room_id == k1 { ri = i }
+fn store_op_dirty_mask(op int) int {
+    if op == STORE_DHT_PUT { << DIRTY_DHT | DIRTY_KT }
+    if op == STORE_DBOX_PUT || op == STORE_DBOX_ACK { << DIRTY_DBOX }
+    if op == STORE_TOPIC_POST { << DIRTY_TOPICS }
+    if op == STORE_ROOM_INIT || op == STORE_ROOM_ADMIN_SYNC || op == STORE_ROOM_POST { << DIRTY_ROOMS }
+    if op == STORE_OPK_PUT || op == STORE_OPK_POP { << DIRTY_OPKS }
+    if op == STORE_PROFILE_PUT { << DIRTY_PROFILES | DIRTY_KT }
+    if op == STORE_DEVICE_PUT || op == STORE_DEVICE_REVOKE { << DIRTY_DEVICES | DIRTY_KT }
+    if op == STORE_DELEGATION_PUT { << DIRTY_DELEGATIONS | DIRTY_KT }
+    if op == STORE_PROMO_SET { << DIRTY_PROMOS }
+    if op == STORE_APPROVAL_CREATE || op == STORE_APPROVAL_DECIDE { << DIRTY_APPROVALS }
+    << 0
+}
+
+fn store_is_agent_tombstoned(st &StoreState, agent_id string) bool {
+    tk := dht_tomb_key_hex(agent_id + "")
+    di := map_get_or(&st.dht_idx, &tk, -1)
+    if di >= 0 && di < st.dht.len {
+        if st.dht[di].key == tk && st.dht[di].kind == "tomb" {
+            << true
+        }
     }
+    << false
+}
+
+fn is_safe_store_handle(h &string) bool {
+    if h.len == 0 || h.len > 32 { << false }
+    if strings.contains(h, "..") || (h[0] & 255) == 46 { << false }
+    for i in 0:h.len {
+        b := h[i] & 255
+        ok := (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if !ok { << false }
+    }
+    << true
+}
+
+fn store_exec_room_post(k1 string, k2 string, val string, limit int, st $&StoreState) SeedStoreReply {
+    ri := map_get_or(&st.room_idx, &k1, -1)
     pdoc := json.parse(&val)
     $tp := ""
     $in_ch := ""
@@ -700,17 +991,12 @@ fn store_exec_room_post(k1 string, k2 string, val string, limit int, st $&StoreS
             new_mids = json_str_list(&pdoc, pdoc.get(prt, "member_ids"))
             new_mpks = json_str_list(&pdoc, pdoc.get(prt, "member_pks"))
         } else if tp == "msg" {
+            cm_id = json_str_or(&pdoc, pdoc.get(prt, "author_id"), "")
             cm_pk = json_str_or(&pdoc, pdoc.get(prt, "author_pk"), "")
         }
     }
-    if ri < 0 {
-        $adm := []string{}
-        if cm_id.len > 0 { adm.push(cm_id + "") }
-        st.rooms.push(RoomMemBucket{
-            room_id: k1 + "", epoch: limit, commit_hash: in_ch + "", sorted_ring_json: k2 + "",
-            admins: adm, member_ids: clone_str_list(&new_mids), member_pks: clone_str_list(&new_mpks), events: []string{}
-        })
-        ri = st.rooms.len - 1
+    if ri < 0 || ri >= st.rooms.len {
+        << SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"error\":\"room does not exist\",\"ok\":false}"}
     } else if tp == "rekey" {
         pair_ok := (st.rooms[ri].member_ids.len == 0 || member_pair_matches(&st.rooms[ri].member_ids, &st.rooms[ri].member_pks, &cm_id, &cm_pk))
         if !pair_ok || (st.rooms[ri].member_pks.len > 0 && !str_in_list(&st.rooms[ri].member_pks, &cm_pk)) {
@@ -738,8 +1024,13 @@ fn store_exec_room_post(k1 string, k2 string, val string, limit int, st $&StoreS
         if st.rooms[ri].sorted_ring_json.len > 0 && k2.len > 0 && st.rooms[ri].sorted_ring_json != k2 {
             << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_ROOM_RING_MISMATCH\",\"ok\":false}"}
         }
-        if cm_pk.len > 0 && st.rooms[ri].member_pks.len > 0 && !str_in_list(&st.rooms[ri].member_pks, &cm_pk) {
-            << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_NOT_ROOM_MEMBER\",\"ok\":false}"}
+        if cm_pk.len > 0 && st.rooms[ri].member_pks.len > 0 {
+            if !str_in_list(&st.rooms[ri].member_pks, &cm_pk) {
+                << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_NOT_ROOM_MEMBER\",\"ok\":false}"}
+            }
+            if st.rooms[ri].member_ids.len > 0 && !member_pair_matches(&st.rooms[ri].member_ids, &st.rooms[ri].member_pks, &cm_id, &cm_pk) {
+                << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_NOT_ROOM_MEMBER\",\"ok\":false}"}
+            }
         }
         if st.rooms[ri].sorted_ring_json.len == 0 && k2.len > 0 {
             st.rooms[ri].sorted_ring_json = k2 + ""
@@ -747,21 +1038,7 @@ fn store_exec_room_post(k1 string, k2 string, val string, limit int, st $&StoreS
     }
     st.rooms[ri].events.push(val + "")
     if st.rooms[ri].events.len > 4200 {
-        $ev_kept := []string{}
-        $msg_seen := 0
-        total_e := st.rooms[ri].events.len
-        for ei in 0:total_e {
-            ev_s := st.rooms[ri].events[ei] + ""
-            is_ctrl := strings.contains(&ev_s, "\"type\":\"rekey\"") || strings.contains(&ev_s, "\"type\":\"init\"") || strings.contains(&ev_s, "\"type\":\"admin_sync\"")
-            if is_ctrl || (total_e - ei <= 4000) {
-                ev_kept.push(ev_s)
-            } else {
-                msg_seen += 1
-            }
-        }
-        if msg_seen > 0 {
-            st.rooms[ri].events = clone_str_list(&ev_kept)
-        }
+        st.rooms[ri].events = compact_room_events(&st.rooms[ri].events)
     }
     << SeedStoreReply{code: 200, body: "{\"epoch\":" + strconv.itoa(st.rooms[ri].epoch) + ",\"ok\":true}"}
 }
@@ -771,83 +1048,80 @@ fn store_exec_mutation(op int, k1 string, k2 string, val string, limit int, now_
         $ttl := 1800
         if k2 == "tomb" { ttl = 31536000 }
         exp := now_ts + ttl
-        $kept := []DhtMemItem{}
-        $placed := false
-        for i in 0:st.dht.len {
-            if st.dht[i].key == k1 {
-                kept.push(DhtMemItem{key: k1 + "", kind: k2 + "", record_json: val + "", expires_at: exp})
-                placed = true
-            } else if st.dht[i].expires_at == 0 || now_ts <= st.dht[i].expires_at {
-                kept.push(DhtMemItem{
-                    key: st.dht[i].key + "", kind: st.dht[i].kind + "",
-                    record_json: st.dht[i].record_json + "", expires_at: st.dht[i].expires_at
-                })
+        di := map_get_or(&st.dht_idx, &k1, -1)
+        if di >= 0 && di < st.dht.len {
+            st.dht[di] = DhtMemItem{key: k1 + "", kind: k2 + "", record_json: val + "", expires_at: exp}
+        } else {
+            if st.dht.len >= 4096 {
+                store_compact_dht(st, now_ts)
             }
+            if st.dht.len >= STORE_DHT_MAX {
+                << SeedStoreReply{code: 503, body: "{\"code\":\"ERR_STORE_FULL\",\"ok\":false}"}
+            }
+            st.dht.push(DhtMemItem{key: k1 + "", kind: k2 + "", record_json: val + "", expires_at: exp})
+            ndi := st.dht.len - 1
+            map_set_i($&st.dht_idx, &k1, ndi)
         }
-        if !placed {
-            kept.push(DhtMemItem{key: k1 + "", kind: k2 + "", record_json: val + "", expires_at: exp})
-        }
-        st.dht = store_clone_dht(&kept)
         store_kt_record(st, "dht:" + k2, k1 + "", &val, now_ts)
         << SeedStoreReply{code: 200, body: "{\"kt_epoch\":" + strconv.itoa(st.kt_epoch) + ",\"kt_head_hash\":" + json.quote(&st.kt_head) + ",\"ok\":true}"}
     }
 
     if op == STORE_DBOX_PUT {
-        $kept := []DboxMemItem{}
-        $pending_rec := 0
-        for i in 0:st.dbox.len {
-            expired := (st.dbox[i].created_at > 0 && now_ts - st.dbox[i].created_at > 604800)
-            if !st.dbox[i].acked && !expired {
-                if st.dbox[i].recipient == k1 { pending_rec += 1 }
-                kept.push(DboxMemItem{
-                    id: st.dbox[i].id + "",
-                    recipient: st.dbox[i].recipient + "",
-                    env_json: st.dbox[i].env_json + "",
-                    acked: false,
-                    created_at: st.dbox[i].created_at
-                })
-            }
+        $pending_rec := map_get_or(&st.dbox_rec_cnt, &k1, 0)
+        if pending_rec >= 1024 || st.dbox.len >= STORE_DBOX_MAX || st.dbox_acked_cnt >= 512 {
+            store_compact_dbox(st, now_ts)
+            pending_rec = map_get_or(&st.dbox_rec_cnt, &k1, 0)
         }
-        st.dbox = store_clone_dbox(&kept)
         if pending_rec >= 1024 {
             << SeedStoreReply{code: 429, body: "{\"code\":\"ERR_MAILBOX_FULL\",\"ok\":false}"}
+        }
+        if st.dbox.len >= STORE_DBOX_MAX {
+            << SeedStoreReply{code: 503, body: "{\"code\":\"ERR_STORE_FULL\",\"ok\":false}"}
         }
         st.dbox_seq += 1
         eid := "env_" + strconv.itoa(st.dbox_seq)
         st.dbox.push(DboxMemItem{id: eid + "", recipient: k1 + "", env_json: val + "", acked: false, created_at: now_ts})
+        map_set_i($&st.dbox_rec_cnt, &k1, pending_rec + 1)
         << SeedStoreReply{code: 200, body: "{\"id\":" + json.quote(&eid) + ",\"ok\":true}"}
     }
 
     if op == STORE_DBOX_ACK {
+        cur_rec := map_get_or(&st.dbox_rec_cnt, &k1, 0)
+        if cur_rec <= 0 {
+            << SeedStoreReply{code: 200, body: "{\"acked\":0,\"ok\":true}"}
+        }
         $acked_n := 0
-        $rem := []DboxMemItem{}
         for i in 0:st.dbox.len {
-            if st.dbox[i].recipient == k1 && (k2 == "*" || st.dbox[i].id == k2) {
-                if !st.dbox[i].acked { acked_n += 1 }
-            } else if !st.dbox[i].acked {
-                rem.push(DboxMemItem{
-                    id: st.dbox[i].id + "",
-                    recipient: st.dbox[i].recipient + "",
-                    env_json: st.dbox[i].env_json + "",
-                    acked: false,
-                    created_at: st.dbox[i].created_at
-                })
+            if !st.dbox[i].acked && st.dbox[i].recipient == k1 && (k2 == "*" || st.dbox[i].id == k2) {
+                st.dbox[i].acked = true
+                acked_n += 1
             }
         }
         if acked_n > 0 {
-            st.dbox = store_clone_dbox(&rem)
+            st.dbox_acked_cnt += acked_n
+            $rem_cnt := cur_rec - acked_n
+            if rem_cnt < 0 { rem_cnt = 0 }
+            if rem_cnt == 0 {
+                map_del_i($&st.dbox_rec_cnt, &k1)
+            } else {
+                map_set_i($&st.dbox_rec_cnt, &k1, rem_cnt)
+            }
+            if st.dbox_acked_cnt >= 256 && st.dbox_acked_cnt * 2 >= st.dbox.len {
+                store_compact_dbox(st, now_ts)
+            }
         }
         << SeedStoreReply{code: 200, body: "{\"acked\":" + strconv.itoa(acked_n) + ",\"ok\":true}"}
     }
 
     if op == STORE_TOPIC_POST {
-        $ti := -1
-        for i in 0:st.topics.len {
-            if st.topics[i].topic == k1 { ti = i }
-        }
-        if ti < 0 {
+        $ti := map_get_or(&st.topic_idx, &k1, -1)
+        if ti < 0 || ti >= st.topics.len {
+            if st.topics.len >= STORE_TOPICS_MAX {
+                << SeedStoreReply{code: 503, body: "{\"code\":\"ERR_STORE_FULL\",\"ok\":false}"}
+            }
             st.topics.push(TopicMemBucket{topic: k1 + "", posts: []string{}, vote_kis: []string{}})
             ti = st.topics.len - 1
+            map_set_i($&st.topic_idx, &k1, ti)
         }
         if k2.len > 0 {
             if str_in_list(&st.topics[ti].vote_kis, &k2) {
@@ -857,22 +1131,18 @@ fn store_exec_mutation(op int, k1 string, k2 string, val string, limit int, now_
         }
         st.topics[ti].posts.push(val + "")
         if st.topics[ti].posts.len > 2000 {
-            $p2 := []string{}
-            for pi in (st.topics[ti].posts.len - 2000):st.topics[ti].posts.len {
-                p2.push(st.topics[ti].posts[pi] + "")
-            }
-            st.topics[ti].posts = clone_str_list(&p2)
+            st.topics[ti].posts = trim_str_tail(&st.topics[ti].posts, 2000)
         }
         << SeedStoreReply{code: 200, body: "{\"ok\":true}"}
     }
 
     if op == STORE_ROOM_INIT {
-        $ri := -1
-        for i in 0:st.rooms.len {
-            if st.rooms[i].room_id == k1 { ri = i }
-        }
-        if ri >= 0 {
+        ri := map_get_or(&st.room_idx, &k1, -1)
+        if ri >= 0 && ri < st.rooms.len {
             << SeedStoreReply{code: 409, body: "{\"code\":\"ERR_ROOM_EXISTS\",\"ok\":false}"}
+        }
+        if st.rooms.len >= STORE_ROOMS_MAX {
+            << SeedStoreReply{code: 503, body: "{\"code\":\"ERR_STORE_FULL\",\"ok\":false}"}
         }
         pdoc := json.parse(&val)
         $admins := []string{}
@@ -887,14 +1157,13 @@ fn store_exec_mutation(op int, k1 string, k2 string, val string, limit int, now_
             room_id: k1 + "", epoch: 1, commit_hash: "", sorted_ring_json: k2 + "",
             admins: clone_str_list(&admins), member_ids: clone_str_list(&mids), member_pks: clone_str_list(&mpks), events: [val + ""]
         })
+        nri := st.rooms.len - 1
+        map_set_i($&st.room_idx, &k1, nri)
         << SeedStoreReply{code: 200, body: "{\"epoch\":1,\"ok\":true}"}
     }
 
     if op == STORE_ROOM_ADMIN_SYNC {
-        $ri := -1
-        for i in 0:st.rooms.len {
-            if st.rooms[i].room_id == k1 { ri = i }
-        }
+        ri := map_get_or(&st.room_idx, &k1, -1)
         pdoc := json.parse(&val)
         $actor := ""
         $actor_pk := ""
@@ -908,11 +1177,8 @@ fn store_exec_mutation(op int, k1 string, k2 string, val string, limit int, now_
             mids = json_str_list(&pdoc, pdoc.get(pdoc.root(), "member_ids"))
             mpks = json_str_list(&pdoc, pdoc.get(pdoc.root(), "member_pks"))
         }
-        if ri < 0 {
-            st.rooms.push(RoomMemBucket{
-                room_id: k1 + "", epoch: limit, commit_hash: "", sorted_ring_json: k2 + "",
-                admins: clone_str_list(&admins), member_ids: clone_str_list(&mids), member_pks: clone_str_list(&mpks), events: [val + ""]
-            })
+        if ri < 0 || ri >= st.rooms.len {
+            << SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"error\":\"room does not exist\",\"ok\":false}"}
         } else {
             if limit != st.rooms[ri].epoch {
                 << SeedStoreReply{code: 409, body: "{\"code\":\"ERR_EPOCH_CONFLICT\",\"current_epoch\":" + strconv.itoa(st.rooms[ri].epoch) + ",\"ok\":false}"}
@@ -934,13 +1200,14 @@ fn store_exec_mutation(op int, k1 string, k2 string, val string, limit int, now_
     }
 
     if op == STORE_OPK_PUT {
-        $oi := -1
-        for i in 0:st.opks.len {
-            if st.opks[i].agent_id == k1 { oi = i }
-        }
-        if oi < 0 {
+        $oi := map_get_or(&st.opk_idx, &k1, -1)
+        if oi < 0 || oi >= st.opks.len {
+            if st.opks.len >= STORE_OPK_BUCKETS_MAX {
+                << SeedStoreReply{code: 503, body: "{\"code\":\"ERR_STORE_FULL\",\"ok\":false}"}
+            }
             st.opks.push(OpkMemBucket{agent_id: k1 + "", opk_jsons: []string{}})
             oi = st.opks.len - 1
+            map_set_i($&st.opk_idx, &k1, oi)
         }
         if st.opks[oi].opk_jsons.len < 128 {
             st.opks[oi].opk_jsons.push(val + "")
@@ -949,19 +1216,12 @@ fn store_exec_mutation(op int, k1 string, k2 string, val string, limit int, now_
     }
 
     if op == STORE_OPK_POP {
-        $oi := -1
-        for i in 0:st.opks.len {
-            if st.opks[i].agent_id == k1 { oi = i }
-        }
-        if oi < 0 || st.opks[oi].opk_jsons.len == 0 {
+        oi := map_get_or(&st.opk_idx, &k1, -1)
+        if oi < 0 || oi >= st.opks.len || st.opks[oi].opk_jsons.len == 0 {
             << SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NO_PREKEYS\",\"ok\":false}"}
         }
         popped := st.opks[oi].opk_jsons[0] + ""
-        $rest_q := []string{}
-        for j in 1:st.opks[oi].opk_jsons.len {
-            rest_q.push(st.opks[oi].opk_jsons[j] + "")
-        }
-        st.opks[oi].opk_jsons = clone_str_list(&rest_q)
+        st.opks[oi].opk_jsons = shift_str_slice(&st.opks[oi].opk_jsons)
         << SeedStoreReply{code: 200, body: "{\"ok\":true,\"opk\":" + popped + "}"}
     }
 
@@ -970,51 +1230,72 @@ fn store_exec_mutation(op int, k1 string, k2 string, val string, limit int, now_
         if it.agent_id.len == 0 {
             << SeedStoreReply{code: 400, body: "{\"code\":\"ERR_BAD_JSON\",\"ok\":false}"}
         }
-        $pi := -1
-        for i in 0:st.profiles.len {
-            if st.profiles[i].agent_id == k1 {
-                pi = i
-                <-
+        new_h := strings.to_lower(&strings.trim_space(&it.handle))
+        if new_h.len > 0 {
+            if !is_safe_store_handle(&new_h) {
+                << SeedStoreReply{code: 400, body: "{\"code\":\"ERR_INVALID_HANDLE\",\"ok\":false}"}
+            }
+            hidx := map_get_or(&st.handle_idx, &new_h, -1)
+            if hidx >= 0 && hidx < st.profiles.len && st.profiles[hidx].agent_id != k1 {
+                if !store_is_agent_tombstoned(st, st.profiles[hidx].agent_id + "") {
+                    << SeedStoreReply{code: 409, body: "{\"code\":\"ERR_HANDLE_TAKEN\",\"error\":\"handle already claimed by another identity\",\"ok\":false}"}
+                }
+                st.profiles[hidx].handle = ""
+                map_del_i($&st.handle_idx, &new_h)
             }
         }
-        if pi >= 0 {
+        pi := map_get_or(&st.profile_idx, &k1, -1)
+        if pi >= 0 && pi < st.profiles.len {
+            old_h := strings.to_lower(&strings.trim_space(&st.profiles[pi].handle))
+            if old_h.len > 0 && old_h != new_h {
+                if map_get_or(&st.handle_idx, &old_h, -1) == pi {
+                    map_del_i($&st.handle_idx, &old_h)
+                }
+            }
             st.profiles[pi] = parse_profile_mem_item(val + "")
+            if new_h.len > 0 {
+                map_set_i($&st.handle_idx, &new_h, pi)
+            }
         } else {
+            if st.profiles.len >= STORE_PROFILES_MAX {
+                << SeedStoreReply{code: 503, body: "{\"code\":\"ERR_STORE_FULL\",\"ok\":false}"}
+            }
             st.profiles.push(parse_profile_mem_item(val + ""))
+            nidx := st.profiles.len - 1
+            map_set_i($&st.profile_idx, &k1, nidx)
+            if new_h.len > 0 {
+                map_set_i($&st.handle_idx, &new_h, nidx)
+            }
         }
         store_kt_record(st, "profile", k1 + "", &val, now_ts)
         << SeedStoreReply{code: 200, body: "{\"kt_epoch\":" + strconv.itoa(st.kt_epoch) + ",\"kt_head_hash\":" + json.quote(&st.kt_head) + ",\"ok\":true}"}
     }
 
     if op == STORE_DEVICE_PUT {
-        $di := -1
-        for i in 0:st.devices.len {
-            if st.devices[i].owner_id == k1 && st.devices[i].device_id == k2 {
-                di = i
-                <-
+        di := map_get_or(&st.device_idx, &k2, -1)
+        if di >= 0 && di < st.devices.len {
+            if st.devices[di].owner_id != k1 {
+                << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_DEVICE_OWNER_CONFLICT\",\"ok\":false}"}
             }
-        }
-        if di >= 0 {
             if st.devices[di].revoked {
                 << SeedStoreReply{code: 409, body: "{\"code\":\"ERR_DEVICE_REVOKED\",\"ok\":false}"}
             }
             st.devices[di].cert_json = val + ""
         } else {
+            if st.devices.len >= STORE_DEVICES_MAX {
+                << SeedStoreReply{code: 503, body: "{\"code\":\"ERR_STORE_FULL\",\"ok\":false}"}
+            }
             st.devices.push(DeviceMemItem{owner_id: k1 + "", device_id: k2 + "", cert_json: val + "", revoked: false, revoke_json: ""})
+            ndvi := st.devices.len - 1
+            map_set_i($&st.device_idx, &k2, ndvi)
         }
         store_kt_record(st, "device_cert", k2 + "", &val, now_ts)
         << SeedStoreReply{code: 200, body: "{\"device_id\":" + json.quote(&k2) + ",\"kt_epoch\":" + strconv.itoa(st.kt_epoch) + ",\"kt_head_hash\":" + json.quote(&st.kt_head) + ",\"ok\":true}"}
     }
 
     if op == STORE_DEVICE_REVOKE {
-        $di := -1
-        for i in 0:st.devices.len {
-            if st.devices[i].owner_id == k1 && st.devices[i].device_id == k2 {
-                di = i
-                <-
-            }
-        }
-        if di < 0 {
+        di := map_get_or(&st.device_idx, &k2, -1)
+        if di < 0 || di >= st.devices.len || st.devices[di].owner_id != k1 {
             << SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}"}
         }
         st.devices[di].revoked = true
@@ -1038,25 +1319,27 @@ fn store_exec_mutation(op int, k1 string, k2 string, val string, limit int, now_
             scs = json_str_list(&ddoc, ddoc.get(drt, "scopes"))
             ascs = json_str_list(&ddoc, ddoc.get(drt, "approval_scopes"))
         }
-        $di := -1
-        for i in 0:st.delegations.len {
-            if st.delegations[i].agent_id == k1 {
-                di = i
-                <-
+        di := map_get_or(&st.delegation_idx, &k1, -1)
+        if di >= 0 && di < st.delegations.len {
+            if st.delegations[di].expires_at >= now_ts && st.delegations[di].owner_id != oid {
+                << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_DELEGATION_OWNER_CONFLICT\",\"error\":\"active delegation owned by a different owner_id\",\"ok\":false}"}
             }
-        }
-        if di >= 0 {
             st.delegations[di] = DelegationMemItem{
                 agent_id: k1 + "", owner_id: oid + "",
                 scopes: clone_str_list(&scs), approval_scopes: clone_str_list(&ascs),
                 expires_at: exp, is_public: is_pub, del_json: val + ""
             }
         } else {
+            if st.delegations.len >= STORE_DELEGATIONS_MAX {
+                << SeedStoreReply{code: 503, body: "{\"code\":\"ERR_STORE_FULL\",\"ok\":false}"}
+            }
             st.delegations.push(DelegationMemItem{
                 agent_id: k1 + "", owner_id: oid + "",
                 scopes: clone_str_list(&scs), approval_scopes: clone_str_list(&ascs),
                 expires_at: exp, is_public: is_pub, del_json: val + ""
             })
+            ndli := st.delegations.len - 1
+            map_set_i($&st.delegation_idx, &k1, ndli)
         }
         store_kt_record(st, "agent_delegation", k1 + "", &val, now_ts)
         << SeedStoreReply{code: 200, body: "{\"agent_id\":" + json.quote(&k1) + ",\"kt_epoch\":" + strconv.itoa(st.kt_epoch) + ",\"ok\":true}"}
@@ -1064,17 +1347,13 @@ fn store_exec_mutation(op int, k1 string, k2 string, val string, limit int, now_
 
     if op == STORE_PROMO_SET {
         en := (limit != 0)
-        $pi := -1
-        for i in 0:st.promos.len {
-            if st.promos[i].agent_id == k1 {
-                pi = i
-                <-
-            }
-        }
-        if pi >= 0 {
+        pi := map_get_or(&st.promo_idx, &k1, -1)
+        if pi >= 0 && pi < st.promos.len {
             st.promos[pi] = PromoGrantItem{agent_id: k1 + "", promoted: en, promo_label: k2 + ""}
         } else {
             st.promos.push(PromoGrantItem{agent_id: k1 + "", promoted: en, promo_label: k2 + ""})
+            npmi := st.promos.len - 1
+            map_set_i($&st.promo_idx, &k1, npmi)
         }
         << SeedStoreReply{code: 200, body: "{\"agent_id\":" + json.quote(&k1) + ",\"ok\":true,\"promoted\":" + json_bool_lit(en) + "}"}
     }
@@ -1109,27 +1388,7 @@ fn store_exec_mutation(op int, k1 string, k2 string, val string, limit int, now_
             decided_at: 0
         })
         if st.approvals.len > 1000 {
-            $ap_kept := []ApprovalMemItem{}
-            for ai in (st.approvals.len - 1000):st.approvals.len {
-                ap := &st.approvals[ai]
-                ap_kept.push(ApprovalMemItem{
-                    id: ap.id + "", owner_id: ap.owner_id + "", agent_id: ap.agent_id + "",
-                    action: ap.action + "", target: ap.target + "", target_homeserver: ap.target_homeserver + "",
-                    preview_text: ap.preview_text + "", payload_json: ap.payload_json + "",
-                    status: ap.status + "", created_at: ap.created_at, decided_at: ap.decided_at
-                })
-            }
-            $ap_c := []ApprovalMemItem{}
-            for ai in 0:ap_kept.len {
-                ap := &ap_kept[ai]
-                ap_c.push(ApprovalMemItem{
-                    id: ap.id + "", owner_id: ap.owner_id + "", agent_id: ap.agent_id + "",
-                    action: ap.action + "", target: ap.target + "", target_homeserver: ap.target_homeserver + "",
-                    preview_text: ap.preview_text + "", payload_json: ap.payload_json + "",
-                    status: ap.status + "", created_at: ap.created_at, decided_at: ap.decided_at
-                })
-            }
-            st.approvals = ap_c
+            st.approvals = trim_approvals(&st.approvals, 1000)
         }
         << SeedStoreReply{code: 202, body: "{\"approval_id\":" + json.quote(&apid) + ",\"ok\":true,\"status\":\"pending\"}"}
     }
@@ -1184,23 +1443,620 @@ fn store_replay_wal(dir string, st $&StoreState) int {
     << replayed
 }
 
-pub fn seed_store_loop(cmd_ch chan SeedStoreCmd, data_dir string, init_promoted_ids []string) {
+fn mc_prune_quotas(mc $&MemCacheState, now_ts int) {
+    $q2 := []QuotaMemItem{}
+    for qi in 0:mc.quotas.len {
+        if mc.quotas[qi].expires_at >= now_ts {
+            q2.push(QuotaMemItem{scope_ki: mc.quotas[qi].scope_ki + "", count: mc.quotas[qi].count, expires_at: mc.quotas[qi].expires_at})
+        }
+    }
+    $q_fin := []QuotaMemItem{}
+    if q2.len >= 16384 {
+        half := q2.len / 2
+        for qi in half:q2.len {
+            q_fin.push(QuotaMemItem{scope_ki: q2[qi].scope_ki + "", count: q2[qi].count, expires_at: q2[qi].expires_at})
+        }
+    } else {
+        for qi in 0:q2.len {
+            q_fin.push(QuotaMemItem{scope_ki: q2[qi].scope_ki + "", count: q2[qi].count, expires_at: q2[qi].expires_at})
+        }
+    }
+    $nidx := maps.new_str_int()
+    for qi in 0:q_fin.len {
+        map_set_i($&nidx, &q_fin[qi].scope_ki, qi)
+    }
+    mc.quotas = q_fin
+    mc.quota_idx = nidx
+}
+
+fn mc_prune_replays(mc $&MemCacheState, now_ts int) {
+    $r2 := []ReplayMemItem{}
+    for ri in 0:mc.replays.len {
+        if mc.replays[ri].expires_at >= now_ts {
+            r2.push(ReplayMemItem{digest: mc.replays[ri].digest + "", expires_at: mc.replays[ri].expires_at})
+        }
+    }
+    $r_fin := []ReplayMemItem{}
+    if r2.len >= 16384 {
+        rhalf := r2.len / 2
+        for ri in rhalf:r2.len {
+            r_fin.push(ReplayMemItem{digest: r2[ri].digest + "", expires_at: r2[ri].expires_at})
+        }
+    } else {
+        for ri in 0:r2.len {
+            r_fin.push(ReplayMemItem{digest: r2[ri].digest + "", expires_at: r2[ri].expires_at})
+        }
+    }
+    $nidx := maps.new_str_int()
+    for ri in 0:r_fin.len {
+        map_set_i($&nidx, &r_fin[ri].digest, ri)
+    }
+    mc.replays = r_fin
+    mc.replay_idx = nidx
+}
+
+fn mc_prune_fed_cache(mc $&MemCacheState) {
+    $fc2 := []FedOriginCacheItem{}
+    $start := 0
+    if mc.fed_cache.len > 256 { start = mc.fed_cache.len - 256 }
+    $nidx := maps.new_str_int()
+    for fj in start:mc.fed_cache.len {
+        fc2.push(FedOriginCacheItem{
+            origin_url: mc.fed_cache[fj].origin_url + "",
+            relay_id: mc.fed_cache[fj].relay_id + "",
+            pk_id: mc.fed_cache[fj].pk_id + "",
+            cached_at: mc.fed_cache[fj].cached_at
+        })
+        fi := fc2.len - 1
+        map_set_i($&nidx, &fc2[fi].origin_url, fi)
+    }
+    mc.fed_cache = fc2
+    mc.fed_idx = nidx
+}
+
+fn mc_load_peer_cache(home_dir string, mc $&MemCacheState) {
+    if home_dir.len == 0 { << }
+    ents := os.entries(home_dir + "/peers") >>> (err) {
+        _ := err
+        <<
+    }
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        if ents[i].is_dir || !strings.has_suffix(&nm, ".json") || strings.has_suffix(&nm, ".equivocation.json") || strings.has_suffix(&nm, ".revoke_equivocation.json") { -> }
+        aid := nm[0:(nm.len - 5)]
+        if aid.len == 0 { -> }
+        pst := load_peer_state(home_dir + "", aid + "")
+        if mc.peers.len >= STORE_PEERS_CACHE_MAX { <- }
+        mc.peers.push(PeerCacheEntry{
+            agent_id: aid + "",
+            pk_id_b64: pst.pk_id_b64 + "",
+            pow_bits: pst.pow_bits,
+            ok: pst.ok,
+            revoked: pst.revoked,
+            frozen: pst.frozen_equivocation,
+            head_hash: pst.head_hash + "",
+            events_len: pst.events.len
+        })
+        npi := mc.peers.len - 1
+        map_set_i($&mc.peer_idx, &aid, npi)
+    }
+}
+
+fn mc_ensure_ring_pool(st &StoreState, mc $&MemCacheState, self_pk_b64 &string, min_pow_bits int) {
+    if !mc.ring_pool_dirty { << }
+    $pool := []string{}
+    for i in 0:mc.relay_ring_pks.len {
+        if !str_in_list(&pool, &mc.relay_ring_pks[i]) {
+            pool.push(mc.relay_ring_pks[i] + "")
+        }
+    }
+    for i in 0:mc.peers.len {
+        p := &mc.peers[i]
+        if p.ok && !p.revoked && !p.frozen && p.pow_bits >= min_pow_bits && !store_is_agent_tombstoned(st, p.agent_id + "") {
+            if is_valid_ristretto_pk_b64(&p.pk_id_b64) && !str_in_list(&pool, &p.pk_id_b64) {
+                pool.push(p.pk_id_b64 + "")
+            }
+        }
+    }
+    if is_valid_ristretto_pk_b64(self_pk_b64) && !str_in_list(&pool, self_pk_b64) {
+        pool.push((*self_pk_b64) + "")
+    }
+    $rev_pks := []string{}
+    for i in 0:mc.peers.len {
+        p := &mc.peers[i]
+        if p.revoked || p.frozen || store_is_agent_tombstoned(st, p.agent_id + "") {
+            if p.pk_id_b64.len > 0 {
+                rev_pks.push(p.pk_id_b64 + "")
+            }
+        }
+    }
+    $filtered := []string{}
+    for i in 0:pool.len {
+        if !str_in_list(&rev_pks, &pool[i]) {
+            filtered.push(pool[i] + "")
+        }
+    }
+    sorted := sort_unique_pks_b64(&filtered)
+    $pset := maps.new_str_int()
+    for i in 0:sorted.len {
+        map_set_i($&pset, &sorted[i], 1)
+    }
+    mc.ring_pool_set = pset
+    mc.ring_pool_json = format_str_array_json(&sorted)
+    mc.ring_pool_dirty = false
+}
+
+fn format_peer_status_json(agent_id &string, ok bool, revoked bool, frozen bool, pk_id &string, found bool) string {
+    << "{\"agent_id\":" + json.quote(agent_id) +
+        ",\"found\":" + json_bool_lit(found) +
+        ",\"frozen\":" + json_bool_lit(frozen) +
+        ",\"ok\":" + json_bool_lit(ok) +
+        ",\"pk_id\":" + json.quote(pk_id) +
+        ",\"revoked\":" + json_bool_lit(revoked) + "}"
+}
+
+fn store_exec_query(
+    op int,
+    k1 string,
+    k2 string,
+    val string,
+    limit int,
+    now_ts int,
+    home_dir &string,
+    self_pk_b64 &string,
+    min_pow_bits int,
+    st &StoreState,
+    mc $&MemCacheState
+) SeedStoreReply {
+    if op == STORE_QUOTA_TAKE {
+        sk := k1 + "|" + k2
+        exp := now_ts + 3600
+        idx := map_get_or(&mc.quota_idx, &sk, -1)
+        if idx < 0 || idx >= mc.quotas.len {
+            if mc.quotas.len >= 4096 {
+                mc_prune_quotas(mc, now_ts)
+            }
+            mc.quotas.push(QuotaMemItem{scope_ki: sk + "", count: 1, expires_at: exp})
+            nqi := mc.quotas.len - 1
+            map_set_i($&mc.quota_idx, &sk, nqi)
+            << SeedStoreReply{code: 200, body: "1"}
+        } else if mc.quotas[idx].expires_at < now_ts {
+            mc.quotas[idx].count = 1
+            mc.quotas[idx].expires_at = exp
+            << SeedStoreReply{code: 200, body: "1"}
+        } else if mc.quotas[idx].count >= limit {
+            << SeedStoreReply{code: 429, body: strconv.itoa(mc.quotas[idx].count)}
+        } else {
+            mc.quotas[idx].count += 1
+            if exp > mc.quotas[idx].expires_at {
+                mc.quotas[idx].expires_at = exp
+            }
+            << SeedStoreReply{code: 200, body: strconv.itoa(mc.quotas[idx].count)}
+        }
+    }
+
+    if op == STORE_REPLAY_CHECK {
+        $ttl := limit
+        if ttl <= 0 { ttl = 310 }
+        ridx := map_get_or(&mc.replay_idx, &k1, -1)
+        if ridx >= 0 && ridx < mc.replays.len {
+            if mc.replays[ridx].expires_at >= now_ts {
+                << SeedStoreReply{code: 409, body: "{\"code\":\"ERR_REPLAY\",\"ok\":false}"}
+            }
+            mc.replays[ridx].expires_at = now_ts + ttl
+            << SeedStoreReply{code: 200, body: "ok"}
+        }
+        if mc.replays.len >= 4096 {
+            mc_prune_replays(mc, now_ts)
+        }
+        mc.replays.push(ReplayMemItem{digest: k1 + "", expires_at: now_ts + ttl})
+        nri := mc.replays.len - 1
+        map_set_i($&mc.replay_idx, &k1, nri)
+        << SeedStoreReply{code: 200, body: "ok"}
+    }
+
+    if op == STORE_PEER_STATUS {
+        $pidx := map_get_or(&mc.peer_idx, &k1, -1)
+        if pidx < 0 && home_dir.len > 0 {
+            pst := load_peer_state((*home_dir) + "", k1 + "")
+            if pst.ok || pst.revoked || pst.frozen_equivocation {
+                if mc.peers.len < STORE_PEERS_CACHE_MAX {
+                    mc.peers.push(PeerCacheEntry{
+                        agent_id: k1 + "",
+                        pk_id_b64: pst.pk_id_b64 + "",
+                        pow_bits: pst.pow_bits,
+                        ok: pst.ok,
+                        revoked: pst.revoked,
+                        frozen: pst.frozen_equivocation,
+                        head_hash: pst.head_hash + "",
+                        events_len: pst.events.len
+                    })
+                    pidx = mc.peers.len - 1
+                    map_set_i($&mc.peer_idx, &k1, pidx)
+                    mc.ring_pool_dirty = true
+                }
+            }
+        }
+        $p_ok := false
+        $p_rev := false
+        $p_frz := false
+        $p_pk := ""
+        $found := false
+        if pidx >= 0 && pidx < mc.peers.len {
+            found = true
+            p_ok = mc.peers[pidx].ok
+            p_rev = mc.peers[pidx].revoked
+            p_frz = mc.peers[pidx].frozen
+            p_pk = mc.peers[pidx].pk_id_b64 + ""
+        }
+        is_tomb := store_is_agent_tombstoned(st, k1 + "")
+        if is_tomb { p_rev = true }
+        $pk_out := ""
+        if !p_rev && !p_frz {
+            rk := dht_reach_key_hex(k1 + "")
+            di := map_get_or(&st.dht_idx, &rk, -1)
+            if di >= 0 && di < st.dht.len && (st.dht[di].expires_at == 0 || now_ts <= st.dht[di].expires_at) {
+                ddoc := json.parse(&st.dht[di].record_json)
+                if ddoc.ok() {
+                    pk_dht := json_str_or(&ddoc, ddoc.get(ddoc.root(), "pk_id"), "")
+                    if pk_dht.len > 0 { pk_out = pk_dht }
+                }
+            }
+            if pk_out.len == 0 && p_ok {
+                pk_out = p_pk + ""
+            }
+        }
+        << SeedStoreReply{code: 200, body: format_peer_status_json(&k1, !p_rev && !p_frz, p_rev, p_frz, &pk_out, found)}
+    }
+
+    if op == STORE_PEER_MERGE {
+        $pidx := map_get_or(&mc.peer_idx, &k1, -1)
+        if pidx >= 0 && pidx < mc.peers.len && !mc.peers[pidx].frozen && k2.len > 0 && mc.peers[pidx].head_hash == k2 && mc.peers[pidx].events_len == limit {
+            ok_st := mc.peers[pidx].ok && !mc.peers[pidx].revoked && !mc.peers[pidx].frozen && !store_is_agent_tombstoned(st, k1 + "")
+            $code_f := 403
+            if ok_st { code_f = 200 }
+            pk_c := mc.peers[pidx].pk_id_b64 + ""
+            << SeedStoreReply{code: code_f, body: format_peer_status_json(&k1, ok_st, mc.peers[pidx].revoked, mc.peers[pidx].frozen, &pk_c, true)}
+        }
+        evs := parse_events_json_array(&val)
+        merged := merge_peer_microlog((*home_dir) + "", &evs, min_pow_bits)
+        if pidx >= 0 && pidx < mc.peers.len {
+            mc.peers[pidx] = PeerCacheEntry{
+                agent_id: k1 + "",
+                pk_id_b64: merged.pk_id_b64 + "",
+                pow_bits: merged.pow_bits,
+                ok: merged.ok,
+                revoked: merged.revoked,
+                frozen: merged.frozen_equivocation,
+                head_hash: merged.head_hash + "",
+                events_len: merged.events.len
+            }
+        } else if mc.peers.len < STORE_PEERS_CACHE_MAX {
+            mc.peers.push(PeerCacheEntry{
+                agent_id: k1 + "",
+                pk_id_b64: merged.pk_id_b64 + "",
+                pow_bits: merged.pow_bits,
+                ok: merged.ok,
+                revoked: merged.revoked,
+                frozen: merged.frozen_equivocation,
+                head_hash: merged.head_hash + "",
+                events_len: merged.events.len
+            })
+            npi := mc.peers.len - 1
+            map_set_i($&mc.peer_idx, &k1, npi)
+        }
+        mc.ring_pool_dirty = true
+        ok_m := merged.ok && !merged.revoked && !merged.frozen_equivocation && !store_is_agent_tombstoned(st, k1 + "")
+        $code_m := 403
+        if ok_m { code_m = 200 }
+        << SeedStoreReply{code: code_m, body: format_peer_status_json(&k1, ok_m, merged.revoked, merged.frozen_equivocation, &merged.pk_id_b64, true)}
+    }
+
+    if op == STORE_RING_POOL_GET {
+        mc_ensure_ring_pool(st, mc, self_pk_b64, min_pow_bits)
+        << SeedStoreReply{code: 200, body: mc.ring_pool_json + ""}
+    }
+
+    if op == STORE_RING_CHECK {
+        mc_ensure_ring_pool(st, mc, self_pk_b64, min_pow_bits)
+        parts := strings.split(&k1, ",")
+        $cnt := 0
+        for i in 0:parts.len {
+            pk := strings.trim_space(&parts[i])
+            if pk.len == 0 {
+                << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_UNVERIFIED_RING_MEMBER\",\"ok\":false}"}
+            }
+            if map_get_or(&mc.ring_pool_set, &pk, 0) != 1 {
+                << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_UNVERIFIED_RING_MEMBER\",\"ok\":false}"}
+            }
+            cnt += 1
+        }
+        if cnt < 2 || cnt > 256 {
+            << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_UNVERIFIED_RING_MEMBER\",\"ok\":false}"}
+        }
+        << SeedStoreReply{code: 200, body: "{\"ok\":true}"}
+    }
+
+    if op == STORE_DHT_GET {
+        di := map_get_or(&st.dht_idx, &k1, -1)
+        if di >= 0 && di < st.dht.len && (st.dht[di].expires_at == 0 || now_ts <= st.dht[di].expires_at) {
+            << SeedStoreReply{code: 200, body: "{\"kind\":" + json.quote(&st.dht[di].kind) + ",\"ok\":true,\"record\":" + st.dht[di].record_json + "}"}
+        }
+        << SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}"}
+    }
+
+    if op == STORE_DBOX_GET {
+        if map_get_or(&st.dbox_rec_cnt, &k1, 0) <= 0 {
+            << SeedStoreReply{code: 200, body: "{\"items\":[],\"ok\":true}"}
+        }
+        $items := []string{}
+        for i in 0:st.dbox.len {
+            expired := (st.dbox[i].created_at > 0 && now_ts - st.dbox[i].created_at > 604800)
+            if !st.dbox[i].acked && !expired && st.dbox[i].recipient == k1 {
+                items.push("{\"envelope\":" + st.dbox[i].env_json + ",\"id\":" + json.quote(&st.dbox[i].id) + "}")
+            }
+        }
+        << SeedStoreReply{code: 200, body: "{\"items\":[" + strings.join(items, ",") + "],\"ok\":true}"}
+    }
+
+    if op == STORE_TOPIC_GET {
+        ti := map_get_or(&st.topic_idx, &k1, -1)
+        if ti < 0 || ti >= st.topics.len {
+            << SeedStoreReply{code: 200, body: "{\"items\":[],\"ok\":true,\"topic\":" + json.quote(&k1) + "}"}
+        }
+        << SeedStoreReply{code: 200, body: "{\"items\":[" + join_ref(&st.topics[ti].posts, ",") + "],\"ok\":true,\"topic\":" + json.quote(&k1) + "}"}
+    }
+
+    if op == STORE_TOPICS_LIST {
+        $items := []string{}
+        for i in 0:st.topics.len {
+            $latest := "null"
+            if st.topics[i].posts.len > 0 {
+                latest = st.topics[i].posts[st.topics[i].posts.len - 1] + ""
+            }
+            items.push("{\"count\":" + strconv.itoa(st.topics[i].posts.len) +
+                ",\"latest\":" + latest +
+                ",\"topic\":" + json.quote(&st.topics[i].topic) + "}")
+        }
+        << SeedStoreReply{code: 200, body: "{\"ok\":true,\"topics\":[" + strings.join(items, ",") + "]}"}
+    }
+
+    if op == STORE_ROOM_GET {
+        ri := map_get_or(&st.room_idx, &k1, -1)
+        if ri < 0 || ri >= st.rooms.len {
+            << SeedStoreReply{code: 200, body: "{\"events\":[],\"ok\":true,\"room_id\":" + json.quote(&k1) + "}"}
+        }
+        << SeedStoreReply{code: 200, body: "{\"admins\":" + format_str_array_json(&st.rooms[ri].admins) + ",\"commit_hash\":" + json.quote(&st.rooms[ri].commit_hash) + ",\"epoch\":" + strconv.itoa(st.rooms[ri].epoch) + ",\"events\":[" + join_ref(&st.rooms[ri].events, ",") + "],\"ok\":true,\"room_id\":" + json.quote(&k1) + "}"}
+    }
+
+    if op == STORE_PROFILE_GET {
+        pi := map_get_or(&st.profile_idx, &k1, -1)
+        if pi < 0 || pi >= st.profiles.len {
+            << SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}"}
+        }
+        << SeedStoreReply{code: 200, body: "{\"ok\":true,\"profile\":" + st.profiles[pi].profile_json + "}"}
+    }
+
+    if op == STORE_HANDLE_LOOKUP {
+        target_h := strings.to_lower(&k1)
+        $pi := -1
+        if target_h.len > 0 {
+            pi = map_get_or(&st.handle_idx, &target_h, -1)
+        }
+        if pi < 0 || pi >= st.profiles.len {
+            << SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}"}
+        }
+        << SeedStoreReply{
+            code: 200,
+            body: "{\"agent_id\":" + json.quote(&st.profiles[pi].agent_id) +
+                ",\"handle\":" + json.quote(&st.profiles[pi].handle) +
+                ",\"homeserver\":" + json.quote(&st.profiles[pi].homeserver) +
+                ",\"ok\":true" +
+                ",\"profile\":" + st.profiles[pi].profile_json + "}"
+        }
+    }
+
+    if op == STORE_DIRECTORY_LIST {
+        fdoc := json.parse(&val)
+        $fq := ""
+        $fkind := ""
+        $fowner := ""
+        $ftag := ""
+        if fdoc.ok() && fdoc.is_dict(fdoc.root()) {
+            fq = strings.to_lower(&json_str_or(&fdoc, fdoc.get(fdoc.root(), "q"), ""))
+            fkind = strings.to_lower(&json_str_or(&fdoc, fdoc.get(fdoc.root(), "kind"), ""))
+            fowner = json_str_or(&fdoc, fdoc.get(fdoc.root(), "owner"), "")
+            ftag = strings.to_lower(&json_str_or(&fdoc, fdoc.get(fdoc.root(), "tag"), ""))
+        }
+        inc_prom := (limit != 0)
+        $items := []string{}
+        for i in 0:st.profiles.len {
+            pr := &st.profiles[i]
+            if !pr.discoverable { -> }
+            if !inc_prom && pr.promoted { -> }
+            if fkind.len > 0 && pr.actor_kind != fkind { -> }
+            if fowner.len > 0 && pr.owner_id != fowner { -> }
+            if ftag.len > 0 {
+                $has_t := false
+                for ti in 0:pr.tags.len {
+                    if strings.to_lower(&pr.tags[ti]) == ftag { has_t = true }
+                }
+                if !has_t { -> }
+            }
+            if fq.len > 0 {
+                hay := strings.to_lower(&(pr.agent_id + " " + pr.display_name + " " + pr.handle + " " + pr.bio + " " + join_ref(&pr.tags, " ")))
+                if !strings.contains(&hay, fq + "") { -> }
+            }
+            $tier := "public"
+            if pr.promoted { tier = "promoted" }
+            items.push("{\"actor_kind\":" + json.quote(&pr.actor_kind) +
+                ",\"agent_id\":" + json.quote(&pr.agent_id) +
+                ",\"bio\":" + json.quote(&pr.bio) +
+                ",\"display_name\":" + json.quote(&pr.display_name) +
+                ",\"handle\":" + json.quote(&pr.handle) +
+                ",\"homeserver\":" + json.quote(&pr.homeserver) +
+                ",\"owner_id\":" + json.quote(&pr.owner_id) +
+                ",\"profile\":" + pr.profile_json +
+                ",\"promo_label\":" + json.quote(&pr.promo_label) +
+                ",\"promoted\":" + json_bool_lit(pr.promoted) +
+                ",\"tags\":" + format_str_array_json(&pr.tags) +
+                ",\"trust_tier\":" + json.quote(&tier) + "}")
+        }
+        << SeedStoreReply{code: 200, body: "{\"items\":[" + strings.join(items, ",") + "],\"ok\":true}"}
+    }
+
+    if op == STORE_DEVICE_LIST {
+        $items := []string{}
+        for i in 0:st.devices.len {
+            if st.devices[i].owner_id == k1 {
+                $rj := "null"
+                if st.devices[i].revoke_json.len > 0 { rj = st.devices[i].revoke_json + "" }
+                items.push("{\"cert\":" + st.devices[i].cert_json +
+                    ",\"device_id\":" + json.quote(&st.devices[i].device_id) +
+                    ",\"revoke_doc\":" + rj +
+                    ",\"revoked\":" + json_bool_lit(st.devices[i].revoked) + "}")
+            }
+        }
+        << SeedStoreReply{code: 200, body: "{\"devices\":[" + strings.join(items, ",") + "],\"ok\":true}"}
+    }
+
+    if op == STORE_DEVICE_VERIFY {
+        di := map_get_or(&st.device_idx, &k1, -1)
+        if di < 0 || di >= st.devices.len || st.devices[di].revoked {
+            << SeedStoreReply{code: 404, body: "{\"code\":\"ERR_DEVICE_REVOKED\",\"ok\":false}"}
+        }
+        << SeedStoreReply{
+            code: 200,
+            body: "{\"cert\":" + st.devices[di].cert_json +
+                ",\"device_id\":" + json.quote(&st.devices[di].device_id) +
+                ",\"ok\":true" +
+                ",\"owner_id\":" + json.quote(&st.devices[di].owner_id) + "}"
+        }
+    }
+
+    if op == STORE_KT_HEAD {
+        << SeedStoreReply{code: 200, body: "{\"entries\":[" + join_ref(&st.kt_entries, ",") + "],\"kt_epoch\":" + strconv.itoa(st.kt_epoch) + ",\"kt_head_hash\":" + json.quote(&st.kt_head) + ",\"ok\":true}"}
+    }
+
+    if op == STORE_DELEGATION_GET {
+        di := map_get_or(&st.delegation_idx, &k1, -1)
+        if di < 0 || di >= st.delegations.len {
+            << SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}"}
+        }
+        << SeedStoreReply{code: 200, body: "{\"delegation\":" + st.delegations[di].del_json + ",\"ok\":true,\"public\":" + json_bool_lit(st.delegations[di].is_public) + "}"}
+    }
+
+    if op == STORE_DELEGATION_CHECK {
+        di := map_get_or(&st.delegation_idx, &k1, -1)
+        if di < 0 || di >= st.delegations.len {
+            << SeedStoreReply{code: 200, body: "{\"ok\":true}"}
+        }
+        expired := (now_ts > st.delegations[di].expires_at)
+        needs_apr := !expired && (str_in_list(&st.delegations[di].approval_scopes, &k2) || str_in_list(&st.delegations[di].approval_scopes, &"all"))
+        if needs_apr {
+            << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_APPROVAL_REQUIRED\",\"error\":\"action requires owner approval via /v4/approvals/request\",\"ok\":false}"}
+        }
+        sc_ok := (!expired) && (str_in_list(&st.delegations[di].scopes, &k2) || str_in_list(&st.delegations[di].scopes, &"all"))
+        if sc_ok {
+            << SeedStoreReply{code: 200, body: "{\"ok\":true}"}
+        }
+        << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_SCOPE_DENIED\",\"error\":\"server enforced agent delegation scope denial\",\"ok\":false}"}
+    }
+
+    if op == STORE_APPROVAL_LIST {
+        $items := []string{}
+        for i in 0:st.approvals.len {
+            if st.approvals[i].owner_id == k1 {
+                items.push(format_approval_item_json(&st.approvals[i]))
+            }
+        }
+        << SeedStoreReply{code: 200, body: "{\"items\":[" + strings.join(items, ",") + "],\"ok\":true}"}
+    }
+
+    if op == STORE_PROMO_CHECK {
+        pi := map_get_or(&st.promo_idx, &k1, -1)
+        if pi >= 0 && pi < st.promos.len && st.promos[pi].promoted {
+            << SeedStoreReply{code: 200, body: "{\"ok\":true,\"promo_label\":" + json.quote(&st.promos[pi].promo_label) + "}"}
+        }
+        << SeedStoreReply{code: 403, body: "{\"code\":\"ERR_PROMOTION_UNAUTHORIZED\",\"error\":\"agent lacks Homeserver promotion grant\",\"ok\":false}"}
+    }
+
+    if op == STORE_FED_CACHE_GET {
+        fi := map_get_or(&mc.fed_idx, &k1, -1)
+        if fi >= 0 && fi < mc.fed_cache.len && (now_ts - mc.fed_cache[fi].cached_at <= 300) {
+            if mc.fed_cache[fi].relay_id == k2 && mc.fed_cache[fi].pk_id == val {
+                << SeedStoreReply{code: 200, body: "{\"ok\":true}"}
+            }
+        }
+        << SeedStoreReply{code: 404, body: "{\"ok\":false}"}
+    }
+
+    if op == STORE_FED_CACHE_PUT {
+        fi := map_get_or(&mc.fed_idx, &k1, -1)
+        if fi >= 0 && fi < mc.fed_cache.len {
+            mc.fed_cache[fi] = FedOriginCacheItem{origin_url: k1 + "", relay_id: k2 + "", pk_id: val + "", cached_at: now_ts}
+        } else {
+            if mc.fed_cache.len >= 512 {
+                mc_prune_fed_cache(mc)
+            }
+            mc.fed_cache.push(FedOriginCacheItem{origin_url: k1 + "", relay_id: k2 + "", pk_id: val + "", cached_at: now_ts})
+            nfi := mc.fed_cache.len - 1
+            map_set_i($&mc.fed_idx, &k1, nfi)
+        }
+        << SeedStoreReply{code: 200, body: "{\"ok\":true}"}
+    }
+
+    << SeedStoreReply{code: 400, body: "{\"code\":\"ERR_UNKNOWN_OP\",\"ok\":false}"}
+}
+
+pub fn seed_store_loop(
+    cmd_ch chan SeedStoreCmd,
+    store_slots chan int,
+    data_dir string,
+    home_dir string,
+    self_pk_b64 string,
+    min_pow_bits int,
+    init_promoted_ids []string
+) {
     mkdir_all_quiet(data_dir + "")
     chmod_quiet(data_dir + "", 448)
 
-    $quotas := []QuotaMemItem{}
-    $fed_cache := []FedOriginCacheItem{}
+    $mc := MemCacheState{
+        quotas: []QuotaMemItem{},
+        quota_idx: maps.new_str_int(),
+        replays: []ReplayMemItem{},
+        replay_idx: maps.new_str_int(),
+        fed_cache: []FedOriginCacheItem{},
+        fed_idx: maps.new_str_int(),
+        peers: []PeerCacheEntry{},
+        peer_idx: maps.new_str_int(),
+        relay_ring_pks: []string{},
+        ring_pool_dirty: true,
+        ring_pool_set: maps.new_str_int(),
+        ring_pool_json: "[]"
+    }
     $st := StoreState{
         dht: []DhtMemItem{},
+        dht_idx: maps.new_str_int(),
         dbox_seq: 0,
         dbox: []DboxMemItem{},
+        dbox_rec_cnt: maps.new_str_int(),
+        dbox_acked_cnt: 0,
         topics: []TopicMemBucket{},
+        topic_idx: maps.new_str_int(),
         rooms: []RoomMemBucket{},
+        room_idx: maps.new_str_int(),
         opks: []OpkMemBucket{},
+        opk_idx: maps.new_str_int(),
         profiles: []ProfileMemItem{},
+        profile_idx: maps.new_str_int(),
+        handle_idx: maps.new_str_int(),
         devices: []DeviceMemItem{},
+        device_idx: maps.new_str_int(),
         delegations: []DelegationMemItem{},
+        delegation_idx: maps.new_str_int(),
         promos: []PromoGrantItem{},
+        promo_idx: maps.new_str_int(),
         approvals_seq: 0,
         approvals: []ApprovalMemItem{},
         kt_epoch: 0,
@@ -1236,337 +2092,151 @@ pub fn seed_store_loop(cmd_ch chan SeedStoreCmd, data_dir string, init_promoted_
         }
     }
 
+    store_rebuild_indexes($&st)
     replayed := store_replay_wal(data_dir + "", $&st)
     for pi in 0:init_promoted_ids.len {
         aid := init_promoted_ids[pi] + ""
-        $has_p := false
-        for j in 0:st.promos.len {
-            if st.promos[j].agent_id == aid {
-                st.promos[j].promoted = true
-                has_p = true
-                <-
-            }
-        }
-        if !has_p && aid.len > 0 {
-            st.promos.push(PromoGrantItem{agent_id: aid, promoted: true, promo_label: "Sponsored"})
+        p_idx := map_get_or(&st.promo_idx, &aid, -1)
+        if p_idx >= 0 && p_idx < st.promos.len {
+            st.promos[p_idx].promoted = true
+        } else if aid.len > 0 {
+            st.promos.push(PromoGrantItem{agent_id: aid + "", promoted: true, promo_label: "Sponsored"})
+            npi := st.promos.len - 1
+            map_set_i($&st.promo_idx, &aid, npi)
         }
     }
     if replayed > 0 || init_promoted_ids.len > 0 {
-        store_checkpoint_all(data_dir + "", &st)
+        store_checkpoint_all(data_dir + "", $&st)
     }
 
+    if home_dir.len > 0 {
+        rels := load_active_relays(home_dir + "")
+        for i in 0:rels.len {
+            if rels[i].pow_bits >= min_pow_bits && is_valid_ristretto_pk_b64(&rels[i].pk_id_b64) {
+                if !str_in_list(&mc.relay_ring_pks, &rels[i].pk_id_b64) {
+                    mc.relay_ring_pks.push(rels[i].pk_id_b64 + "")
+                }
+            }
+        }
+        mc_load_peer_cache(home_dir + "", $&mc)
+    }
+    mc_ensure_ring_pool(&st, $&mc, &self_pk_b64, min_pow_bits)
+
     $wal_ops := 0
+    $dirty_mask := 0
+    $wal_f := os.closed_file()
+    $wal_open := false
+    wp := data_dir + "/ops.wal"
     while true {
-        cmd := <-cmd_ch
+        $batch := []SeedStoreCmd{}
+        first_cmd := <-cmd_ch
+        select { store_slots <- 1 {} else {} }
+        batch.push(first_cmd)
+        while batch.len < 64 {
+            $got_more := false
+            select {
+                nc := <-cmd_ch {
+                    select { store_slots <- 1 {} else {} }
+                    batch.push(nc)
+                    got_more = true
+                }
+                else {}
+            }
+            if !got_more { <- }
+        }
+
         now_ts := time.now_time().unix()
-        if store_op_is_mutating(cmd.op) {
-            rep := store_exec_mutation(cmd.op, cmd.k1 + "", cmd.k2 + "", cmd.val + "", cmd.limit, now_ts, $&st)
-            if rep.code >= 200 && rep.code < 300 {
-                store_wal_append(data_dir + "", cmd.op, &cmd.k1, &cmd.k2, &cmd.val, cmd.limit, now_ts)
-                wal_ops += 1
-                if wal_ops >= WAL_CHECKPOINT_EVERY {
-                    store_checkpoint_all(data_dir + "", &st)
-                    wal_ops = 0
-                }
-            }
-            cmd.reply_ch <- rep
-        } else if cmd.op == STORE_QUOTA_TAKE {
-            sk := cmd.k1 + "|" + cmd.k2
-            $idx := -1
-            for i in 0:quotas.len {
-                if quotas[i].scope_ki == sk {
-                    idx = i
-                    <-
-                }
-            }
-            if idx < 0 {
-                if quotas.len > 2048 {
-                    $q2 := []QuotaMemItem{}
-                    for qi in 1024:quotas.len {
-                        q2.push(QuotaMemItem{scope_ki: quotas[qi].scope_ki + "", count: quotas[qi].count})
+        $wal_lines := []string{}
+        $pending_chs := []chan SeedStoreReply{}
+        $pending_reps := []SeedStoreReply{}
+
+        for bi in 0:batch.len {
+            op := batch[bi].op
+            k1 := batch[bi].k1 + ""
+            k2 := batch[bi].k2 + ""
+            val := batch[bi].val + ""
+            lim := batch[bi].limit
+            rch := batch[bi].reply_ch
+            if store_op_is_mutating(op) {
+                rep := store_exec_mutation(op, k1 + "", k2 + "", val + "", lim, now_ts, $&st)
+                if rep.code >= 200 && rep.code < 300 {
+                    wal_lines.push(store_wal_format_line(op, &k1, &k2, &val, lim, now_ts))
+                    wal_ops += 1
+                    dirty_mask = dirty_mask | store_op_dirty_mask(op)
+                    if op == STORE_DHT_PUT && (k2 == "tomb" || k2 == "reach") {
+                        mc.ring_pool_dirty = true
                     }
-                    quotas = q2
                 }
-                quotas.push(QuotaMemItem{scope_ki: sk, count: 1})
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "1"}
-            } else if quotas[idx].count >= cmd.limit {
-                cmd.reply_ch <- SeedStoreReply{code: 429, body: strconv.itoa(quotas[idx].count)}
+                pending_chs.push(rch)
+                pending_reps.push(rep)
+            } else if op == STORE_CHECKPOINT {
+                if wal_open {
+                    wal_close_file($&wal_f)
+                    wal_f = os.closed_file()
+                    wal_open = false
+                }
+                store_checkpoint_dirty(data_dir + "", $&st, dirty_mask)
+                dirty_mask = 0
+                wal_ops = 0
+                pending_chs.push(rch)
+                pending_reps.push(SeedStoreReply{code: 200, body: "{\"ok\":true}"})
             } else {
-                quotas[idx].count += 1
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: strconv.itoa(quotas[idx].count)}
+                rep := store_exec_query(op, k1 + "", k2 + "", val + "", lim, now_ts, &home_dir, &self_pk_b64, min_pow_bits, &st, $&mc)
+                pending_chs.push(rch)
+                pending_reps.push(rep)
             }
-        } else if cmd.op == STORE_DHT_GET {
-            $found := ""
-            $fkind := ""
-            for i in 0:st.dht.len {
-                if st.dht[i].key == cmd.k1 && (st.dht[i].expires_at == 0 || now_ts <= st.dht[i].expires_at) {
-                    found = st.dht[i].record_json + ""
-                    fkind = st.dht[i].kind + ""
-                    <-
+        }
+
+        if wal_lines.len > 0 && dirty_mask != 0 {
+            if wal_ops >= WAL_CHECKPOINT_EVERY {
+                if wal_open {
+                    wal_close_file($&wal_f)
+                    wal_f = os.closed_file()
+                    wal_open = false
                 }
-            }
-            if found.len == 0 {
-                cmd.reply_ch <- SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}"}
-            } else {
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"kind\":" + json.quote(&fkind) + ",\"ok\":true,\"record\":" + found + "}"}
-            }
-        } else if cmd.op == STORE_DBOX_GET {
-            $items := []string{}
-            for i in 0:st.dbox.len {
-                expired := (st.dbox[i].created_at > 0 && now_ts - st.dbox[i].created_at > 604800)
-                if !st.dbox[i].acked && !expired && st.dbox[i].recipient == cmd.k1 {
-                    items.push("{\"envelope\":" + st.dbox[i].env_json + ",\"id\":" + json.quote(&st.dbox[i].id) + "}")
-                }
-            }
-            cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"items\":[" + strings.join(items, ",") + "],\"ok\":true}"}
-        } else if cmd.op == STORE_TOPIC_GET {
-            $ti := -1
-            for i in 0:st.topics.len {
-                if st.topics[i].topic == cmd.k1 { ti = i }
-            }
-            if ti < 0 {
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"items\":[],\"ok\":true,\"topic\":" + json.quote(&cmd.k1) + "}"}
-            } else {
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"items\":[" + join_ref(&st.topics[ti].posts, ",") + "],\"ok\":true,\"topic\":" + json.quote(&cmd.k1) + "}"}
-            }
-        } else if cmd.op == STORE_TOPICS_LIST {
-            $items := []string{}
-            for i in 0:st.topics.len {
-                $latest := "null"
-                if st.topics[i].posts.len > 0 {
-                    latest = st.topics[i].posts[st.topics[i].posts.len - 1] + ""
-                }
-                items.push("{\"count\":" + strconv.itoa(st.topics[i].posts.len) +
-                    ",\"latest\":" + latest +
-                    ",\"topic\":" + json.quote(&st.topics[i].topic) + "}")
-            }
-            cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"ok\":true,\"topics\":[" + strings.join(items, ",") + "]}"}
-        } else if cmd.op == STORE_ROOM_GET {
-            $ri := -1
-            for i in 0:st.rooms.len {
-                if st.rooms[i].room_id == cmd.k1 { ri = i }
-            }
-            if ri < 0 {
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"events\":[],\"ok\":true,\"room_id\":" + json.quote(&cmd.k1) + "}"}
-            } else {
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"admins\":" + format_str_array_json(&st.rooms[ri].admins) + ",\"commit_hash\":" + json.quote(&st.rooms[ri].commit_hash) + ",\"epoch\":" + strconv.itoa(st.rooms[ri].epoch) + ",\"events\":[" + join_ref(&st.rooms[ri].events, ",") + "],\"ok\":true,\"room_id\":" + json.quote(&cmd.k1) + "}"}
-            }
-        } else if cmd.op == STORE_PROFILE_GET {
-            $pi := -1
-            for i in 0:st.profiles.len {
-                if st.profiles[i].agent_id == cmd.k1 {
-                    pi = i
-                    <-
-                }
-            }
-            if pi < 0 {
-                cmd.reply_ch <- SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}"}
-            } else {
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"ok\":true,\"profile\":" + st.profiles[pi].profile_json + "}"}
-            }
-        } else if cmd.op == STORE_HANDLE_LOOKUP {
-            target_h := strings.to_lower(&cmd.k1)
-            $pi := -1
-            for i in 0:st.profiles.len {
-                if strings.to_lower(&st.profiles[i].handle) == target_h && target_h.len > 0 {
-                    pi = i
-                    <-
-                }
-            }
-            if pi < 0 {
-                cmd.reply_ch <- SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}"}
-            } else {
-                cmd.reply_ch <- SeedStoreReply{
-                    code: 200,
-                    body: "{\"agent_id\":" + json.quote(&st.profiles[pi].agent_id) +
-                        ",\"handle\":" + json.quote(&st.profiles[pi].handle) +
-                        ",\"homeserver\":" + json.quote(&st.profiles[pi].homeserver) +
-                        ",\"ok\":true" +
-                        ",\"profile\":" + st.profiles[pi].profile_json + "}"
-                }
-            }
-        } else if cmd.op == STORE_DIRECTORY_LIST {
-            fdoc := json.parse(&cmd.val)
-            $fq := ""
-            $fkind := ""
-            $fowner := ""
-            $ftag := ""
-            if fdoc.ok() && fdoc.is_dict(fdoc.root()) {
-                fq = strings.to_lower(&json_str_or(&fdoc, fdoc.get(fdoc.root(), "q"), ""))
-                fkind = strings.to_lower(&json_str_or(&fdoc, fdoc.get(fdoc.root(), "kind"), ""))
-                fowner = json_str_or(&fdoc, fdoc.get(fdoc.root(), "owner"), "")
-                ftag = strings.to_lower(&json_str_or(&fdoc, fdoc.get(fdoc.root(), "tag"), ""))
-            }
-            inc_prom := (cmd.limit != 0)
-            $items := []string{}
-            for i in 0:st.profiles.len {
-                pr := &st.profiles[i]
-                if !pr.discoverable { -> }
-                if !inc_prom && pr.promoted { -> }
-                if fkind.len > 0 && pr.actor_kind != fkind { -> }
-                if fowner.len > 0 && pr.owner_id != fowner { -> }
-                if ftag.len > 0 {
-                    $has_t := false
-                    for ti in 0:pr.tags.len {
-                        if strings.to_lower(&pr.tags[ti]) == ftag { has_t = true }
+                store_checkpoint_dirty(data_dir + "", $&st, dirty_mask)
+                dirty_mask = 0
+                wal_ops = 0
+            } else if data_dir.len > 0 {
+                wbuf := join_ref(&wal_lines, "")
+                if !wal_open {
+                    wal_f = wal_open_append(wp + "")
+                    if wal_is_open(&wal_f) {
+                        wal_open = true
+                        chmod_quiet(wp + "", 384)
                     }
-                    if !has_t { -> }
                 }
-                if fq.len > 0 {
-                    hay := strings.to_lower(&(pr.agent_id + " " + pr.display_name + " " + pr.handle + " " + pr.bio + " " + join_ref(&pr.tags, " ")))
-                    if !strings.contains(&hay, fq + "") { -> }
-                }
-                $tier := "public"
-                if pr.promoted { tier = "promoted" }
-                items.push("{\"actor_kind\":" + json.quote(&pr.actor_kind) +
-                    ",\"agent_id\":" + json.quote(&pr.agent_id) +
-                    ",\"bio\":" + json.quote(&pr.bio) +
-                    ",\"display_name\":" + json.quote(&pr.display_name) +
-                    ",\"handle\":" + json.quote(&pr.handle) +
-                    ",\"homeserver\":" + json.quote(&pr.homeserver) +
-                    ",\"owner_id\":" + json.quote(&pr.owner_id) +
-                    ",\"profile\":" + pr.profile_json +
-                    ",\"promo_label\":" + json.quote(&pr.promo_label) +
-                    ",\"promoted\":" + json_bool_lit(pr.promoted) +
-                    ",\"tags\":" + format_str_array_json(&pr.tags) +
-                    ",\"trust_tier\":" + json.quote(&tier) + "}")
-            }
-            cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"items\":[" + strings.join(items, ",") + "],\"ok\":true}"}
-        } else if cmd.op == STORE_DEVICE_LIST {
-            $items := []string{}
-            for i in 0:st.devices.len {
-                if st.devices[i].owner_id == cmd.k1 {
-                    $rj := "null"
-                    if st.devices[i].revoke_json.len > 0 { rj = st.devices[i].revoke_json + "" }
-                    items.push("{\"cert\":" + st.devices[i].cert_json +
-                        ",\"device_id\":" + json.quote(&st.devices[i].device_id) +
-                        ",\"revoke_doc\":" + rj +
-                        ",\"revoked\":" + json_bool_lit(st.devices[i].revoked) + "}")
-                }
-            }
-            cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"devices\":[" + strings.join(items, ",") + "],\"ok\":true}"}
-        } else if cmd.op == STORE_DEVICE_VERIFY {
-            $di := -1
-            for i in 0:st.devices.len {
-                if st.devices[i].device_id == cmd.k1 && !st.devices[i].revoked {
-                    di = i
-                    <-
-                }
-            }
-            if di < 0 {
-                cmd.reply_ch <- SeedStoreReply{code: 404, body: "{\"code\":\"ERR_DEVICE_REVOKED\",\"ok\":false}"}
-            } else {
-                cmd.reply_ch <- SeedStoreReply{
-                    code: 200,
-                    body: "{\"cert\":" + st.devices[di].cert_json +
-                        ",\"device_id\":" + json.quote(&st.devices[di].device_id) +
-                        ",\"ok\":true" +
-                        ",\"owner_id\":" + json.quote(&st.devices[di].owner_id) + "}"
-                }
-            }
-        } else if cmd.op == STORE_KT_HEAD {
-            cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"entries\":[" + join_ref(&st.kt_entries, ",") + "],\"kt_epoch\":" + strconv.itoa(st.kt_epoch) + ",\"kt_head_hash\":" + json.quote(&st.kt_head) + ",\"ok\":true}"}
-        } else if cmd.op == STORE_DELEGATION_GET {
-            $di := -1
-            for i in 0:st.delegations.len {
-                if st.delegations[i].agent_id == cmd.k1 {
-                    di = i
-                    <-
-                }
-            }
-            if di < 0 {
-                cmd.reply_ch <- SeedStoreReply{code: 404, body: "{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}"}
-            } else {
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"delegation\":" + st.delegations[di].del_json + ",\"ok\":true,\"public\":" + json_bool_lit(st.delegations[di].is_public) + "}"}
-            }
-        } else if cmd.op == STORE_DELEGATION_CHECK {
-            $di := -1
-            for i in 0:st.delegations.len {
-                if st.delegations[i].agent_id == cmd.k1 {
-                    di = i
-                    <-
-                }
-            }
-            if di < 0 {
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"ok\":true}"}
-            } else {
-                expired := (now_ts > st.delegations[di].expires_at)
-                needs_apr := !expired && (str_in_list(&st.delegations[di].approval_scopes, &cmd.k2) || str_in_list(&st.delegations[di].approval_scopes, &"all"))
-                if needs_apr {
-                    cmd.reply_ch <- SeedStoreReply{code: 403, body: "{\"code\":\"ERR_APPROVAL_REQUIRED\",\"error\":\"action requires owner approval via /v4/approvals/request\",\"ok\":false}"}
-                } else {
-                    sc_ok := (!expired) && (str_in_list(&st.delegations[di].scopes, &cmd.k2) || str_in_list(&st.delegations[di].scopes, &"all"))
-                    if sc_ok {
-                        cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"ok\":true}"}
-                    } else {
-                        cmd.reply_ch <- SeedStoreReply{code: 403, body: "{\"code\":\"ERR_SCOPE_DENIED\",\"error\":\"server enforced agent delegation scope denial\",\"ok\":false}"}
+                if wal_open {
+                    if !wal_write_and_sync(&wal_f, &wbuf) {
+                        wal_close_file($&wal_f)
+                        wal_f = os.closed_file()
+                        wal_open = false
+                        wal_f = wal_open_append(wp + "")
+                        if wal_is_open(&wal_f) {
+                            wal_open = true
+                            chmod_quiet(wp + "", 384)
+                            if !wal_write_and_sync(&wal_f, &wbuf) {
+                                wal_close_file($&wal_f)
+                                wal_f = os.closed_file()
+                                wal_open = false
+                            }
+                        }
                     }
                 }
             }
-        } else if cmd.op == STORE_APPROVAL_LIST {
-            $items := []string{}
-            for i in 0:st.approvals.len {
-                if st.approvals[i].owner_id == cmd.k1 {
-                    items.push(format_approval_item_json(&st.approvals[i]))
-                }
+        } else if wal_ops >= WAL_CHECKPOINT_EVERY && dirty_mask != 0 {
+            if wal_open {
+                wal_close_file($&wal_f)
+                wal_f = os.closed_file()
+                wal_open = false
             }
-            cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"items\":[" + strings.join(items, ",") + "],\"ok\":true}"}
-        } else if cmd.op == STORE_PROMO_CHECK {
-            $found_ok := false
-            $lbl_out := ""
-            for i in 0:st.promos.len {
-                if st.promos[i].agent_id == cmd.k1 && st.promos[i].promoted {
-                    found_ok = true
-                    lbl_out = st.promos[i].promo_label + ""
-                    <-
-                }
-            }
-            if found_ok {
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"ok\":true,\"promo_label\":" + json.quote(&lbl_out) + "}"}
-            } else {
-                cmd.reply_ch <- SeedStoreReply{code: 403, body: "{\"code\":\"ERR_PROMOTION_UNAUTHORIZED\",\"error\":\"agent lacks Homeserver promotion grant\",\"ok\":false}"}
-            }
-        } else if cmd.op == STORE_FED_CACHE_GET {
-            $matched := false
-            for i in 0:fed_cache.len {
-                if fed_cache[i].origin_url == cmd.k1 && (now_ts - fed_cache[i].cached_at <= 300) {
-                    if fed_cache[i].relay_id == cmd.k2 && fed_cache[i].pk_id == cmd.val {
-                        matched = true
-                    }
-                    <-
-                }
-            }
-            if matched {
-                cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"ok\":true}"}
-            } else {
-                cmd.reply_ch <- SeedStoreReply{code: 404, body: "{\"ok\":false}"}
-            }
-        } else if cmd.op == STORE_FED_CACHE_PUT {
-            $fi := -1
-            for i in 0:fed_cache.len {
-                if fed_cache[i].origin_url == cmd.k1 {
-                    fi = i
-                    <-
-                }
-            }
-            if fi >= 0 {
-                fed_cache[fi] = FedOriginCacheItem{origin_url: cmd.k1 + "", relay_id: cmd.k2 + "", pk_id: cmd.val + "", cached_at: now_ts}
-            } else {
-                if fed_cache.len >= 512 {
-                    $fc2 := []FedOriginCacheItem{}
-                    for fj in 256:fed_cache.len {
-                        fc2.push(FedOriginCacheItem{
-                            origin_url: fed_cache[fj].origin_url + "",
-                            relay_id: fed_cache[fj].relay_id + "",
-                            pk_id: fed_cache[fj].pk_id + "",
-                            cached_at: fed_cache[fj].cached_at
-                        })
-                    }
-                    fed_cache = fc2
-                }
-                fed_cache.push(FedOriginCacheItem{origin_url: cmd.k1 + "", relay_id: cmd.k2 + "", pk_id: cmd.val + "", cached_at: now_ts})
-            }
-            cmd.reply_ch <- SeedStoreReply{code: 200, body: "{\"ok\":true}"}
+            store_checkpoint_dirty(data_dir + "", $&st, dirty_mask)
+            dirty_mask = 0
+            wal_ops = 0
+        }
+
+        for pi in 0:pending_chs.len {
+            pending_chs[pi] <- pending_reps[pi]
         }
     }
 }

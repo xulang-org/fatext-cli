@@ -1,9 +1,11 @@
 @main
 
+#context
 #crypto/tls
 #encoding/json
 #flag
 #net/http
+#net/poller
 #os
 #os/signal
 #strconv
@@ -35,6 +37,69 @@ fn tls_netpoll_keeper(stop_ch chan int, interval_ns int) {
 fn tls_netpoll_kick() {
 }
 
+fn server_shutdown_quiet(srv_in http.Server) {
+    $srv_c := srv_in
+    $dl := context.with_timeout(5000000000)
+    _ := srv_c.shutdown_context(&dl.ctx) >>> (err) {
+        _ := err
+        dl.cancel()
+        <<
+    }
+    dl.cancel()
+}
+
+fn seed_shutdown_watcher(
+    sig_ch chan int,
+    srv_in http.Server,
+    store_ch chan SeedStoreCmd,
+    store_slots chan int,
+    shutdown_req chan int,
+    shutdown_done chan int
+) {
+    sig := <-sig_ch
+    if sig <= 0 { << }
+    select {
+        shutdown_req <- 1 {}
+        else {}
+    }
+    server_shutdown_quiet(srv_in)
+    rch := chan SeedStoreReply{cap: 1}
+    $got := false
+    for _wi in 0:50 {
+        select {
+            tok := <-store_slots {
+                _ := tok
+                got = true
+            }
+            else {}
+        }
+        if got { <- }
+        time.sleep(10000000)
+    }
+    if got {
+        store_ch <- SeedStoreCmd{op: STORE_CHECKPOINT, k1: "", k2: "", val: "", limit: 0, reply_ch: rch}
+        _ := <-rch
+    }
+    select {
+        shutdown_done <- 1 {}
+        else {}
+    }
+}
+
+fn notify_signal_quiet(ch chan int, sig int) {
+    _ := signal.notify(ch, sig) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn stop_signal_quiet(ch chan int) {
+    _ := signal.stop(ch) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
 pub fn cmd_daemon(opts &CliOpts, args []string) int {
     $fs := flag.new_set("daemon")
     fs.define_bool("seed", false, "Run as public/private Seed + Drop-Box + WebSocket Relay node")
@@ -56,6 +121,10 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
     fs.define_string("promoted-ids", "", "Comma-separated operator-approved promoted agent_ids")
     fs.define_string("tier", "seed", "Seed capability tier (seed|community)")
     fs.define_string("region", "local", "Geographic region tag")
+    fs.define_int("workers", 0, "HTTP event-loop worker count (0 = auto)")
+    fs.define_int("max-conns", 0, "Maximum concurrent HTTP connections (0 = auto)")
+    fs.define_int("max-handlers", 1024, "Maximum concurrent HTTP request handlers")
+    fs.define_int("ws-max-slots", 1024, "Maximum concurrent WebSocket relay slots")
     fs.define_bool("once", false, "Run one peer DHT publish + inbox poll cycle and exit")
     fs.define_int("interval", 15, "Peer polling interval in seconds")
     rc := parse_flags(opts, $&fs, args, false, "usage: fatext daemon [--seed|--homeserver --listen 127.0.0.1:19440 --tls-cert cert.pem --tls-key key.pem] [--once]")
@@ -77,6 +146,10 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
     promo_ids_fl := fs.get_string("promoted-ids")
     tier_fl := fs.get_string("tier")
     region_fl := fs.get_string("region")
+    workers_fl := fs.get_int("workers")
+    max_conns_fl := fs.get_int("max-conns")
+    max_handlers_fl := fs.get_int("max-handlers")
+    ws_max_slots_fl := fs.get_int("ws-max-slots")
     once_fl := fs.get_bool("once")
     interval_fl := fs.get_int("interval")
     if rc == FLAG_HELP { << EXIT_OK }
@@ -151,10 +224,26 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
                 }
             }
         }
-        store_ch := chan SeedStoreCmd{cap: 256}
-        ws_hub_ch := chan WsHubCmd{cap: 256}
-        xu seed_store_loop(store_ch, home + "/homeserver_data", init_promos)
-        xu seed_ws_hub_loop(ws_hub_ch)
+        $ws_max := ws_max_slots_fl
+        if ws_max < 16 { ws_max = 1024 }
+        if ws_max > 4096 { ws_max = 4096 }
+
+        store_ch := chan SeedStoreCmd{cap: 2048}
+        store_slots := chan int{cap: 2048}
+        for _si in 0:2048 {
+            store_slots <- 1
+        }
+        ws_hub_ch := chan WsHubCmd{cap: 2048}
+        ws_slots := chan int{cap: 2048}
+        for _wi in 0:2048 {
+            ws_slots <- 1
+        }
+        out_sem := chan int{cap: 64}
+        for _oi in 0:64 {
+            out_sem <- 1
+        }
+        xu seed_store_loop(store_ch, store_slots, home + "/homeserver_data", home + "", mlog.pk_id_b64 + "", mpow, init_promos)
+        xu seed_ws_hub_loop(ws_hub_ch, ws_slots, ws_max)
 
         rhead := load_local_registry_head(home + "")
         st := SeedState{
@@ -180,16 +269,56 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
             promotion_policy: promo_pol_fl + "",
             payment_url: pay_url_fl + "",
             store_ch: store_ch,
-            ws_hub_ch: ws_hub_ch
+            store_slots: store_slots,
+            ws_hub_ch: ws_hub_ch,
+            ws_slots: ws_slots,
+            out_sem: out_sem,
+            ws_max_slots: ws_max
         }
+
+        $sopts := http.server_options()
+        sopts.read_timeout_ns = 10000000000
+        sopts.write_timeout_ns = 15000000000
+        sopts.max_header_bytes = 65536
+        sopts.max_body_bytes = 524288
+        sopts.max_buffer_bytes = 67108864
+        $max_c := max_conns_fl
+        if max_c <= 0 {
+            if poller.event_set_supported() { max_c = 4096 } else { max_c = 256 }
+        }
+        if max_c < 64 { max_c = 64 }
+        if !poller.event_set_supported() && max_c > 256 { max_c = 256 }
+        if max_c > 65536 { max_c = 65536 }
+        sopts.max_connections = max_c
+        $max_h := max_handlers_fl
+        if max_h < 64 { max_h = 64 }
+        if max_h > 4096 { max_h = 4096 }
+        sopts.max_active_handlers = max_h
+        $eff_w := workers_fl
+        if eff_w <= 0 {
+            eff_w = os.num_cpu()
+            if eff_w > 4 { eff_w = 4 }
+        }
+        if eff_w < 1 { eff_w = 1 }
+        if eff_w > 16 { eff_w = 16 }
+        if use_tls || !poller.event_set_supported() { eff_w = 1 }
+        sopts.workers = eff_w
 
         $srv := http.new_server()
         srv.listen(addr + "") >>> (err) {
             << emit_err(opts, "ERR_LISTEN", 0, err.msg(), 0, EXIT_NETWORK)
         }
+        sig_ch := chan int{cap: 4}
+        shutdown_req := chan int{cap: 1}
+        shutdown_done := chan int{cap: 1}
+        notify_signal_quiet(sig_ch, signal.SIGINT)
+        notify_signal_quiet(sig_ch, signal.SIGTERM)
+        xu seed_shutdown_watcher(sig_ch, srv.clone(), store_ch, store_slots, shutdown_req, shutdown_done)
+
         if !opts.quiet {
-            eprintln("{\"listen\":" + json.quote(&addr) + ",\"mode\":\"seed\",\"ok\":true,\"pk_id\":" + json.quote(&mlog.pk_id_b64) + ",\"relay_id\":" + json.quote(&cfg.agent_id) + ",\"tls\":" + json_bool_lit(use_tls) + ",\"v\":4}")
+            eprintln("{\"listen\":" + json.quote(&addr) + ",\"max_connections\":" + strconv.itoa(sopts.max_connections) + ",\"max_handlers\":" + strconv.itoa(sopts.max_active_handlers) + ",\"mode\":\"seed\",\"ok\":true,\"pk_id\":" + json.quote(&mlog.pk_id_b64) + ",\"relay_id\":" + json.quote(&cfg.agent_id) + ",\"tls\":" + json_bool_lit(use_tls) + ",\"v\":4,\"workers\":" + strconv.itoa(sopts.workers) + "}")
         }
+        $srv_err := ""
         if use_tls {
             $tcfg := tls.new_config("")
             tcfg.cert_pem = cert_pem + ""
@@ -200,15 +329,27 @@ pub fn cmd_daemon(opts &CliOpts, args []string) int {
             xu tls_netpoll_keeper(tls_keep_stop, 300000000)
             time.sleep(5000000)
             xu tls_netpoll_kick()
-            tls_err := http.serve_tls_with_state_result(&srv, &tcfg, clone_seed_state(&st), clone_seed_state, handle_seed_http, http.server_options())
+            srv_err = http.serve_tls_with_state_result(&srv, &tcfg, clone_seed_state(&st), clone_seed_state, handle_seed_http, sopts)
             close(tls_keep_stop)
-            if tls_err.len > 0 {
-                << emit_err(opts, "ERR_SERVER", 0, tls_err, 0, EXIT_NETWORK)
-            }
         } else {
-            _ := http.serve_with_state_result(&srv, clone_seed_state(&st), clone_seed_state, handle_seed_http, http.server_options()) >>> (err) {
-                << emit_err(opts, "ERR_SERVER", 0, err.msg(), 0, EXIT_NETWORK)
-            }
+            srv_err = http.serve_with_state_result(&srv, clone_seed_state(&st), clone_seed_state, handle_seed_http, sopts)
+        }
+        stop_signal_quiet(sig_ch)
+        $was_shutdown := false
+        select {
+            _ := <-shutdown_req { was_shutdown = true }
+            else {}
+        }
+        if was_shutdown {
+            _ := <-shutdown_done
+            << EXIT_OK
+        }
+        select {
+            sig_ch <- 0 {}
+            else {}
+        }
+        if srv_err.len > 0 {
+            << emit_err(opts, "ERR_SERVER", 0, srv_err, 0, EXIT_NETWORK)
         }
         << EXIT_OK
     }

@@ -1,0 +1,190 @@
+@main
+
+#crypto/rand
+#encoding/base64
+#encoding/hex
+#encoding/json
+#flag
+#os
+#strconv
+#strings
+#time
+
+const TOTP_B32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+fn bytes_to_rfc4648_b32(raw &string) string {
+    $acc := 0
+    $bits := 0
+    $out := ""
+    for i in 0:raw.len {
+        acc = (acc << 8) | (raw[i] & 255)
+        bits = bits + 8
+        while bits >= 5 {
+            bits = bits - 5
+            idx := (acc >> bits) & 31
+            out.push_str(TOTP_B32_ALPHABET[idx:(idx + 1)])
+        }
+    }
+    if bits > 0 {
+        idx := (acc << (5 - bits)) & 31
+        out.push_str(TOTP_B32_ALPHABET[idx:(idx + 1)])
+    }
+    << out
+}
+
+fn pair_decode_hex_or_empty(s string) string {
+    << hex.decode_string(s) >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+pub fn cmd_pair(opts &CliOpts, args []string) int {
+    if args.len == 0 {
+        << emit_err(opts, "ERR_USAGE", 0, "usage: fatext pair <init|join|accept>", 0, EXIT_USAGE)
+    }
+    sub := args[0] + ""
+    rest := slice_args(&args, 1)
+    home := resolve_home_dir(opts)
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self identity invalid or revoked", 0, EXIT_AUTH)
+    }
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+
+    if sub == "init" {
+        sec := rand.read(20) >>> (err) { << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR) }
+        b32_sec := bytes_to_rfc4648_b32(&sec)
+        _ := os.write(home + "/pair_totp.sec", b32_sec + "\n") >>> (err) {
+            << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+        }
+        chmod_quiet(home + "/pair_totp.sec", 384)
+        code := totp_now(b32_sec + "") >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        empty_udps := []string{}
+        _ := dht_publish_self_reach(opts, home + "", &cfg, &mlog, &dk.sk_id_bytes, &empty_udps)
+        sec_p := home + "/pair_totp.sec"
+        println("{\"agent_id\":" + json.quote(&cfg.agent_id) + ",\"code\":" + json.quote(&code) + ",\"ok\":true,\"secret_path\":" + json.quote(&sec_p) + ",\"secret_redacted\":true}")
+        << EXIT_OK
+    }
+
+    if sub == "join" {
+        $fs := flag.new_set("pair join")
+        fs.define_string("code", "", "6-digit TOTP pairing code")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext pair join <peer_id> --code <6digits>")
+        code_fl := fs.get_string("code")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK { << EXIT_USAGE }
+        if fs.narg() < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "missing <peer_id>", 0, EXIT_USAGE)
+        }
+        raw_pid := fs.arg(0)
+        $pid := raw_pid + ""
+        $handle_hs := ""
+        if is_human_handle_ref(&raw_pid) {
+            rh := resolve_and_verify_handle(raw_pid + "", opts.timeout_sec, home + "")
+            if !rh.ok {
+                << emit_err(opts, rh.err_code + "", 403, rh.err_msg + "", 0, EXIT_CRYPTO)
+            }
+            pid = rh.agent_id + ""
+            handle_hs = rh.homeserver + ""
+        }
+        $rd := dht_resolve_peer(opts, home + "", &cfg, pid + "")
+        if !rd.ok && handle_hs.len > 0 {
+            s_tmp := resolve_seed_urls(opts, &cfg, home + "")
+            rd = fed_resolve_peer_remote(&s_tmp, handle_hs + "", opts.timeout_sec, home + "", pid + "")
+        }
+        if !rd.ok {
+            << emit_err(opts, "ERR_NOT_FOUND", 404, "cannot resolve peer ReachDescriptor: " + pid, 0, EXIT_NOT_FOUND)
+        }
+        csec := rand.read(32) >>> (err) { << emit_err(opts, "ERR_RNG", 0, err.msg(), 0, EXIT_ERROR) }
+        csec_hex := hex.encode_to_string(csec + "")
+        req_plain := "{\"agent_id\":" + json.quote(&cfg.agent_id) +
+            ",\"code\":" + json.quote(&code_fl) +
+            ",\"contact_secret\":" + json.quote(&csec_hex) +
+            ",\"microlog\":" + format_events_json_array(&mlog.events) +
+            ",\"type\":\"pair_req\",\"v\":4}"
+        env := seal_kem_envelope(rd.ek_kem_b64 + "", rd.kv, "dropbox:" + pid, &req_plain) >>> (err) {
+            << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+        }
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        $dsts := clone_str_list(&seeds)
+        for i in 0:rd.home_relays.len {
+            if !str_in_list(&dsts, &rd.home_relays[i]) { dsts.push(rd.home_relays[i] + "") }
+        }
+        mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+        xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+        $sent := 0
+        for i in 0:dsts.len {
+            r := http_call_v4(dsts[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + pid, &env, xhdr + "")
+            if r.ok { sent += 1 }
+        }
+        if sent > 0 {
+            save_contact_secret(home + "", pid + "", &csec)
+        }
+        println("{\"contact_secret_established\":" + json_bool_lit(sent > 0) + ",\"delivered_seeds\":" + strconv.itoa(sent) + ",\"ok\":true,\"peer_id\":" + json.quote(&pid) + "}")
+        << EXIT_OK
+    }
+
+    if sub == "accept" {
+        sec_raw := os.read(home + "/pair_totp.sec") >>> (err) {
+            << emit_err(opts, "ERR_NOT_FOUND", 0, "no active pairing session; run 'fatext pair init' first", 0, EXIT_NOT_FOUND)
+        }
+        b32_sec := strings.trim_space(&sec_raw)
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        empty := ""
+        $paired_peer := ""
+        $has_csec := false
+        for i in 0:seeds.len {
+            r := http_call_v4(seeds[i] + "", opts.timeout_sec, cfg.agent_id + "", dk.sk_id_b64 + "", "GET", "/v4/dropbox/" + cfg.agent_id, &empty, "")
+            if !r.ok { -> }
+            doc := json.parse(&r.body)
+            if !doc.ok() || !doc.has(doc.root(), "items") { -> }
+            arr := doc.get(doc.root(), "items")
+            for k in 0:doc.count(arr) {
+                it := doc.at(arr, k)
+                env_s := json_stringify_node(&doc, doc.get(it, "envelope"))
+                pt := open_kem_envelope(&dk.dk_kem, 0, "dropbox:" + cfg.agent_id, &env_s) >>> (err) { -> }
+                pd := json.parse(&pt)
+                if pd.ok() && json_str_or(&pd, pd.get(pd.root(), "type"), "") == "pair_req" {
+                    code_s := json_str_or(&pd, pd.get(pd.root(), "code"), "")
+                    valid_code := totp_verify(b32_sec + "", code_s + "", time.now_time().unix(), 1) >>> (err) { -> }
+                    if !valid_code {
+                        << emit_err(opts, "ERR_PAIR_TOTP", 403, "invalid 6-digit TOTP pairing code", 0, EXIT_AUTH)
+                    }
+                    evs := parse_events_json_array(&pt)
+                    mst := merge_peer_microlog(home + "", &evs, effective_min_pow_bits())
+                    if mst.ok && !mst.revoked {
+                        paired_peer = mst.agent_id + ""
+                        csec_hex := json_str_or(&pd, pd.get(pd.root(), "contact_secret"), "")
+                        if csec_hex.len == 64 {
+                            csec := pair_decode_hex_or_empty(csec_hex)
+                            if csec.len == 32 {
+                                save_contact_secret(home + "", paired_peer + "", &csec)
+                                has_csec = true
+                            }
+                        }
+                        <-
+                    }
+                }
+            }
+            if paired_peer.len > 0 { <- }
+        }
+        if paired_peer.len == 0 {
+            << emit_err(opts, "ERR_NOT_FOUND", 404, "no valid incoming pair_req found in Drop-Box", 0, EXIT_NOT_FOUND)
+        }
+        println("{\"contact_secret_established\":" + json_bool_lit(has_csec) + ",\"ok\":true,\"paired_peer\":" + json.quote(&paired_peer) + "}")
+        << EXIT_OK
+    }
+
+    << emit_err(opts, "ERR_USAGE", 0, "unknown pair subcommand: " + sub, 0, EXIT_USAGE)
+}

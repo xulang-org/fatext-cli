@@ -1,0 +1,429 @@
+@main
+
+#encoding/base64
+#encoding/json
+#net/url
+#os
+#strconv
+#strings
+
+fn mcp_topic_is_safe(topic &string) bool {
+    if topic.len == 0 || topic.len > 64 { << false }
+    if strings.contains(topic, "..") { << false }
+    for i in 0:topic.len {
+        b := topic[i] & 255
+        ok := (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if !ok { << false }
+    }
+    << true
+}
+
+fn mcp_verify_post_item(home string, topic string, item_s &string) bool {
+    doc := json.parse(item_s)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << false }
+    rt := doc.root()
+    if json_str_or(&doc, doc.get(rt, "type"), "") != "post" { << true }
+    txt := json_str_or(&doc, doc.get(rt, "text"), "")
+    ts := json_int_or(&doc, doc.get(rt, "ts"), 0)
+    mid := json_str_or(&doc, doc.get(rt, "msg_id"), "")
+    core_jcs := "{\"text\":" + json.quote(&txt) + ",\"topic\":" + json.quote(&topic) + ",\"ts\":" + strconv.itoa(ts) + ",\"v\":4}"
+    if derive_topic_msg_id(&core_jcs) != mid { << false }
+    smsg := "fatext-v4-topic-item\n" + mid + "\n" + core_jcs
+    auth_m := json_str_or(&doc, doc.get(rt, "auth"), "")
+    sig_s := json_str_or(&doc, doc.get(rt, "sig"), "")
+    if auth_m == "ring_lsag" {
+        rb64 := json_str_list(&doc, doc.get(rt, "ring"))
+        sc := json_str_or(&doc, doc.get(rt, "scope"), "")
+        << ring_verify_lsag_b64(&rb64, sc, &smsg, sig_s).len > 0
+    }
+    aid := json_str_or(&doc, doc.get(rt, "author_id"), "")
+    apk_s := json_str_or(&doc, doc.get(rt, "author_pk"), "")
+    evs := parse_events_json_array(item_s)
+    mst := verify_microlog_chain(&evs, effective_min_pow_bits())
+    if !mst.ok || mst.revoked || mst.agent_id != aid || mst.pk_id_b64 != apk_s { << false }
+    _ := home
+    apk := base64.decode_string(apk_s) >>> (err) { << false }
+    sg := base64.decode_string(sig_s) >>> (err) { << false }
+    << schnorr_verify_bytes(&apk, &smsg, &sg)
+}
+
+fn mcp_reply_ok(id_json string, result_json string) {
+    println("{\"id\":" + id_json + ",\"jsonrpc\":\"2.0\",\"result\":" + result_json + "}")
+}
+
+fn mcp_reply_err(id_json string, code int, msg string) {
+    println("{\"error\":{\"code\":" + strconv.itoa(code) + ",\"message\":" + json.quote(&msg) + "},\"id\":" + id_json + ",\"jsonrpc\":\"2.0\"}")
+}
+
+fn mcp_tool_text_res(payload_json string, is_err bool) string {
+    << "{\"content\":[{\"text\":" + json.quote(&payload_json) + ",\"type\":\"text\"}],\"isError\":" + json_bool_lit(is_err) + "}"
+}
+
+fn mcp_handle_tool_call(opts &CliOpts, default_sid string, name string, args_doc &json.Doc, args_node int) string {
+    home := resolve_home_dir(opts)
+    if name == "fatext_whoami" {
+        cfg := load_config(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
+        }
+        mlog := load_self_microlog(home + "")
+        res := "{\"account\":" + json.quote(&opts.account) +
+            ",\"agent_id\":" + json.quote(&cfg.agent_id) +
+            ",\"device_id\":" + json.quote(&cfg.device_id) +
+            ",\"ek_kem\":" + json.quote(&mlog.ek_kem_b64) +
+            ",\"handle\":" + json.quote(&cfg.handle) +
+            ",\"home\":" + json.quote(&home) +
+            ",\"kv\":" + strconv.itoa(mlog.kv) +
+            ",\"ok\":true,\"pk_id\":" + json.quote(&mlog.pk_id_b64) +
+            ",\"session_id\":" + json.quote(&default_sid) +
+            ",\"v\":4}"
+        << mcp_tool_text_res(res, false)
+    }
+
+    if name == "fatext_relay_list" {
+        rels := load_active_relays(home + "")
+        $items := []string{}
+        for i in 0:rels.len {
+            items.push("{\"http_url\":" + json.quote(&rels[i].http_url) + ",\"region\":" + json.quote(&rels[i].region) + ",\"relay_id\":" + json.quote(&rels[i].relay_id) + ",\"tier\":" + json.quote(&rels[i].tier) + "}")
+        }
+        << mcp_tool_text_res("{\"ok\":true,\"relays\":[" + strings.join(items, ",") + "]}", false)
+    }
+
+    if name == "fatext_seed_status" {
+        url_s := json_str_or(args_doc, args_doc.get(args_node, "seed_url"), "")
+        if url_s.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"missing seed_url\",\"ok\":false}", true)
+        }
+        lr := verify_live_relay_handshake(url_s + "", "", "", opts.timeout_sec)
+        if !lr.ok {
+            << mcp_tool_text_res("{\"code\":" + json.quote(&lr.err_code) + ",\"error\":" + json.quote(&lr.err_msg) + ",\"ok\":false}", true)
+        }
+        << mcp_tool_text_res("{\"ok\":true,\"pk_id\":" + json.quote(&lr.pk_id_b64) + ",\"region\":" + json.quote(&lr.region) + ",\"relay_id\":" + json.quote(&lr.relay_id) + ",\"tier\":" + json.quote(&lr.tier) + "}", false)
+    }
+
+    if name == "fatext_dht_resolve" {
+        pid := json_str_or(args_doc, args_doc.get(args_node, "agent_id"), "")
+        cfg := load_config(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
+        }
+        rd := dht_resolve_peer(opts, home + "", &cfg, pid + "")
+        if !rd.ok {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}", true)
+        }
+        << mcp_tool_text_res(rd.raw_json, false)
+    }
+
+    if name == "fatext_ring_sign" {
+        msg := json_str_or(args_doc, args_doc.get(args_node, "message"), "")
+        scope := json_str_or(args_doc, args_doc.get(args_node, "scope"), "")
+        chk := hitl_check_and_consume(home + "", "mcp:ring_sign", scope + "", &msg)
+        if !chk.approved {
+            << mcp_tool_text_res("{\"action\":\"mcp:ring_sign\",\"code\":\"ERR_HITL_APPROVAL_REQUIRED\",\"decision\":\"deny\",\"ok\":false,\"payload_hash\":" + json.quote(&chk.payload_hash) + ",\"payload_len\":" + strconv.itoa(chk.payload_len) + ",\"plaintext_omitted\":true,\"req_id\":" + json.quote(&chk.req_id) + "}", true)
+        }
+        mlog := load_self_microlog(home + "")
+        ms := load_master_seed(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_AUTH\",\"ok\":false}", true)
+        }
+        dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_CRYPTO\",\"ok\":false}", true)
+        }
+        $pks := json_str_list(args_doc, args_doc.get(args_node, "ring_pks"))
+        if pks.len == 0 {
+            pks = sample_decoy_ring_b64(home + "", mlog.pk_id_b64 + "", 8, effective_min_pow_bits())
+        } else {
+            pks.push(mlog.pk_id_b64 + "")
+            pks = sort_unique_pks_b64(&pks)
+        }
+        if scope.len > 0 {
+            ls := ring_sign_lsag_b64(dk.sk_id_b64 + "", &pks, scope + "", &msg) >>> (err) {
+                << mcp_tool_text_res("{\"code\":\"ERR_RING\",\"ok\":false}", true)
+            }
+            << mcp_tool_text_res("{\"alg\":\"bLSAG-ristretto255\",\"key_image\":" + json.quote(&ls.key_image_b64) + ",\"ok\":true,\"ring_pks\":" + format_str_array_json(&pks) + ",\"sig\":" + json.quote(&ls.sig_b64) + "}", false)
+        }
+        sg := ring_sign_sag_b64(dk.sk_id_b64 + "", &pks, &msg) >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_RING\",\"ok\":false}", true)
+        }
+        << mcp_tool_text_res("{\"alg\":\"SAG-ristretto255\",\"ok\":true,\"ring_pks\":" + format_str_array_json(&pks) + ",\"sig\":" + json.quote(&sg) + "}", false)
+    }
+
+    if name == "fatext_ring_verify" {
+        msg := json_str_or(args_doc, args_doc.get(args_node, "message"), "")
+        scope := json_str_or(args_doc, args_doc.get(args_node, "scope"), "")
+        sig_b64 := json_str_or(args_doc, args_doc.get(args_node, "sig"), "")
+        pks := sort_unique_pks_b64(&json_str_list(args_doc, args_doc.get(args_node, "ring_pks")))
+        if scope.len > 0 {
+            ki := ring_verify_lsag_b64(&pks, scope + "", &msg, sig_b64 + "")
+            << mcp_tool_text_res("{\"key_image\":" + json.quote(&ki) + ",\"ok\":" + json_bool_lit(ki.len > 0) + "}", false)
+        }
+        vok := ring_verify_sag_b64(&pks, &msg, sig_b64 + "")
+        << mcp_tool_text_res("{\"ok\":" + json_bool_lit(vok) + "}", false)
+    }
+
+    if name == "fatext_handle_resolve" {
+        href := json_str_or(args_doc, args_doc.get(args_node, "handle"), "")
+        if href.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"missing handle\",\"ok\":false}", true)
+        }
+        rh := resolve_and_verify_handle(href + "", opts.timeout_sec, home + "")
+        if !rh.ok {
+            << mcp_tool_text_res("{\"code\":" + json.quote(&rh.err_code) + ",\"error\":" + json.quote(&rh.err_msg) + ",\"ok\":false}", true)
+        }
+        res_j := "{\"agent_id\":" + json.quote(&rh.agent_id) +
+            ",\"domain\":" + json.quote(&rh.domain) +
+            ",\"ek_kem_b64\":" + json.quote(&rh.ek_kem_b64) +
+            ",\"handle\":" + json.quote(&rh.handle) +
+            ",\"homeserver\":" + json.quote(&rh.homeserver) +
+            ",\"ok\":true,\"pk_id_b64\":" + json.quote(&rh.pk_id_b64) +
+            ",\"verified_bidirectional\":" + json_bool_lit(rh.verified_bidirectional) + "}"
+        << mcp_tool_text_res(res_j, false)
+    }
+    if name == "fatext_profile_get" {
+        raw_id := json_str_or(args_doc, args_doc.get(args_node, "agent_id"), "")
+        $tid := raw_id + ""
+        $hs := strings.trim_right(&json_str_or(args_doc, args_doc.get(args_node, "homeserver"), ""), "/")
+        if is_human_handle_ref(&raw_id) {
+            rh := resolve_and_verify_handle(raw_id + "", opts.timeout_sec, home + "")
+            if !rh.ok {
+                << mcp_tool_text_res("{\"code\":" + json.quote(&rh.err_code) + ",\"error\":" + json.quote(&rh.err_msg) + ",\"ok\":false}", true)
+            }
+            tid = rh.agent_id + ""
+            if hs.len == 0 { hs = rh.homeserver + "" }
+        }
+        if !is_valid_self_agent_id(&tid) {
+            << mcp_tool_text_res("{\"code\":\"ERR_INVALID_ID\",\"ok\":false}", true)
+        }
+        cfg := load_config(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
+        }
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        $t_url := hs + ""
+        if t_url.len == 0 && seeds.len > 0 { t_url = seeds[0] + "" }
+        if t_url.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_NETWORK\",\"ok\":false}", true)
+        }
+        empty := ""
+        r := http_call_anon(t_url, opts.timeout_sec, "GET", "/v4/profiles/" + url.query_escape(&tid), &empty, "")
+        if !r.ok {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}", true)
+        }
+        pdoc := json.parse(&r.body)
+        if !pdoc.ok() || !pdoc.has(pdoc.root(), "profile") {
+            << mcp_tool_text_res("{\"code\":\"ERR_BAD_JSON\",\"ok\":false}", true)
+        }
+        ps := json_stringify_node(&pdoc, pdoc.get(pdoc.root(), "profile"))
+        vp := verify_signed_profile_json(&ps, effective_min_pow_bits())
+        if !vp.ok || vp.agent_id != tid {
+            << mcp_tool_text_res("{\"code\":" + json.quote(&vp.err_code) + ",\"error\":\"remote profile signature invalid\",\"ok\":false}", true)
+        }
+        << mcp_tool_text_res("{\"ok\":true,\"profile\":" + ps + ",\"untrusted_content\":true,\"verified\":true}", false)
+    }
+
+    if name == "fatext_directory_search" {
+        q_s := json_str_or(args_doc, args_doc.get(args_node, "q"), "")
+        k_s := json_str_or(args_doc, args_doc.get(args_node, "kind"), "")
+        cfg := load_config(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
+        }
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        if seeds.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_NETWORK\",\"ok\":false}", true)
+        }
+        empty := ""
+        $qp := "/v4/directory?include_promoted=true"
+        if q_s.len > 0 { qp = qp + "&q=" + url.query_escape(&q_s) }
+        if k_s.len > 0 { qp = qp + "&kind=" + url.query_escape(&k_s) }
+        r := http_call_anon(seeds[0] + "", opts.timeout_sec, "GET", qp, &empty, "")
+        if !r.ok {
+            << mcp_tool_text_res("{\"code\":\"ERR_NETWORK\",\"ok\":false}", true)
+        }
+        ddoc := json.parse(&r.body)
+        if !ddoc.ok() || !ddoc.has(ddoc.root(), "items") {
+            << mcp_tool_text_res("{\"code\":\"ERR_BAD_JSON\",\"ok\":false}", true)
+        }
+        arr := ddoc.get(ddoc.root(), "items")
+        $verified_items := []string{}
+        for i in 0:ddoc.count(arr) {
+            it := ddoc.at(arr, i)
+            if ddoc.has(it, "profile") {
+                ps := json_stringify_node(&ddoc, ddoc.get(it, "profile"))
+                vp := verify_signed_profile_json(&ps, effective_min_pow_bits())
+                if vp.ok {
+                    verified_items.push("{\"actor_kind\":" + json.quote(&vp.actor_kind) +
+                        ",\"agent_id\":" + json.quote(&vp.agent_id) +
+                        ",\"display_name\":" + json.quote(&vp.display_name) +
+                        ",\"owner_id\":" + json.quote(&vp.owner_id) +
+                        ",\"promoted\":" + json_bool_lit(vp.promoted) +
+                        ",\"untrusted_content\":true,\"verified\":true}")
+                }
+            }
+        }
+        << mcp_tool_text_res("{\"items\":[" + strings.join(verified_items, ",") + "],\"ok\":true,\"verified\":true}", false)
+    }
+
+    if name == "fatext_inbox_read" {
+        arg_sid := strings.trim_space(&json_str_or(args_doc, args_doc.get(args_node, "session_id"), ""))
+        if arg_sid.len > 0 && !is_safe_account_or_session_name(&arg_sid) {
+            << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"invalid session_id\",\"ok\":false}", true)
+        }
+        $eff_sid := default_sid + ""
+        if arg_sid.len > 0 { eff_sid = arg_sid + "" }
+        if eff_sid.len == 0 { eff_sid = "default" }
+        def_ack := (arg_sid.len > 0 || default_sid != "default")
+        ack_fl := json_bool_or(args_doc, args_doc.get(args_node, "ack"), def_ack)
+        has_since := args_doc.has(args_node, "since_seq")
+        since_v := json_int_or(args_doc, args_doc.get(args_node, "since_seq"), 0)
+        unclaim_fl := json_bool_or(args_doc, args_doc.get(args_node, "unclaimed_only"), false)
+        sync_fl := json_bool_or(args_doc, args_doc.get(args_node, "sync"), true)
+        lim_v := json_int_or(args_doc, args_doc.get(args_node, "limit"), 0)
+        res := pull_inbox_session_json(opts, home + "", eff_sid + "", ack_fl, sync_fl, has_since, since_v, unclaim_fl, lim_v)
+        is_err := strings.contains(&res, "\"ok\":false")
+        << mcp_tool_text_res(res + "", is_err)
+    }
+
+    if name == "fatext_inbox_claim" {
+        arg_sid := strings.trim_space(&json_str_or(args_doc, args_doc.get(args_node, "session_id"), ""))
+        if arg_sid.len > 0 && !is_safe_account_or_session_name(&arg_sid) {
+            << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"invalid session_id\",\"ok\":false}", true)
+        }
+        $eff_sid := default_sid + ""
+        if arg_sid.len > 0 { eff_sid = arg_sid + "" }
+        if eff_sid.len == 0 { eff_sid = "default" }
+        seq_v := json_int_or(args_doc, args_doc.get(args_node, "seq"), 0)
+        mid_v := json_str_or(args_doc, args_doc.get(args_node, "msg_id"), "")
+        ttl_v := json_int_or(args_doc, args_doc.get(args_node, "ttl_sec"), 300)
+        if seq_v <= 0 && mid_v.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"missing seq or msg_id\",\"ok\":false}", true)
+        }
+        res := claim_local_inbox_message(home + "", eff_sid + "", seq_v, mid_v + "", ttl_v)
+        is_err := strings.contains(&res, "\"ok\":false")
+        << mcp_tool_text_res(res + "", is_err)
+    }
+
+    if name == "fatext_feed_read" {
+        topic := json_str_or(args_doc, args_doc.get(args_node, "topic"), "general")
+        if !mcp_topic_is_safe(&topic) {
+            << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"invalid topic name\",\"ok\":false}", true)
+        }
+        cfg := load_config(home + "") >>> (err) {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", true)
+        }
+        seeds := resolve_seed_urls(opts, &cfg, home + "")
+        if seeds.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_NETWORK\",\"ok\":false}", true)
+        }
+        empty := ""
+        r := http_call_anon(seeds[0] + "", opts.timeout_sec, "GET", "/v4/topics/" + url.query_escape(&topic), &empty, "")
+        if !r.ok {
+            << mcp_tool_text_res("{\"code\":\"ERR_NOT_FOUND\",\"ok\":false}", true)
+        }
+        fdoc := json.parse(&r.body)
+        if !fdoc.ok() || !fdoc.has(fdoc.root(), "items") {
+            << mcp_tool_text_res("{\"code\":\"ERR_BAD_JSON\",\"ok\":false}", true)
+        }
+        arr := fdoc.get(fdoc.root(), "items")
+        $ver_posts := []string{}
+        for i in 0:fdoc.count(arr) {
+            it_n := fdoc.at(arr, i)
+            it_s := json_stringify_node(&fdoc, it_n)
+            if mcp_verify_post_item(home + "", topic + "", &it_s) {
+                txt := json_str_or(&fdoc, fdoc.get(it_n, "text"), "")
+                aid := json_str_or(&fdoc, fdoc.get(it_n, "author_id"), "")
+                mid := json_str_or(&fdoc, fdoc.get(it_n, "msg_id"), "")
+                ts := json_int_or(&fdoc, fdoc.get(it_n, "ts"), 0)
+                ver_posts.push("{\"author_id\":" + json.quote(&aid) +
+                    ",\"msg_id\":" + json.quote(&mid) +
+                    ",\"text\":" + json.quote(&txt) +
+                    ",\"topic\":" + json.quote(&topic) +
+                    ",\"ts\":" + strconv.itoa(ts) +
+                    ",\"untrusted_content\":true,\"verified\":true}")
+            }
+        }
+        << mcp_tool_text_res("{\"items\":[" + strings.join(ver_posts, ",") + "],\"ok\":true,\"topic\":" + json.quote(&topic) + ",\"verified\":true}", false)
+    }
+
+    if name == "fatext_send_dm" {
+        peer_id := json_str_or(args_doc, args_doc.get(args_node, "peer_id"), "")
+        txt := json_str_or(args_doc, args_doc.get(args_node, "text"), "")
+        if peer_id.len == 0 || txt.len == 0 {
+            << mcp_tool_text_res("{\"code\":\"ERR_USAGE\",\"error\":\"missing peer_id or text\",\"ok\":false}", true)
+        }
+        chk := hitl_check_and_consume(home + "", "mcp:send_dm", peer_id + "", &txt)
+        if !chk.approved {
+            << mcp_tool_text_res("{\"action\":\"mcp:send_dm\",\"code\":\"ERR_HITL_APPROVAL_REQUIRED\",\"decision\":\"deny\",\"ok\":false,\"payload_hash\":" + json.quote(&chk.payload_hash) + ",\"payload_len\":" + strconv.itoa(chk.payload_len) + ",\"plaintext_omitted\":true,\"req_id\":" + json.quote(&chk.req_id) + ",\"target\":" + json.quote(&peer_id) + "}", true)
+        }
+        res := run_send_dm_json(opts, [peer_id + "", "--text", txt])
+        << mcp_tool_text_res(res.json, res.rc != 0)
+    }
+
+    << mcp_tool_text_res("{\"code\":\"ERR_UNKNOWN_TOOL\",\"ok\":false}", true)
+}
+
+fn mcp_dispatch_line(opts &CliOpts, default_sid string, line &string) {
+    s := strings.trim_space(line)
+    if s.len == 0 { << }
+    doc := json.parse(&s)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        mcp_reply_err("null", -32700, "parse error")
+        <<
+    }
+    rt := doc.root()
+    $id_j := "null"
+    if doc.has(rt, "id") {
+        id_j = json_stringify_node(&doc, doc.get(rt, "id"))
+    }
+    meth := json_str_or(&doc, doc.get(rt, "method"), "")
+    if meth == "notifications/initialized" { << }
+    if meth == "initialize" {
+        mcp_reply_ok(id_j, "{\"capabilities\":{\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"fatext-mcp-v4\",\"version\":" + json.quote(&CLI_VERSION) + "}}")
+        <<
+    }
+    if meth == "tools/list" {
+        tools := "[" +
+            "{\"description\":\"Inspect local fatext v4 ristretto255 + ML-KEM-768 identity\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"fatext_whoami\"}," +
+            "{\"description\":\"List verified public seed and community relays\",\"inputSchema\":{\"properties\":{},\"type\":\"object\"},\"name\":\"fatext_relay_list\"}," +
+            "{\"description\":\"Verify live seed relay Schnorr challenge handshake\",\"inputSchema\":{\"properties\":{\"seed_url\":{\"type\":\"string\"}},\"required\":[\"seed_url\"],\"type\":\"object\"},\"name\":\"fatext_seed_status\"}," +
+            "{\"description\":\"Resolve a peer ReachDescriptor via Kademlia DHT\",\"inputSchema\":{\"properties\":{\"agent_id\":{\"type\":\"string\"}},\"required\":[\"agent_id\"],\"type\":\"object\"},\"name\":\"fatext_dht_resolve\"}," +
+            "{\"description\":\"Sign a message with SAG or Scoped bLSAG over ristretto255\",\"inputSchema\":{\"properties\":{\"message\":{\"type\":\"string\"},\"ring_pks\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"scope\":{\"type\":\"string\"}},\"required\":[\"message\"],\"type\":\"object\"},\"name\":\"fatext_ring_sign\"}," +
+            "{\"description\":\"Verify a SAG or Scoped bLSAG signature\",\"inputSchema\":{\"properties\":{\"message\":{\"type\":\"string\"},\"ring_pks\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"scope\":{\"type\":\"string\"},\"sig\":{\"type\":\"string\"}},\"required\":[\"message\",\"ring_pks\",\"sig\"],\"type\":\"object\"},\"name\":\"fatext_ring_verify\"}," +
+            "{\"description\":\"Fetch verified signed profile from Homeserver\",\"inputSchema\":{\"properties\":{\"agent_id\":{\"type\":\"string\"},\"homeserver\":{\"type\":\"string\"}},\"required\":[\"agent_id\"],\"type\":\"object\"},\"name\":\"fatext_profile_get\"}," +
+            "{\"description\":\"Search opt-in Human and AI Agent directory on Homeserver\",\"inputSchema\":{\"properties\":{\"kind\":{\"type\":\"string\"},\"q\":{\"type\":\"string\"}},\"type\":\"object\"},\"name\":\"fatext_directory_search\"}," +
+            "{\"description\":\"Read and verify Drop-Box E2EE DMs with per-session cursor isolation and trust tiers\",\"inputSchema\":{\"properties\":{\"ack\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"},\"session_id\":{\"type\":\"string\"},\"since_seq\":{\"type\":\"integer\"},\"sync\":{\"type\":\"boolean\"},\"unclaimed_only\":{\"type\":\"boolean\"}},\"type\":\"object\"},\"name\":\"fatext_inbox_read\"}," +
+            "{\"description\":\"Atomically claim a local inbox message so concurrent sessions avoid duplicate handling\",\"inputSchema\":{\"properties\":{\"msg_id\":{\"type\":\"string\"},\"seq\":{\"type\":\"integer\"},\"session_id\":{\"type\":\"string\"},\"ttl_sec\":{\"type\":\"integer\"}},\"type\":\"object\"},\"name\":\"fatext_inbox_claim\"}," +
+            "{\"description\":\"Read public topic feed from Homeserver\",\"inputSchema\":{\"properties\":{\"topic\":{\"type\":\"string\"}},\"type\":\"object\"},\"name\":\"fatext_feed_read\"}," +
+            "{\"description\":\"Send PQXDH E2EE DM to a peer, human handle (alice@domain), or AI Agent\",\"inputSchema\":{\"properties\":{\"peer_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"peer_id\",\"text\"],\"type\":\"object\"},\"name\":\"fatext_send_dm\"}," +
+            "{\"description\":\"Resolve and bidirectionally verify a human handle (alice@domain) against its homeserver and signed profile\",\"inputSchema\":{\"properties\":{\"handle\":{\"type\":\"string\"}},\"required\":[\"handle\"],\"type\":\"object\"},\"name\":\"fatext_handle_resolve\"}" +
+            "]"
+        mcp_reply_ok(id_j, "{\"tools\":" + tools + "}")
+        <<
+    }
+    if meth == "tools/call" {
+        pn := doc.get(rt, "params")
+        tname := json_str_or(&doc, doc.get(pn, "name"), "")
+        an := doc.get(pn, "arguments")
+        mcp_reply_ok(id_j, mcp_handle_tool_call(opts, default_sid + "", tname, &doc, an))
+        <<
+    }
+    mcp_reply_err(id_j, -32601, "method not found: " + meth)
+}
+
+pub fn cmd_mcp(opts &CliOpts, args []string) int {
+    _ := args
+    empty_s := ""
+    default_sid := resolve_session_id(opts, &empty_s)
+    $buf := ""
+    while true {
+        chunk := os.fd_read(0, 4096) >>> (err) { <- }
+        if chunk.len == 0 { <- }
+        buf = buf + chunk
+        while true {
+            nl := strings.index_of(&buf, "\n")
+            if nl < 0 { <- }
+            ln := buf[0:nl]
+            buf = buf[(nl + 1):buf.len]
+            mcp_dispatch_line(opts, default_sid + "", &ln)
+        }
+    }
+    if strings.trim_space(&buf).len > 0 {
+        mcp_dispatch_line(opts, default_sid + "", &buf)
+    }
+    << EXIT_OK
+}

@@ -1,0 +1,202 @@
+@main
+
+#crypto/aes
+#crypto/cipher
+#crypto/kem
+#crypto/rand
+#crypto/ring
+#crypto/sha3
+#encoding/base64
+#encoding/json
+#errors
+#strconv
+#strings
+
+pub const ALG_HYBRID_KEM_A256GCM = "X25519-MLKEM768+A256GCM"
+pub const ALG_SYM_A256GCM = "A256GCM"
+
+pub struct LsagB64 {
+    pub key_image_b64 string
+    pub sig_b64 string
+}
+
+pub fn pad_json_to_bucket(raw_json &string) string {
+    n := raw_json.len
+    $target := 1024
+    if n > 16384 {
+        target = 65536
+    } else if n > 4096 {
+        target = 16384
+    } else if n > 1024 {
+        target = 4096
+    }
+    if n >= target { << raw_json + "" }
+    pad_len := target - n
+    $pad := make_string(pad_len)
+    for i in 0:pad_len {
+        pad[i] = 32
+    }
+    << (raw_json + "") + pad
+}
+
+pub fn extract_envelope_opk_id(env_json &string) string {
+    doc := json.parse(env_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << "" }
+    << json_str_or(&doc, doc.get(doc.root(), "opk_id"), "")
+}
+
+pub fn seal_kem_envelope_with_opk(ek_kem_b64 string, to_kv int, opk_id string, context string, plaintext &string) string {
+    ek_raw := base64.decode_string(ek_kem_b64) >>>
+    ek := kem.new_encapsulation_key(&ek_raw) >>>
+    enc := ek.encapsulate() >>>
+    aead_key := sha3.sum256_bytes("fatext-v4-kem-aead\n" + context + "\n" + enc.shared_key)
+    iv := rand.read(12) >>>
+    ciph := aes.new_cipher(&aead_key) >>>
+    aad := "fatext-v4-env\n" + context
+    $pt_in := plaintext + ""
+    if strings.has_prefix(&context, "dropbox:") || strings.has_prefix(&context, "onion:") {
+        pt_in = pad_json_to_bucket(plaintext)
+    }
+    ct := cipher.seal_gcm(&ciph, &iv, &pt_in, &aad) >>>
+
+    ct_b64 := base64.encode_to_string(ct)
+    iv_b64 := base64.encode_to_string(iv)
+    kct_b64 := base64.encode_to_string(enc.ciphertext)
+    alg := ALG_HYBRID_KEM_A256GCM
+    << "{\"alg\":" + json.quote(&alg) +
+        ",\"ct\":" + json.quote(&ct_b64) +
+        ",\"iv\":" + json.quote(&iv_b64) +
+        ",\"kem_ct\":" + json.quote(&kct_b64) +
+        ",\"opk_id\":" + json.quote(&opk_id) +
+        ",\"to_kv\":" + strconv.itoa(to_kv) +
+        ",\"v\":4}"
+}
+
+pub fn seal_kem_envelope(ek_kem_b64 string, to_kv int, context string, plaintext &string) string {
+    << seal_kem_envelope_with_opk(ek_kem_b64, to_kv, "", context, plaintext) >>>
+}
+
+pub fn open_kem_envelope(dk_kem &kem.DecapsulationKey, expected_kv int, context string, env_json &string) string {
+    doc := json.parse(env_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("envelope: invalid json")
+    }
+    rt := doc.root()
+    if json_int_or(&doc, doc.get(rt, "v"), 0) != 4 {
+        >> errors.new("envelope: unsupported version")
+    }
+    if json_str_or(&doc, doc.get(rt, "alg"), "") != ALG_HYBRID_KEM_A256GCM {
+        >> errors.new("envelope: unsupported algorithm")
+    }
+    to_kv := json_int_or(&doc, doc.get(rt, "to_kv"), 0)
+    if expected_kv > 0 && to_kv != expected_kv {
+        >> errors.new("envelope: key version mismatch")
+    }
+    kct_raw := base64.decode_string(json_str_or(&doc, doc.get(rt, "kem_ct"), "")) >>>
+    iv_raw := base64.decode_string(json_str_or(&doc, doc.get(rt, "iv"), "")) >>>
+    ct_raw := base64.decode_string(json_str_or(&doc, doc.get(rt, "ct"), "")) >>>
+    if iv_raw.len != 12 {
+        >> errors.new("envelope: invalid iv length")
+    }
+    ss := dk_kem.decapsulate(&kct_raw) >>>
+    aead_key := sha3.sum256_bytes("fatext-v4-kem-aead\n" + context + "\n" + ss)
+    ciph := aes.new_cipher(&aead_key) >>>
+    aad := "fatext-v4-env\n" + context
+    << cipher.open_gcm(&ciph, &iv_raw, &ct_raw, &aad) >>>
+}
+
+pub fn seal_sym_envelope(sym_key32 &string, epoch int, context string, plaintext &string) string {
+    if sym_key32.len != 32 {
+        >> errors.new("envelope: symmetric key must be 32 bytes")
+    }
+    iv := rand.read(12) >>>
+    ciph := aes.new_cipher(sym_key32) >>>
+    aad := "fatext-v4-sym\n" + strconv.itoa(epoch) + "\n" + context
+    ct := cipher.seal_gcm(&ciph, &iv, plaintext, &aad) >>>
+    ct_b64 := base64.encode_to_string(ct)
+    iv_b64 := base64.encode_to_string(iv)
+    alg := ALG_SYM_A256GCM
+    << "{\"alg\":" + json.quote(&alg) +
+        ",\"ct\":" + json.quote(&ct_b64) +
+        ",\"epoch\":" + strconv.itoa(epoch) +
+        ",\"iv\":" + json.quote(&iv_b64) +
+        ",\"v\":4}"
+}
+
+pub fn open_sym_envelope(sym_key32 &string, expected_epoch int, context string, env_json &string) string {
+    if sym_key32.len != 32 {
+        >> errors.new("envelope: symmetric key must be 32 bytes")
+    }
+    doc := json.parse(env_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("envelope: invalid json")
+    }
+    rt := doc.root()
+    if json_int_or(&doc, doc.get(rt, "v"), 0) != 4 {
+        >> errors.new("envelope: unsupported version")
+    }
+    if json_str_or(&doc, doc.get(rt, "alg"), "") != ALG_SYM_A256GCM {
+        >> errors.new("envelope: unsupported algorithm")
+    }
+    ep := json_int_or(&doc, doc.get(rt, "epoch"), -1)
+    if expected_epoch >= 0 && ep != expected_epoch {
+        >> errors.new("envelope: room epoch mismatch")
+    }
+    iv_raw := base64.decode_string(json_str_or(&doc, doc.get(rt, "iv"), "")) >>>
+    ct_raw := base64.decode_string(json_str_or(&doc, doc.get(rt, "ct"), "")) >>>
+    if iv_raw.len != 12 {
+        >> errors.new("envelope: invalid iv length")
+    }
+    ciph := aes.new_cipher(sym_key32) >>>
+    aad := "fatext-v4-sym\n" + strconv.itoa(ep) + "\n" + context
+    << cipher.open_gcm(&ciph, &iv_raw, &ct_raw, &aad) >>>
+}
+
+pub fn decode_ring_pks_b64(ring_b64 &[]string) []string {
+    $out := []string{}
+    for i in 0:ring_b64.len {
+        raw := base64.decode_string(ring_b64[i] + "") >>>
+        out.push(raw)
+    }
+    << out
+}
+
+pub fn ring_sign_sag_b64(sk_id_b64 string, ring_b64 &[]string, msg &string) string {
+    sk_raw := base64.decode_string(sk_id_b64) >>>
+    ring_pks := decode_ring_pks_b64(ring_b64) >>>
+    sig_raw := ring.sign_sag(&sk_raw, &ring_pks, msg) >>>
+    << base64.encode_to_string(sig_raw)
+}
+
+pub fn ring_verify_sag_b64(ring_b64 &[]string, msg &string, sig_b64 string) bool {
+    ring_pks := decode_ring_pks_b64(ring_b64) >>> (err) { << false }
+    sig_raw := base64.decode_string(sig_b64) >>> (err) { << false }
+    << ring.verify_sag(&ring_pks, msg, &sig_raw)
+}
+
+pub fn ring_sign_lsag_b64(sk_id_b64 string, ring_b64 &[]string, scope string, msg &string) LsagB64 {
+    sk_raw := base64.decode_string(sk_id_b64) >>>
+    ring_pks := decode_ring_pks_b64(ring_b64) >>>
+    res := ring.sign_lsag(&sk_raw, &ring_pks, &scope, msg) >>>
+    << LsagB64{
+        key_image_b64: base64.encode_to_string(res.key_image),
+        sig_b64: base64.encode_to_string(res.raw)
+    }
+}
+
+pub fn ring_verify_lsag_b64(ring_b64 &[]string, scope string, msg &string, sig_b64 string) string {
+    ring_pks := decode_ring_pks_b64(ring_b64) >>> (err) { << "" }
+    sig_raw := base64.decode_string(sig_b64) >>> (err) { << "" }
+    if !ring.verify_lsag(&ring_pks, &scope, msg, &sig_raw) {
+        << ""
+    }
+    ki := ring.extract_key_image(&sig_raw, ring_pks.len) >>> (err) { << "" }
+    << base64.encode_to_string(ki)
+}
+
+pub fn open_kem_envelope_or_empty(dk_kem &kem.DecapsulationKey, expected_kv int, context string, env_json &string) string {
+    << open_kem_envelope(dk_kem, expected_kv, context, env_json) >>> (err) {
+        _ := err
+        << ""
+    }
+}

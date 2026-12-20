@@ -1,0 +1,274 @@
+@main
+
+#encoding/json
+#net
+#os
+#strconv
+#strings
+
+pub const EXIT_OK = 0
+pub const EXIT_ERROR = 1
+pub const EXIT_USAGE = 2
+pub const EXIT_AUTH = 3
+pub const EXIT_NOT_FOUND = 4
+pub const EXIT_RATE_LIMITED = 5
+pub const EXIT_NETWORK = 7
+pub const EXIT_CRYPTO = 8
+pub const EXIT_EQUIVOCATION = 9
+
+pub const CROCKFORD_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
+pub const DEFAULT_POW_BITS = 22
+
+pub fn effective_min_pow_bits() int {
+    raw := strings.trim_space(&os.getenv("FATEXT_MIN_POW_BITS"))
+    if raw.len > 0 {
+        v := strconv.atoi(&raw) >>> (err) {
+            _ := err
+            << DEFAULT_POW_BITS
+        }
+        if v >= 1 && v <= 28 { << v }
+    }
+    << DEFAULT_POW_BITS
+}
+
+pub fn sch_http() string { << "http" + ":" + "//" }
+pub fn sch_https() string { << "https" + ":" + "//" }
+pub fn sch_ws() string { << "ws" + ":" + "//" }
+pub fn sch_wss() string { << "wss" + ":" + "//" }
+pub fn default_static_site_url() string {
+    env_u := strings.trim_space(&os.getenv("FATEXT_STATIC_URL"))
+    if env_u.len > 0 { << strings.trim_right(&env_u, "/") }
+    << sch_https() + "fatext.com"
+}
+
+pub struct CliOpts {
+    pub home_dir string
+    pub account string
+    pub session_id string
+    pub json_mode bool
+    pub quiet bool
+    pub timeout_sec int
+    pub seed_urls []string
+    pub relay_registry_url string
+    pub offline bool
+}
+
+pub struct Config {
+    pub v int
+    pub agent_id string
+    pub kv int
+    pub pk_id_b64 string
+    pub ek_kem_b64 string
+    pub created_at int
+    pub pow_bits int
+    pub pow_nonce int
+    pub device_id string
+    pub managed_by string
+    pub actor_kind string
+    pub display_name string
+    pub handle string
+    pub bio string
+    pub homeserver string
+    pub owner_id string
+    pub seeds []string
+    pub relay_urls []string
+}
+
+pub fn default_cli_opts() CliOpts {
+    << CliOpts{
+        home_dir: "",
+        account: "",
+        session_id: "",
+        json_mode: false,
+        quiet: false,
+        timeout_sec: 10,
+        seed_urls: []string{},
+        relay_registry_url: "",
+        offline: false
+    }
+}
+
+pub fn join_ref(items &[]string, sep string) string {
+    $cp := []string{}
+    for i in 0:items.len {
+        cp.push(items[i] + "")
+    }
+    << strings.join(cp, sep)
+}
+
+pub fn format_err_json(code string, status int, msg string, retry_after int) string {
+    $j := "{\"ok\":false,\"code\":" + json.quote(&code) + ",\"error\":" + json.quote(&msg)
+    if status > 0 {
+        j = j + ",\"status\":" + strconv.itoa(status)
+    }
+    if retry_after > 0 {
+        j = j + ",\"retry_after\":" + strconv.itoa(retry_after)
+    }
+    << j + "}"
+}
+
+pub fn emit_err(opts &CliOpts, code string, status int, msg string, retry_after int, exit_code int) int {
+    if opts.json_mode {
+        println(format_err_json(code, status, msg, retry_after))
+    } else {
+        eprintln("error [" + code + "]: " + msg)
+    }
+    << exit_code
+}
+
+pub fn json_str_or(doc &json.Doc, node int, def_val string) string {
+    if !doc.is_string(node) { << def_val + "" }
+    << doc.text(node) + ""
+}
+
+pub fn json_int_or(doc &json.Doc, node int, def_val int) int {
+    if !doc.is_number(node) { << def_val }
+    << doc.number_int(node)
+}
+
+pub fn json_bool_or(doc &json.Doc, node int, def_val bool) bool {
+    if !doc.is_bool(node) { << def_val }
+    << doc.text(node) == "true"
+}
+
+pub fn json_str_list(doc &json.Doc, node int) []string {
+    $out := []string{}
+    if !doc.is_list(node) { << out }
+    cnt := doc.count(node)
+    for i in 0:cnt {
+        el := doc.at(node, i)
+        if doc.is_string(el) {
+            out.push(doc.text(el) + "")
+        }
+    }
+    << out
+}
+
+pub fn json_stringify_node(doc &json.Doc, n int) string {
+    if !doc.valid_node(n) || doc.is_null(n) { << "null" }
+    if doc.is_string(n) {
+        t := doc.text(n)
+        << json.quote(&t)
+    }
+    if doc.is_number(n) || doc.is_bool(n) {
+        << doc.text(n) + ""
+    }
+    if doc.is_list(n) {
+        $items := []string{}
+        cnt := doc.count(n)
+        for i in 0:cnt {
+            items.push(json_stringify_node(doc, doc.at(n, i)))
+        }
+        << "[" + strings.join(items, ",") + "]"
+    }
+    if doc.is_dict(n) {
+        ks := doc.dict_keys(n)
+        $pairs := []string{}
+        for i in 0:ks.len {
+            k := ks[i] + ""
+            vn := doc.get(n, k + "")
+            pairs.push(json.quote(&k) + ":" + json_stringify_node(doc, vn))
+        }
+        << "{" + strings.join(pairs, ",") + "}"
+    }
+    << "null"
+}
+
+pub fn chmod_quiet(p string, mode int) {
+    _ := os.chmod(p, mode) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn write_quiet(p string, content string) {
+    write_atomic_quiet(p + "", content, 384)
+}
+
+pub fn remove_quiet(p string) {
+    _ := os.remove(p) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn mkdir_all_quiet(p string) {
+    _ := os.mkdir_all(p) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn is_crockford_char(c int) bool {
+    for i in 0:CROCKFORD_ALPHABET.len {
+        if (CROCKFORD_ALPHABET[i] & 255) == (c & 255) {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn is_valid_self_agent_id(id &string) bool {
+    if id.len != 24 { << false }
+    if !strings.has_prefix(id, "ftx_") { << false }
+    for i in 4:24 {
+        if !is_crockford_char(id[i] & 255) { << false }
+    }
+    << true
+}
+
+pub fn is_valid_any_agent_id(id &string) bool {
+    << is_valid_self_agent_id(id)
+}
+
+pub fn cli_is_public_ip_bytes(ip &string) bool {
+    if ip.len == 0 { << false }
+    if net.ip_is_loopback(ip) || net.ip_is_private(ip) || net.ip_is_unspecified(ip) || net.ip_is_multicast(ip) || net.ip_is_link_local_unicast(ip) {
+        << false
+    }
+    v4 := net.ip_to4(ip)
+    if v4.len == 4 {
+        b0 := v4[0] & 255
+        b1 := v4[1] & 255
+        if b0 == 100 && b1 >= 64 && b1 <= 127 { << false }
+        if b0 == 198 && (b1 == 18 || b1 == 19) { << false }
+        if b0 >= 240 { << false }
+    }
+    << net.ip_is_global_unicast(ip)
+}
+
+pub fn cli_host_has_numeric_ip_obfuscation(host &string) bool {
+    if host.len == 0 { << false }
+    $all_num_dot := true
+    for i in 0:host.len {
+        c := host[i] & 255
+        if !((c >= 48 && c <= 57) || c == 46) {
+            all_num_dot = false
+            <-
+        }
+    }
+    if all_num_dot && net.parse_ip(host).len == 0 {
+        << true
+    }
+    << strings.has_prefix(host, "0x") || strings.has_prefix(host, "0X")
+}
+
+pub fn json_bool_lit(b bool) string {
+    if b { << "true" }
+    << "false"
+}
+
+pub fn clone_str_list(items &[]string) []string {
+    $out := []string{}
+    for i in 0:items.len {
+        out.push(items[i] + "")
+    }
+    << out
+}
+
+pub fn read_file_or_empty(p string) string {
+    << os.read(p) >>> (err) {
+        _ := err
+        << ""
+    }
+}

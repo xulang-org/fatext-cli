@@ -1,0 +1,485 @@
+@main
+
+#crypto/ed25519
+#crypto/rand
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#errors
+#strconv
+#strings
+#time
+
+pub struct RegistryHead {
+    pub epoch int
+    pub prev_hash string
+    pub registry_hash string
+    pub entry_sig string
+}
+
+pub struct RegistryVerifyRes {
+    pub ok bool
+    pub equivocation bool
+    pub err_code string
+    pub err_msg string
+    pub epoch int
+    pub prev_hash string
+    pub state_hash string
+    pub registry_hash string
+    pub entry_sig string
+    pub generated_at int
+    pub expires_at int
+    pub relays []RelayEntry
+    pub revoked_ids []string
+}
+
+pub struct RegistryChainRes {
+    pub ok bool
+    pub equivocation bool
+    pub err_code string
+    pub err_msg string
+    pub head_epoch int
+    pub head_hash string
+    pub entry_count int
+}
+
+pub struct RelayLiveRes {
+    pub ok bool
+    pub equivocation bool
+    pub err_code string
+    pub err_msg string
+    pub relay_id string
+    pub pk_id_b64 string
+    pub tier string
+    pub region string
+}
+
+fn str_in_list(items &[]string, target &string) bool {
+    for i in 0:items.len {
+        if items[i] == *target { << true }
+    }
+    << false
+}
+
+pub fn sort_ascii_strings(items &[]string) []string {
+    $out := []string{}
+    for i in 0:items.len {
+        s := items[i] + ""
+        if !str_in_list(&out, &s) {
+            out.push(s)
+        }
+    }
+    for i in 1:out.len {
+        cur := out[i] + ""
+        $j := i - 1
+        while j >= 0 && strings.compare(&out[j], &cur) > 0 {
+            out[j + 1] = out[j] + ""
+            j -= 1
+        }
+        out[j + 1] = cur
+    }
+    << out
+}
+
+pub fn is_valid_hex64_lower(h &string) bool {
+    if h.len != 64 { << false }
+    for i in 0:64 {
+        c := h[i] & 255
+        ok := (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !ok { << false }
+    }
+    << true
+}
+
+pub fn compute_registry_state_hash_hex(relays &[]RelayEntry, revoked_ids &[]string) string {
+    $raw_act := []string{}
+    for i in 0:relays.len {
+        raw_act.push(relays[i].relay_id + ":" + relays[i].pk_id_b64)
+    }
+    act_sorted := sort_ascii_strings(&raw_act)
+    rev_sorted := sort_ascii_strings(revoked_ids)
+    pre := "fatext-v4-registry-state\n" + join_ref(&act_sorted, ",") + "\n" + join_ref(&rev_sorted, ",")
+    << hex.encode_to_string(sha3.sum256_bytes(pre))
+}
+
+pub fn compute_registry_link_hash_hex(
+    epoch int,
+    prev_hash string,
+    state_hash string,
+    op_summary string,
+    generated_at int
+) string {
+    pre := "fatext-v4-registry-link\n" +
+        strconv.itoa(epoch) + "\n" +
+        prev_hash + "\n" +
+        state_hash + "\n" +
+        op_summary + "\n" +
+        strconv.itoa(generated_at)
+    << hex.encode_to_string(sha3.sum256_bytes(pre))
+}
+
+pub fn verify_registry_entry_sig_b64(registry_hash string, entry_sig_b64 string) bool {
+    if !is_valid_hex64_lower(&registry_hash) { << false }
+    pub_raw := base64.decode_string(OFFICIAL_ED25519_PUB_B64) >>> (err) { << false }
+    clean_sig := strings.trim_space(&entry_sig_b64)
+    sig_raw := base64.decode_string(clean_sig) >>> (err) { << false }
+    if pub_raw.len != 32 || sig_raw.len != 64 { << false }
+    pre := "fatext-v4-registry-entry\n" + registry_hash
+    << ed25519.verify(&pub_raw, &pre, &sig_raw)
+}
+
+pub fn count_valid_witness_cosigs(doc &json.Doc, cosigs_node int, epoch int, registry_hash string) int {
+    if !is_valid_hex64_lower(&registry_hash) || !doc.valid_node(cosigs_node) || !doc.is_list(cosigs_node) {
+        << 0
+    }
+    msg := "fatext-v4-witness-cosig\n" + strconv.itoa(epoch) + "\n" + registry_hash
+    $seen := []string{}
+    for i in 0:doc.count(cosigs_node) {
+        it := doc.at(cosigs_node, i)
+        if !doc.is_dict(it) { -> }
+        wid := json_str_or(doc, doc.get(it, "witness_id"), "")
+        cs_b64 := strings.trim_space(&json_str_or(doc, doc.get(it, "cosig"), ""))
+        if wid.len == 0 || cs_b64.len == 0 || str_in_list(&seen, &wid) { -> }
+        wpub_b64 := lookup_pinned_witness_pub_b64(wid + "")
+        if wpub_b64.len == 0 { -> }
+        wpub_raw := base64.decode_string(wpub_b64) >>> (err) { -> }
+        cs_raw := base64.decode_string(cs_b64) >>> (err) { -> }
+        if wpub_raw.len == 32 && cs_raw.len == 64 && ed25519.verify(&wpub_raw, &msg, &cs_raw) {
+            seen.push(wid)
+        }
+    }
+    << seen.len
+}
+
+fn reg_fail(equiv bool, code string, msg string, ep int) RegistryVerifyRes {
+    << RegistryVerifyRes{
+        ok: false, equivocation: equiv, err_code: code, err_msg: msg,
+        epoch: ep, prev_hash: "", state_hash: "", registry_hash: "", entry_sig: "",
+        generated_at: 0, expires_at: 0, relays: []RelayEntry{}, revoked_ids: []string{}
+    }
+}
+
+pub fn build_unsigned_relay_manifest_jcs(
+    caps &[]string,
+    ep_http string,
+    ep_udp string,
+    ep_wss string,
+    expires_at int,
+    issued_at int,
+    max_ttl int,
+    max_frame int,
+    ring_quota int,
+    ring_win int,
+    mlog_events &[]string,
+    op_contact string,
+    op_name string,
+    region string,
+    relay_id string,
+    tier string
+) string {
+    $ep_parts := []string{}
+    if ep_http.len > 0 {
+        ep_parts.push("\"http\":" + json.quote(&ep_http))
+    }
+    if ep_udp.len > 0 {
+        ep_parts.push("\"udp\":" + json.quote(&ep_udp))
+    }
+    if ep_wss.len > 0 {
+        ep_parts.push("\"wss\":" + json.quote(&ep_wss))
+    }
+    ep_j := "{" + strings.join(ep_parts, ",") + "}"
+    << "{\"capabilities\":" + format_str_array_json(caps) +
+        ",\"endpoints\":" + ep_j +
+        ",\"expires_at\":" + strconv.itoa(expires_at) +
+        ",\"issued_at\":" + strconv.itoa(issued_at) +
+        ",\"limits\":{\"max_dropbox_ttl_sec\":" + strconv.itoa(max_ttl) +
+        ",\"max_frame_bytes\":" + strconv.itoa(max_frame) +
+        ",\"ring_quota_per_window\":" + strconv.itoa(ring_quota) +
+        ",\"ring_window_sec\":" + strconv.itoa(ring_win) + "}" +
+        ",\"microlog\":" + format_events_json_array(mlog_events) +
+        ",\"operator\":{\"contact\":" + json.quote(&op_contact) + ",\"name\":" + json.quote(&op_name) + "}" +
+        ",\"region\":" + json.quote(&region) +
+        ",\"relay_id\":" + json.quote(&relay_id) +
+        ",\"tier\":" + json.quote(&tier) +
+        ",\"v\":1}"
+}
+
+pub fn verify_manifest_node(doc &json.Doc, mnode int, revoked_ids &[]string, now_ts int, min_pow_bits int) RelayEntry {
+    fail_re := RelayEntry{
+        relay_id: "", tier: "", region: "", operator_name: "", operator_contact: "",
+        http_url: "", udp_addr: "", wss_url: "", pk_id_b64: "", ek_kem_b64: "",
+        pow_bits: 0, issued_at: 0, expires_at: 0, ring_quota: 0, ring_window_sec: 0,
+        max_frame_bytes: 0, max_dropbox_ttl_sec: 0, capabilities: []string{}, verified: false, source: ""
+    }
+    if !doc.is_dict(mnode) { << fail_re }
+    if json_int_or(doc, doc.get(mnode, "v"), 0) != 1 { << fail_re }
+    rid := json_str_or(doc, doc.get(mnode, "relay_id"), "")
+    if !is_valid_self_agent_id(&rid) || str_in_list(revoked_ids, &rid) { << fail_re }
+    tier := json_str_or(doc, doc.get(mnode, "tier"), "")
+    if tier != "seed" && tier != "community" { << fail_re }
+    caps := json_str_list(doc, doc.get(mnode, "capabilities"))
+    if caps.len == 0 { << fail_re }
+    iss := json_int_or(doc, doc.get(mnode, "issued_at"), 0)
+    exp := json_int_or(doc, doc.get(mnode, "expires_at"), 0)
+    if exp <= iss || (now_ts > 0 && exp <= now_ts) { << fail_re }
+
+    lim := doc.get(mnode, "limits")
+    if !doc.is_dict(lim) { << fail_re }
+    max_ttl := json_int_or(doc, doc.get(lim, "max_dropbox_ttl_sec"), 0)
+    max_frm := json_int_or(doc, doc.get(lim, "max_frame_bytes"), 0)
+    rq := json_int_or(doc, doc.get(lim, "ring_quota_per_window"), 0)
+    rw := json_int_or(doc, doc.get(lim, "ring_window_sec"), 0)
+    if max_ttl <= 0 || max_ttl > 604800 || rq < 10 || rw <= 0 { << fail_re }
+
+    m_str := json_stringify_node(doc, mnode)
+    evs := parse_events_json_array(&m_str)
+    mst := verify_microlog_chain(&evs, min_pow_bits)
+    if !mst.ok || mst.revoked || mst.agent_id != rid { << fail_re }
+
+    ep_node := doc.get(mnode, "endpoints")
+    $ep_http := ""
+    $ep_udp := ""
+    $ep_wss := ""
+    if doc.is_dict(ep_node) {
+        if doc.has(ep_node, "http") { ep_http = json_str_or(doc, doc.get(ep_node, "http"), "") }
+        if doc.has(ep_node, "udp") { ep_udp = json_str_or(doc, doc.get(ep_node, "udp"), "") }
+        if doc.has(ep_node, "wss") { ep_wss = json_str_or(doc, doc.get(ep_node, "wss"), "") }
+    }
+    op_node := doc.get(mnode, "operator")
+    $op_contact := ""
+    $op_name := ""
+    if doc.is_dict(op_node) {
+        op_contact = json_str_or(doc, doc.get(op_node, "contact"), "")
+        op_name = json_str_or(doc, doc.get(op_node, "name"), "")
+    }
+    region := json_str_or(doc, doc.get(mnode, "region"), "")
+    op_sig_b64 := json_str_or(doc, doc.get(mnode, "operator_sig"), "")
+
+    u_jcs := build_unsigned_relay_manifest_jcs(
+        &caps, ep_http + "", ep_udp + "", ep_wss + "",
+        exp, iss, max_ttl, max_frm, rq, rw,
+        &mst.events, op_contact + "", op_name + "", region + "", rid + "", tier + ""
+    )
+    pk_raw := base64.decode_string(mst.pk_id_b64 + "") >>> (err) { << fail_re }
+    sig_raw := base64.decode_string(op_sig_b64) >>> (err) { << fail_re }
+    pre := "fatext-v4-relay-manifest\n" + u_jcs
+    if !schnorr_verify_bytes(&pk_raw, &pre, &sig_raw) { << fail_re }
+
+    $derived_http := ep_http + ""
+    if derived_http.len == 0 && ep_wss.len > 6 {
+        ws_p := sch_wss()
+        w_p := sch_ws()
+        if strings.has_prefix(&ep_wss, ws_p + "") {
+            rest := ep_wss[ws_p.len:ep_wss.len]
+            sl := strings.index_of(&rest, "/")
+            if sl > 0 { derived_http = sch_https() + rest[0:sl] }
+        } else if strings.has_prefix(&ep_wss, w_p + "") {
+            rest := ep_wss[w_p.len:ep_wss.len]
+            sl := strings.index_of(&rest, "/")
+            if sl > 0 { derived_http = sch_http() + rest[0:sl] }
+        }
+    }
+
+    << RelayEntry{
+        relay_id: rid, tier: tier, region: region,
+        operator_name: op_name, operator_contact: op_contact,
+        http_url: derived_http, udp_addr: ep_udp, wss_url: ep_wss,
+        pk_id_b64: mst.pk_id_b64, ek_kem_b64: mst.ek_kem_b64,
+        pow_bits: mst.pow_bits, issued_at: iss, expires_at: exp,
+        ring_quota: rq, ring_window_sec: rw,
+        max_frame_bytes: max_frm, max_dropbox_ttl_sec: max_ttl,
+        capabilities: caps, verified: true, source: "registry"
+    }
+}
+
+pub fn verify_relays_registry_blob(
+    relays_json &string,
+    sig_b64 string,
+    pinned_epoch int,
+    pinned_hash string,
+    now_ts int
+) RegistryVerifyRes {
+    pub_raw := base64.decode_string(OFFICIAL_ED25519_PUB_B64) >>> (err) {
+        << reg_fail(false, "ERR_CRYPTO_KEY", "invalid pinned ed25519 key", 0)
+    }
+    clean_sig := strings.trim_space(&sig_b64)
+    sig_raw := base64.decode_string(clean_sig) >>> (err) {
+        << reg_fail(false, "ERR_REGISTRY_SIG", "malformed relays.json.sig base64", 0)
+    }
+    reg_msg := "fatext-v4-relays-registry\n" + (relays_json + "")
+    if !ed25519.verify(&pub_raw, &reg_msg, &sig_raw) {
+        << reg_fail(false, "ERR_REGISTRY_SIG", "cold-key Ed25519 signature verification failed", 0)
+    }
+    doc := json.parse(relays_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << reg_fail(false, "ERR_REGISTRY_PARSE", "invalid relays.json", 0)
+    }
+    rt := doc.root()
+    if json_int_or(&doc, doc.get(rt, "v"), 0) != 4 {
+        << reg_fail(false, "ERR_REGISTRY_VERSION", "expected registry v=4", 0)
+    }
+    epoch := json_int_or(&doc, doc.get(rt, "registry_epoch"), -1)
+    prev_h := json_str_or(&doc, doc.get(rt, "prev_registry_hash"), "")
+    st_h := json_str_or(&doc, doc.get(rt, "state_hash"), "")
+    op_s := json_str_or(&doc, doc.get(rt, "op_summary"), "")
+    reg_h := json_str_or(&doc, doc.get(rt, "registry_hash"), "")
+    esig := json_str_or(&doc, doc.get(rt, "entry_sig"), "")
+    gen_at := json_int_or(&doc, doc.get(rt, "generated_at"), 0)
+    exp_at := json_int_or(&doc, doc.get(rt, "expires_at"), 0)
+
+    if !is_valid_hex64_lower(&prev_h) || !is_valid_hex64_lower(&st_h) || !is_valid_hex64_lower(&reg_h) {
+        << reg_fail(false, "ERR_REGISTRY_HASH_CHAIN", "missing or malformed 64-hex hash chain fields", epoch)
+    }
+    if epoch == 1 && prev_h != GENESIS_REGISTRY_PREV_HASH {
+        << reg_fail(false, "ERR_REGISTRY_HASH_CHAIN", "epoch 1 prev_registry_hash must be 64 zeros", epoch)
+    }
+    exp_link_h := compute_registry_link_hash_hex(epoch, prev_h + "", st_h + "", op_s + "", gen_at)
+    if reg_h != exp_link_h {
+        << reg_fail(false, "ERR_REGISTRY_HASH_CHAIN", "recomputed registry_hash mismatch", epoch)
+    }
+    if !verify_registry_entry_sig_b64(reg_h + "", esig + "") {
+        << reg_fail(false, "ERR_REGISTRY_ENTRY_SIG", "cold-key entry_sig verification failed", epoch)
+    }
+
+    // Check split-view equivocation BEFORE witness/rollback/expiry if epoch matches pinned_epoch!
+    if pinned_epoch > 0 && pinned_hash.len == 64 && epoch == pinned_epoch && reg_h != pinned_hash {
+        << reg_fail(true, "ERR_REGISTRY_EQUIVOCATION", "split-view equivocation detected at epoch " + strconv.itoa(epoch), epoch)
+    }
+    if count_valid_witness_cosigs(&doc, doc.get(rt, "witness_cosigs"), epoch, reg_h + "") < WITNESS_QUORUM {
+        << reg_fail(false, "ERR_WITNESS_QUORUM", "insufficient independent C2SP witness cosignatures (quorum=2)", epoch)
+    }
+    if epoch < pinned_epoch {
+        << reg_fail(false, "ERR_REGISTRY_ROLLBACK", "registry_epoch rollback rejected", epoch)
+    }
+    if pinned_epoch > 0 && pinned_hash.len == 64 && epoch == pinned_epoch + 1 && prev_h != pinned_hash {
+        << reg_fail(false, "ERR_REGISTRY_HASH_CHAIN", "prev_registry_hash does not match pinned local head", epoch)
+    }
+    if exp_at <= gen_at || (now_ts > 0 && exp_at <= now_ts) {
+        << reg_fail(false, "ERR_REGISTRY_EXPIRED", "relays.json snapshot has expired", epoch)
+    }
+
+    $revoked := []string{}
+    rev_arr := doc.get(rt, "revoked_relays")
+    if doc.is_list(rev_arr) {
+        for i in 0:doc.count(rev_arr) {
+            rn := doc.at(rev_arr, i)
+            if doc.is_dict(rn) {
+                rid := json_str_or(&doc, doc.get(rn, "relay_id"), "")
+                if rid.len > 0 { revoked.push(rid) }
+            } else if doc.is_string(rn) {
+                rid := json_str_or(&doc, rn, "")
+                if rid.len > 0 { revoked.push(rid) }
+            }
+        }
+    }
+
+    $verified := []RelayEntry{}
+    rel_arr := doc.get(rt, "relays")
+    if !doc.is_list(rel_arr) || doc.count(rel_arr) == 0 {
+        << reg_fail(false, "ERR_REGISTRY_EMPTY", "relays array is empty", epoch)
+    }
+    for i in 0:doc.count(rel_arr) {
+        re := verify_manifest_node(&doc, doc.at(rel_arr, i), &revoked, now_ts, 22)
+        if !re.verified {
+            << reg_fail(false, "ERR_RELAY_MANIFEST", "relay manifest verification failed at index " + strconv.itoa(i), epoch)
+        }
+        verified.push(re)
+    }
+
+    exp_st_h := compute_registry_state_hash_hex(&verified, &revoked)
+    if st_h != exp_st_h {
+        << reg_fail(false, "ERR_REGISTRY_STATE_HASH", "state_hash mismatch against verified manifests/revocations", epoch)
+    }
+
+    << RegistryVerifyRes{
+        ok: true, equivocation: false, err_code: "", err_msg: "",
+        epoch: epoch, prev_hash: prev_h, state_hash: st_h, registry_hash: reg_h, entry_sig: esig,
+        generated_at: gen_at, expires_at: exp_at, relays: verified, revoked_ids: revoked
+    }
+}
+
+pub fn verify_relays_chain_blob(
+    chain_json &string,
+    chain_sig_b64 string,
+    pinned_epoch int,
+    pinned_hash string,
+    expected_head_epoch int,
+    expected_head_hash string
+) RegistryChainRes {
+    pub_raw := base64.decode_string(OFFICIAL_ED25519_PUB_B64) >>> (err) {
+        << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CRYPTO_KEY", err_msg: "invalid pinned ed25519 key", head_epoch: 0, head_hash: "", entry_count: 0}
+    }
+    clean_sig := strings.trim_space(&chain_sig_b64)
+    sig_raw := base64.decode_string(clean_sig) >>> (err) {
+        << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_SIG", err_msg: "malformed relays-chain.json.sig", head_epoch: 0, head_hash: "", entry_count: 0}
+    }
+    c_msg := "fatext-v4-relays-chain\n" + (chain_json + "")
+    if !ed25519.verify(&pub_raw, &c_msg, &sig_raw) {
+        << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_SIG", err_msg: "relays-chain.json.sig cold-key verification failed", head_epoch: 0, head_hash: "", entry_count: 0}
+    }
+    doc := json.parse(chain_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_PARSE", err_msg: "invalid relays-chain.json", head_epoch: 0, head_hash: "", entry_count: 0}
+    }
+    rt := doc.root()
+    if json_int_or(&doc, doc.get(rt, "v"), 0) != 4 {
+        << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_VERSION", err_msg: "expected relays-chain v=4", head_epoch: 0, head_hash: "", entry_count: 0}
+    }
+    arr := doc.get(rt, "entries")
+    cnt := doc.count(arr)
+    if !doc.is_list(arr) || cnt <= 0 {
+        << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_EMPTY", err_msg: "empty relays-chain entries", head_epoch: 0, head_hash: "", entry_count: 0}
+    }
+
+    $prev_h := GENESIS_REGISTRY_PREV_HASH
+    $last_ts := 0
+    $saw_pin := (pinned_epoch <= 0 || pinned_hash.len != 64)
+    for i in 0:cnt {
+        en := doc.at(arr, i)
+        ep := json_int_or(&doc, doc.get(en, "epoch"), -1)
+        got_prev := json_str_or(&doc, doc.get(en, "prev_registry_hash"), "")
+        st_h := json_str_or(&doc, doc.get(en, "state_hash"), "")
+        op_s := json_str_or(&doc, doc.get(en, "op_summary"), "")
+        gen_at := json_int_or(&doc, doc.get(en, "generated_at"), 0)
+        got_reg_h := json_str_or(&doc, doc.get(en, "registry_hash"), "")
+        esig := json_str_or(&doc, doc.get(en, "entry_sig"), "")
+
+        if ep != i + 1 {
+            << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_GAP", err_msg: "non-contiguous epoch in relays-chain.json", head_epoch: ep, head_hash: "", entry_count: cnt}
+        }
+        // Check entry_sig and split-view equivocation at pinned_epoch BEFORE prev_hash check so forks at <= pinned_epoch are caught as equivocation!
+        exp_reg_h := compute_registry_link_hash_hex(ep, got_prev + "", st_h + "", op_s + "", gen_at)
+        if got_reg_h != exp_reg_h {
+            << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_HASH", err_msg: "recomputed link hash mismatch at epoch " + strconv.itoa(ep), head_epoch: ep, head_hash: "", entry_count: cnt}
+        }
+        if !verify_registry_entry_sig_b64(got_reg_h + "", esig + "") {
+            << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_ENTRY_SIG", err_msg: "invalid entry_sig at epoch " + strconv.itoa(ep), head_epoch: ep, head_hash: "", entry_count: cnt}
+        }
+        if pinned_epoch > 0 && pinned_hash.len == 64 && ep == pinned_epoch {
+            if got_reg_h != pinned_hash {
+                << RegistryChainRes{ok: false, equivocation: true, err_code: "ERR_REGISTRY_EQUIVOCATION", err_msg: "split-view fork in relays-chain at epoch " + strconv.itoa(ep), head_epoch: ep, head_hash: got_reg_h, entry_count: cnt}
+            }
+            saw_pin = true
+        }
+        if count_valid_witness_cosigs(&doc, doc.get(en, "witness_cosigs"), ep, got_reg_h + "") < WITNESS_QUORUM {
+            << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_WITNESS_QUORUM", err_msg: "insufficient witness cosigs at epoch " + strconv.itoa(ep), head_epoch: ep, head_hash: "", entry_count: cnt}
+        }
+        if got_prev != prev_h {
+            << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_PREV_HASH", err_msg: "broken prev_registry_hash at epoch " + strconv.itoa(ep), head_epoch: ep, head_hash: "", entry_count: cnt}
+        }
+        if gen_at < last_ts {
+            << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_TS", err_msg: "non-monotonic generated_at at epoch " + strconv.itoa(ep), head_epoch: ep, head_hash: "", entry_count: cnt}
+        }
+        prev_h = got_reg_h + ""
+        last_ts = gen_at
+    }
+
+    if !saw_pin {
+        << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_MISSING_ANCESTOR", err_msg: "relays-chain does not extend local pinned epoch", head_epoch: cnt, head_hash: prev_h, entry_count: cnt}
+    }
+    if expected_head_epoch > 0 && (cnt != expected_head_epoch || prev_h != expected_head_hash) {
+        << RegistryChainRes{ok: false, equivocation: false, err_code: "ERR_CHAIN_HEAD_MISMATCH", err_msg: "relays-chain head does not match relays.json head", head_epoch: cnt, head_hash: prev_h, entry_count: cnt}
+    }
+    << RegistryChainRes{ok: true, equivocation: false, err_code: "", err_msg: "", head_epoch: cnt, head_hash: prev_h, entry_count: cnt}
+}

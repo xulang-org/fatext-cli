@@ -1,0 +1,307 @@
+@main
+
+#crypto/tls
+#net
+#net/url
+#strconv
+#strings
+#time
+
+pub struct HttpResp {
+    pub ok bool
+    pub status int
+    pub body string
+    pub err_msg string
+}
+
+fn http_fail(msg string) HttpResp {
+    << HttpResp{ok: false, status: 0, body: "", err_msg: msg}
+}
+
+fn http_decode_chunked(raw &string) string {
+    $pos := 0
+    $out := ""
+    while pos < raw.len {
+        rem := raw[pos:raw.len]
+        crlf := strings.index_of(&rem, "\r\n")
+        if crlf < 0 { <- }
+        $sz_line := rem[0:crlf]
+        semi := strings.index_of(&sz_line, ";")
+        if semi >= 0 { sz_line = sz_line[0:semi] }
+        sz_s := strings.trim_space(&sz_line)
+        $sz := 0
+        for i in 0:sz_s.len {
+            c := sz_s[i] & 255
+            $d := -1
+            if c >= 48 && c <= 57 { d = c - 48 }
+            else if c >= 97 && c <= 102 { d = c - 87 }
+            else if c >= 65 && c <= 70 { d = c - 55 }
+            if d < 0 { <- }
+            sz = (sz << 4) | d
+        }
+        pos = pos + crlf + 2
+        if sz == 0 { <- }
+        if pos + sz > raw.len {
+            out = out + raw[pos:raw.len]
+            <-
+        }
+        out = out + raw[pos:(pos + sz)]
+        pos = pos + sz + 2
+    }
+    << out
+}
+
+fn tcp_close_q(c $&net.Conn) {
+    _ := c.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn tcp_deadline_q(c $&net.Conn, dl int) {
+    _ := c.set_deadline(dl) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn tls_close_q(c $&tls.Conn) {
+    _ := c.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn tls_deadline_q(c $&tls.Conn, dl int) {
+    _ := c.set_deadline(dl) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn http_has_crlf_or_ctl(s &string) bool {
+    for i in 0:s.len {
+        b := s[i] & 255
+        if b < 32 || b == 127 { << true }
+    }
+    << false
+}
+
+fn http_header_name_valid(name &string) bool {
+    if name.len == 0 { << false }
+    for i in 0:name.len {
+        b := name[i] & 255
+        is_al := (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        if !is_al { << false }
+    }
+    << true
+}
+
+fn http_headers_are_safe(hdrs &string) bool {
+    if hdrs.len == 0 { << true }
+    if strings.contains(hdrs, "\r\n\r\n") { << false }
+    lines := strings.split(hdrs, "\n")
+    for i in 0:lines.len {
+        $ln := lines[i] + ""
+        if strings.has_suffix(&ln, "\r") {
+            ln = ln[0:(ln.len - 1)]
+        }
+        if strings.contains(&ln, "\r") { << false }
+        if http_has_crlf_or_ctl(&ln) { << false }
+        if ln.len == 0 { -> }
+        col := strings.index_of(&ln, ":")
+        if col <= 0 { << false }
+        hname := ln[0:col]
+        if !http_header_name_valid(&hname) { << false }
+    }
+    << true
+}
+
+fn http_extract_port(host &string, is_tls bool) string {
+    $port := "80"
+    if is_tls { port = "443" }
+    if strings.has_prefix(host, "[") {
+        rb := strings.index_of(host, "]")
+        if rb > 0 && rb + 2 < host.len && (host[rb + 1] & 255) == 58 {
+            p := host[(rb + 2):host.len]
+            if p.len > 0 { << p }
+        }
+        << port
+    }
+    col := strings.last_index(host, ":")
+    if col > 0 && strings.index_of(host, ":") == col && col + 1 < host.len {
+        << host[(col + 1):host.len]
+    }
+    << port
+}
+
+fn http_pinned_dial_addr(host string, pinned_ip string, is_tls bool) string {
+    port := http_extract_port(&host, is_tls)
+    $ip_part := pinned_ip + ""
+    if strings.contains(&ip_part, ":") && !strings.has_prefix(&ip_part, "[") {
+        ip_part = "[" + ip_part + "]"
+    }
+    << ip_part + ":" + port
+}
+
+pub fn http_call_pinned(
+    base_url string,
+    pinned_ip string,
+    timeout_sec int,
+    method string,
+    path_and_query string,
+    body &string,
+    extra_hdrs string
+) HttpResp {
+    clean_base := strings.trim_right(&strings.trim_space(&base_url), "/")
+    if clean_base.len == 0 { << http_fail("empty base url") }
+    if http_has_crlf_or_ctl(&method) || strings.contains(&method, " ") {
+        << http_fail("invalid http method")
+    }
+    if http_has_crlf_or_ctl(&path_and_query) || strings.contains(&path_and_query, " ") {
+        << http_fail("invalid request path")
+    }
+    if !http_headers_are_safe(&extra_hdrs) {
+        << http_fail("unsafe http headers")
+    }
+    $u := url.new_url()
+    u.parse(clean_base + "") >>> (err) { << http_fail("invalid url: " + err.msg()) }
+    sc := strings.to_lower(&u.scheme())
+    if sc != "http" && sc != "https" {
+        << http_fail("unsupported url scheme: " + sc)
+    }
+    is_tls := (sc == "https")
+    host := u.host()
+    if host.len == 0 || http_has_crlf_or_ctl(&host) || strings.contains(&host, " ") {
+        << http_fail("invalid url host")
+    }
+    $addr := relay_dial_port_addr(host + "", is_tls)
+    if pinned_ip.len > 0 {
+        addr = http_pinned_dial_addr(host + "", pinned_ip + "", is_tls)
+    }
+    sni := relay_strip_port(host + "")
+
+    $pq := path_and_query + ""
+    if !strings.has_prefix(&pq, "/") { pq = "/" + pq }
+    bp := strings.trim_right(&u.path(), "/")
+    if bp.len > 0 { pq = bp + pq }
+
+    $tmo_ns := timeout_sec * 1000000000
+    if tmo_ns <= 0 { tmo_ns = 10000000000 }
+
+    $ctype := ""
+    if body.len > 0 {
+        ctype = "Content-Type: application/json\r\nContent-Length: " + strconv.itoa(body.len) + "\r\n"
+    } else if method == "POST" || method == "PUT" {
+        ctype = "Content-Length: 0\r\n"
+    }
+    req := method + " " + pq + " HTTP/1.1\r\n" +
+        "Host: " + host + "\r\n" +
+        "User-Agent: fatext-cli/" + CLI_VERSION + "\r\n" +
+        "Accept: application/json\r\n" +
+        "Connection: close\r\n" +
+        ctype + extra_hdrs + "\r\n" + (body + "")
+
+    $raw_resp := ""
+    if is_tls {
+        $nc := net.dial_timeout("tcp", addr, tmo_ns) >>> (err) { << http_fail(err.msg()) }
+        tcp_deadline_q($&nc, time.now() + tmo_ns)
+        $cfg := tls.new_config(sni)
+        cfg.set_next_protos(["http/1.1"])
+        $tc := tls.client(nc, &cfg) >>> (err) { << http_fail(err.msg()) }
+        tls_deadline_q($&tc, time.now() + tmo_ns)
+        $off := 0
+        while off < req.len {
+            ch := req[off:req.len] + ""
+            n := tc.write(&ch) >>> (err) {
+                tls_close_q($&tc)
+                << http_fail(err.msg())
+            }
+            if n <= 0 { <- }
+            off = off + n
+        }
+        while raw_resp.len < 4194304 {
+            part := tc.read(65536) >>> (err) { <- }
+            if part.len == 0 { <- }
+            raw_resp = raw_resp + part
+        }
+        tls_close_q($&tc)
+    } else {
+        $nc := net.dial_timeout("tcp", addr, tmo_ns) >>> (err) { << http_fail(err.msg()) }
+        tcp_deadline_q($&nc, time.now() + tmo_ns)
+        $off := 0
+        while off < req.len {
+            ch := req[off:req.len] + ""
+            n := nc.write(&ch) >>> (err) {
+                tcp_close_q($&nc)
+                << http_fail(err.msg())
+            }
+            if n <= 0 { <- }
+            off = off + n
+        }
+        while raw_resp.len < 4194304 {
+            part := nc.read(65536) >>> (err) { <- }
+            if part.len == 0 { <- }
+            raw_resp = raw_resp + part
+        }
+        tcp_close_q($&nc)
+    }
+
+    sep := strings.index_of(&raw_resp, "\r\n\r\n")
+    if sep < 0 { << http_fail("malformed http response") }
+    hdr_block := raw_resp[0:sep]
+    $resp_body := raw_resp[(sep + 4):raw_resp.len]
+    lines := strings.split(&hdr_block, "\r\n")
+    if lines.len == 0 { << http_fail("empty status line") }
+    sp := strings.split(&lines[0], " ")
+    if sp.len < 2 { << http_fail("invalid status line") }
+    code := strconv.atoi(&sp[1]) >>> (err) { << http_fail("invalid status code") }
+    $is_chunked := false
+    for i in 1:lines.len {
+        low := strings.to_lower(&lines[i])
+        if strings.has_prefix(&low, "transfer-encoding:") && strings.contains(&low, "chunked") {
+            is_chunked = true
+        }
+    }
+    if is_chunked {
+        resp_body = http_decode_chunked(&resp_body)
+    }
+    << HttpResp{ok: code >= 200 && code < 300, status: code, body: resp_body, err_msg: ""}
+}
+
+pub fn http_call_raw(
+    base_url string,
+    timeout_sec int,
+    method string,
+    path_and_query string,
+    body &string,
+    extra_hdrs string
+) HttpResp {
+    << http_call_pinned(base_url, "", timeout_sec, method, path_and_query, body, extra_hdrs)
+}
+
+pub fn http_call_anon(base_url string, timeout_sec int, method string, path_and_query string, body &string, extra_hdrs string) HttpResp {
+    << http_call_raw(base_url, timeout_sec, method, path_and_query, body, extra_hdrs)
+}
+
+pub fn http_call_v4(
+    base_url string,
+    timeout_sec int,
+    agent_id string,
+    sk_id_b64 string,
+    method string,
+    path_and_query string,
+    body &string,
+    extra_hdrs string
+) HttpResp {
+    $pq := path_and_query + ""
+    if !strings.has_prefix(&pq, "/") { pq = "/" + pq }
+    ts := strconv.itoa(time.now_time().unix())
+    sig := sign_http_v4(sk_id_b64 + "", method + "", pq + "", ts + "", body) >>> (err) {
+        << http_fail("sign_http_v4 failed: " + err.msg())
+    }
+    auth := "X-Agent-Id: " + agent_id + "\r\n" +
+        "X-Timestamp: " + ts + "\r\n" +
+        "X-Signature: " + sig + "\r\n" + extra_hdrs
+    << http_call_raw(base_url, timeout_sec, method, pq, body, auth)
+}

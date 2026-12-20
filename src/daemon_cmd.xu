@@ -1,0 +1,394 @@
+@main
+
+#context
+#crypto/tls
+#encoding/json
+#flag
+#net/http
+#net/poller
+#os
+#os/signal
+#strconv
+#strings
+#time
+
+fn listen_is_loopback(addr &string) bool {
+    a := strings.to_lower(&strings.trim_space(addr))
+    << strings.has_prefix(&a, "127.0.0.1:") || strings.has_prefix(&a, "localhost:") || strings.has_prefix(&a, "[::1]:")
+}
+
+fn ignore_sigpipe_quiet() {
+    _ := signal.ignore(signal.SIGPIPE) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn tls_netpoll_keeper(stop_ch chan int, interval_ns int) {
+    while true {
+        select {
+            _ := <-stop_ch { << }
+            else {}
+        }
+        time.sleep(interval_ns)
+    }
+}
+
+fn tls_netpoll_kick() {
+}
+
+fn server_shutdown_quiet(srv_in http.Server) {
+    $srv_c := srv_in
+    $dl := context.with_timeout(5000000000)
+    _ := srv_c.shutdown_context(&dl.ctx) >>> (err) {
+        _ := err
+        dl.cancel()
+        <<
+    }
+    dl.cancel()
+}
+
+fn seed_shutdown_watcher(
+    sig_ch chan int,
+    srv_in http.Server,
+    store_ch chan SeedStoreCmd,
+    store_slots chan int,
+    shutdown_req chan int,
+    shutdown_done chan int
+) {
+    sig := <-sig_ch
+    if sig <= 0 { << }
+    select {
+        shutdown_req <- 1 {}
+        else {}
+    }
+    server_shutdown_quiet(srv_in)
+    rch := chan SeedStoreReply{cap: 1}
+    $got := false
+    for _wi in 0:50 {
+        select {
+            tok := <-store_slots {
+                _ := tok
+                got = true
+            }
+            else {}
+        }
+        if got { <- }
+        time.sleep(10000000)
+    }
+    if got {
+        store_ch <- SeedStoreCmd{op: STORE_CHECKPOINT, k1: "", k2: "", val: "", limit: 0, reply_ch: rch}
+        _ := <-rch
+    }
+    select {
+        shutdown_done <- 1 {}
+        else {}
+    }
+}
+
+fn notify_signal_quiet(ch chan int, sig int) {
+    _ := signal.notify(ch, sig) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn stop_signal_quiet(ch chan int) {
+    _ := signal.stop(ch) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn parse_positive_env_int(name string) int {
+    raw := strings.trim_space(&os.getenv(name))
+    if raw.len == 0 { << 0 }
+    v := strconv.atoi(&raw) >>> (err) {
+        _ := err
+        << 0
+    }
+    if v > 0 { << v }
+    << 0
+}
+
+pub fn cmd_daemon(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("daemon")
+    fs.define_bool("seed", false, "Run as public/private Seed + Drop-Box + WebSocket Relay node")
+    fs.define_bool("homeserver", false, "Run as Federated Social Homeserver (alias for --seed)")
+    fs.define_string("listen", "127.0.0.1:19440", "Listen host:port for --seed/--homeserver HTTP/WS server")
+    fs.define_string("tls-cert", "", "Path to TLS server certificate PEM file for HTTPS Homeserver")
+    fs.define_string("tls-key", "", "Path to TLS server private key PEM file for HTTPS Homeserver")
+    fs.define_bool("allow-insecure-http", false, "Allow non-loopback plaintext HTTP listener (only behind TLS reverse proxy)")
+    fs.define_int("ring-quota", 120, "Scoped bLSAG Drop-Box requests per window per key_image")
+    fs.define_int("ring-window", 600, "Scoped bLSAG quota window in seconds")
+    fs.define_int("opk-claim-limit", 8, "Maximum OPK claims per caller per window")
+    fs.define_int("min-pow-bits", DEFAULT_POW_BITS, "Minimum PoW difficulty bits accepted for peer micrologs and ring pool")
+    fs.define_bool("allow-local-fed", false, "Allow loopback HTTP targets for onion forwarding and S2S federation (testing only)")
+    fs.define_string("public-url", "", "Public base URL advertised in Homeserver discovery")
+    fs.define_string("mode", "selfhosted", "Homeserver mode (official|selfhosted)")
+    fs.define_string("server-name", "Fatext Homeserver", "Display name shown on Homeserver discovery and Web UI")
+    fs.define_string("promotion-policy", "opt-in-public-directory-only", "Public opt-in promotion policy (strictly isolated from E2EE)")
+    fs.define_string("payment-url", "", "Optional non-mandatory operator billing/support URL")
+    fs.define_string("promoted-ids", "", "Comma-separated operator-approved promoted agent_ids")
+    fs.define_string("tier", "seed", "Seed capability tier (seed|community)")
+    fs.define_string("region", "local", "Geographic region tag")
+    fs.define_int("workers", 0, "HTTP event-loop worker count (0 = auto)")
+    fs.define_int("max-conns", 0, "Maximum concurrent HTTP connections (0 = auto)")
+    fs.define_int("max-handlers", 1024, "Maximum concurrent HTTP request handlers")
+    fs.define_int("ws-max-slots", 1024, "Maximum concurrent WebSocket relay slots")
+    fs.define_bool("once", false, "Run one peer DHT publish + inbox poll cycle and exit")
+    fs.define_int("interval", 15, "Peer polling interval in seconds")
+    rc := parse_flags(opts, $&fs, args, false, "usage: fatext daemon [--seed|--homeserver --listen 127.0.0.1:19440 --tls-cert cert.pem --tls-key key.pem] [--once]")
+    seed_fl := fs.get_bool("seed") || fs.get_bool("homeserver")
+    listen_fl := fs.get_string("listen")
+    tls_cert_fl := strings.trim_space(&fs.get_string("tls-cert"))
+    tls_key_fl := strings.trim_space(&fs.get_string("tls-key"))
+    allow_insecure_fl := fs.get_bool("allow-insecure-http")
+    quota_fl := fs.get_int("ring-quota")
+    win_fl := fs.get_int("ring-window")
+    opk_lim_fl := fs.get_int("opk-claim-limit")
+    pow_min_fl := fs.get_int("min-pow-bits")
+    allow_local_fl := fs.get_bool("allow-local-fed")
+    pub_url_fl := strings.trim_right(&strings.trim_space(&fs.get_string("public-url")), "/")
+    mode_fl := fs.get_string("mode")
+    sname_fl := fs.get_string("server-name")
+    promo_pol_fl := fs.get_string("promotion-policy")
+    pay_url_fl := fs.get_string("payment-url")
+    promo_ids_fl := fs.get_string("promoted-ids")
+    tier_fl := fs.get_string("tier")
+    region_fl := fs.get_string("region")
+    workers_fl := fs.get_int("workers")
+    max_conns_fl := fs.get_int("max-conns")
+    max_handlers_fl := fs.get_int("max-handlers")
+    ws_max_slots_fl := fs.get_int("ws-max-slots")
+    once_fl := fs.get_bool("once")
+    interval_fl := fs.get_int("interval")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
+    ignore_sigpipe_quiet()
+
+    home := resolve_home_dir(opts)
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self microlog invalid or revoked", 0, EXIT_AUTH)
+    }
+    ms := load_master_seed(home + "") >>> (err) {
+        << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    dk := derive_keys_for_kv(&ms, mlog.kv) >>> (err) {
+        << emit_err(opts, "ERR_CRYPTO", 0, err.msg(), 0, EXIT_CRYPTO)
+    }
+
+    if seed_fl {
+        addr := strings.trim_space(&listen_fl)
+        if addr.len == 0 {
+            << emit_err(opts, "ERR_USAGE", 0, "--listen cannot be empty", 0, EXIT_USAGE)
+        }
+        has_cert := tls_cert_fl.len > 0
+        has_key := tls_key_fl.len > 0
+        if has_cert != has_key {
+            << emit_err(opts, "ERR_USAGE", 0, "both --tls-cert and --tls-key must be provided together", 0, EXIT_USAGE)
+        }
+        use_tls := has_cert && has_key
+        if !use_tls && !listen_is_loopback(&addr) && !allow_insecure_fl {
+            << emit_err(opts, "ERR_TLS_REQUIRED", 0, "non-loopback Homeserver requires --tls-cert and --tls-key (or --allow-insecure-http behind TLS proxy)", 0, EXIT_AUTH)
+        }
+        $cert_pem := ""
+        $key_pem := ""
+        if use_tls {
+            cert_pem = os.read(tls_cert_fl + "") >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, "failed reading --tls-cert: " + err.msg(), 0, EXIT_ERROR)
+            }
+            key_pem = os.read(tls_key_fl + "") >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, "failed reading --tls-key: " + err.msg(), 0, EXIT_ERROR)
+            }
+        }
+        $rq := quota_fl
+        if rq <= 0 { rq = 120 }
+        $rw := win_fl
+        if rw <= 0 { rw = 600 }
+        $ol := opk_lim_fl
+        if ol <= 0 { ol = 8 }
+        $mpow := pow_min_fl
+        if mpow < 1 { mpow = 1 }
+        $hs_url := pub_url_fl + ""
+        if hs_url.len == 0 {
+            if use_tls {
+                hs_url = sch_https() + addr
+            } else {
+                hs_url = sch_http() + addr
+            }
+        }
+        $smode := mode_fl + ""
+        if smode != "official" { smode = "selfhosted" }
+
+        $init_promos := []string{}
+        if promo_ids_fl.len > 0 {
+            pparts := strings.split(&promo_ids_fl, ",")
+            for pi in 0:pparts.len {
+                pv := strings.trim_space(&pparts[pi])
+                if pv.len > 0 && !str_in_list(&init_promos, &pv) {
+                    init_promos.push(pv)
+                }
+            }
+        }
+        $ws_max := ws_max_slots_fl
+        if ws_max < 16 { ws_max = 1024 }
+        if ws_max > 4096 { ws_max = 4096 }
+
+        store_ch := chan SeedStoreCmd{cap: 2048}
+        store_slots := chan int{cap: 2048}
+        for _si in 0:2048 {
+            store_slots <- 1
+        }
+        ws_hub_ch := chan WsHubCmd{cap: 2048}
+        ws_slots := chan int{cap: 2048}
+        for _wi in 0:2048 {
+            ws_slots <- 1
+        }
+        out_sem := chan int{cap: 64}
+        for _oi in 0:64 {
+            out_sem <- 1
+        }
+        xu seed_store_loop(store_ch, store_slots, home + "/homeserver_data", home + "", mlog.pk_id_b64 + "", mpow, init_promos)
+        xu seed_ws_hub_loop(ws_hub_ch, ws_slots, ws_max)
+
+        rhead := load_local_registry_head(home + "")
+        st := SeedState{
+            home_dir: home + "",
+            relay_id: cfg.agent_id + "",
+            pk_id_b64: mlog.pk_id_b64 + "",
+            sk_id_bytes: dk.sk_id_bytes + "",
+            kem_seed96: dk.kem_seed96 + "",
+            mlog_array_json: format_events_json_array(&mlog.events),
+            tier: tier_fl + "",
+            region: region_fl + "",
+            ring_quota: rq,
+            ring_window_sec: rw,
+            reg_epoch: rhead.epoch,
+            reg_hash: rhead.registry_hash + "",
+            reg_entry_sig: rhead.entry_sig + "",
+            min_pow_bits: mpow,
+            allow_local_fed: allow_local_fl,
+            opk_claim_limit: ol,
+            homeserver_url: hs_url + "",
+            server_mode: smode + "",
+            server_name: sname_fl + "",
+            promotion_policy: promo_pol_fl + "",
+            payment_url: pay_url_fl + "",
+            store_ch: store_ch,
+            store_slots: store_slots,
+            ws_hub_ch: ws_hub_ch,
+            ws_slots: ws_slots,
+            out_sem: out_sem,
+            ws_max_slots: ws_max
+        }
+
+        $sopts := http.server_options()
+        sopts.read_timeout_ns = 10000000000
+        sopts.write_timeout_ns = 15000000000
+        sopts.max_header_bytes = 65536
+        sopts.max_body_bytes = 524288
+        sopts.max_buffer_bytes = 67108864
+        $max_c := max_conns_fl
+        if max_c <= 0 {
+            if poller.event_set_supported() { max_c = 4096 } else { max_c = 256 }
+        }
+        if max_c < 64 { max_c = 64 }
+        if !poller.event_set_supported() && max_c > 256 { max_c = 256 }
+        if max_c > 65536 { max_c = 65536 }
+        sopts.max_connections = max_c
+        $max_h := max_handlers_fl
+        if max_h < 64 { max_h = 64 }
+        if max_h > 4096 { max_h = 4096 }
+        sopts.max_active_handlers = max_h
+        $avail_procs := os.num_cpu()
+        env_procs := parse_positive_env_int("XU_PROCS")
+        if env_procs > 0 { avail_procs = env_procs }
+        if avail_procs < 1 { avail_procs = 1 }
+        $max_safe_w := avail_procs - 1
+        if max_safe_w < 1 { max_safe_w = 1 }
+        $eff_w := workers_fl
+        if eff_w <= 0 {
+            eff_w = avail_procs / 2
+            if eff_w > 4 { eff_w = 4 }
+        }
+        if eff_w < 1 { eff_w = 1 }
+        if eff_w > 16 { eff_w = 16 }
+        if eff_w > max_safe_w { eff_w = max_safe_w }
+        if use_tls || !poller.event_set_supported() { eff_w = 1 }
+        sopts.workers = eff_w
+
+        $srv := http.new_server()
+        srv.listen(addr + "") >>> (err) {
+            << emit_err(opts, "ERR_LISTEN", 0, err.msg(), 0, EXIT_NETWORK)
+        }
+        sig_ch := chan int{cap: 4}
+        shutdown_req := chan int{cap: 1}
+        shutdown_done := chan int{cap: 1}
+        notify_signal_quiet(sig_ch, signal.SIGINT)
+        notify_signal_quiet(sig_ch, signal.SIGTERM)
+        xu seed_shutdown_watcher(sig_ch, srv.clone(), store_ch, store_slots, shutdown_req, shutdown_done)
+
+        if !opts.quiet {
+            eprintln("{\"listen\":" + json.quote(&addr) + ",\"max_connections\":" + strconv.itoa(sopts.max_connections) + ",\"max_handlers\":" + strconv.itoa(sopts.max_active_handlers) + ",\"mode\":\"seed\",\"ok\":true,\"pk_id\":" + json.quote(&mlog.pk_id_b64) + ",\"relay_id\":" + json.quote(&cfg.agent_id) + ",\"tls\":" + json_bool_lit(use_tls) + ",\"v\":4,\"workers\":" + strconv.itoa(sopts.workers) + "}")
+        }
+        $srv_err := ""
+        if use_tls {
+            $tcfg := tls.new_config("")
+            tcfg.cert_pem = cert_pem + ""
+            tcfg.key_pem = key_pem + ""
+            tcfg.set_next_protos(["http/1.1"])
+            tls_keep_stop := chan int{cap: 1}
+            xu tls_netpoll_keeper(tls_keep_stop, 200000000)
+            xu tls_netpoll_keeper(tls_keep_stop, 300000000)
+            time.sleep(5000000)
+            xu tls_netpoll_kick()
+            srv_err = http.serve_tls_with_state_result(&srv, &tcfg, clone_seed_state(&st), clone_seed_state, handle_seed_http, sopts)
+            close(tls_keep_stop)
+        } else {
+            srv_err = http.serve_with_state_result(&srv, clone_seed_state(&st), clone_seed_state, handle_seed_http, sopts)
+        }
+        stop_signal_quiet(sig_ch)
+        $was_shutdown := false
+        select {
+            _ := <-shutdown_req { was_shutdown = true }
+            else {}
+        }
+        if was_shutdown {
+            _ := <-shutdown_done
+            << EXIT_OK
+        }
+        select {
+            sig_ch <- 0 {}
+            else {}
+        }
+        if srv_err.len > 0 {
+            << emit_err(opts, "ERR_SERVER", 0, srv_err, 0, EXIT_NETWORK)
+        }
+        << EXIT_OK
+    }
+
+    $iv := interval_fl
+    if iv < 1 { iv = 1 }
+    empty_udps := []string{}
+    while true {
+        _ := dht_publish_self_reach(opts, home + "", &cfg, &mlog, &dk.sk_id_bytes, &empty_udps)
+        $lf := acquire_home_lock(home + "", 15000) >>> (err) {
+            _ := err
+            time.sleep(iv * 1000000000)
+            ->
+        }
+        sr := sync_remote_inbox_locked(opts, home + "", true)
+        release_home_lock($&lf)
+        if sr.ok {
+            println("{\"new_messages\":" + strconv.itoa(sr.added) + ",\"ok\":true,\"synced\":" + strconv.itoa(sr.dms_synced) + "}")
+        }
+        if once_fl { <- }
+        time.sleep(iv * 1000000000)
+    }
+    << EXIT_OK
+}

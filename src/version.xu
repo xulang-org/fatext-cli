@@ -1,0 +1,5 @@
+@main
+
+pub const CLI_VERSION = "2.3.2"
+pub const BUILD_COMMIT = "dev"
+pub const BUILD_TARGET = "dev"

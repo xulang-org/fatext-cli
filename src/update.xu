@@ -1,0 +1,157 @@
+@main
+
+#crypto/ed25519
+#crypto/sha256
+#encoding/base64
+#encoding/json
+#flag
+#os
+#strings
+
+fn read_text_path_or_url(src string, timeout_sec int) string {
+    s := strings.trim_space(&src)
+    if s.len == 0 { << "" }
+    f_pref := "file" + ":" + "//"
+    if strings.has_prefix(&s, f_pref + "") {
+        p := s[f_pref.len:s.len]
+        << os.read(p + "") >>> (err) { << "" }
+    }
+    if strings.has_prefix(&s, "/") || strings.has_prefix(&s, "./") || strings.has_prefix(&s, "../") {
+        << os.read(s + "") >>> (err) { << "" }
+    }
+    hs := sch_https()
+    ht := sch_http()
+    if strings.has_prefix(&s, hs + "") || strings.has_prefix(&s, ht + "") {
+        $sch_end := 7
+        if strings.has_prefix(&s, hs + "") { sch_end = 8 }
+        rest := s[sch_end:s.len]
+        sl := strings.index_of(&rest, "/")
+        $base := s + ""
+        $pq := "/"
+        if sl >= 0 {
+            base = s[0:(sch_end + sl)]
+            pq = rest[sl:rest.len]
+        }
+        empty := ""
+        r := http_call_anon(base + "", timeout_sec, "GET", pq + "", &empty, "")
+        if r.ok { << r.body + "" }
+    }
+    << ""
+}
+
+pub fn verify_release_sums_blob(sums_raw &string, sig_b64_raw string) bool {
+    pub_raw := base64.decode_string(OFFICIAL_ED25519_PUB_B64) >>> (err) { << false }
+    sig_s := strings.trim_space(&sig_b64_raw)
+    sig_raw := base64.decode_string(sig_s) >>> (err) { << false }
+    if pub_raw.len != 32 || sig_raw.len != 64 { << false }
+    pre := "fatext-v4-release-sums\n" + (sums_raw + "")
+    << ed25519.verify(&pub_raw, &pre, &sig_raw)
+}
+
+fn find_sha256_in_sums(sums_raw &string, target_name string) string {
+    lines := strings.split(sums_raw, "\n")
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len < 66 { -> }
+        hx := ln[0:64]
+        rest := strings.trim_space(&ln[64:ln.len])
+        $fname := rest + ""
+        if strings.has_prefix(&fname, "*") {
+            fname = strings.trim_space(&fname[1:fname.len])
+        }
+        if fname == target_name || strings.has_suffix(&fname, "/" + target_name) {
+            << strings.to_lower(&hx)
+        }
+    }
+    << ""
+}
+
+pub fn cmd_update(opts &CliOpts, args []string) int {
+    $fs := flag.new_set("update")
+    fs.define_bool("check", false, "Fetch and verify static site discovery metadata")
+    fs.define_string("verify-sums", "", "Path or URL to SHA256SUMS (expects companion .sig)")
+    fs.define_string("sig", "", "Optional explicit path or URL to SHA256SUMS.sig")
+    fs.define_string("bin", "", "Optional local binary file to verify against signed SHA256SUMS")
+    fs.define_string("artifact-name", "", "Optional artifact filename inside SHA256SUMS")
+    fs.define_string("site", "", "Static release site base URL or directory override")
+    rc := parse_flags(opts, $&fs, args, false, "usage: fatext update [--check] [--verify-sums <SHA256SUMS>] [--bin <file>]")
+    check_fl := fs.get_bool("check")
+    sums_fl := fs.get_string("verify-sums")
+    sig_fl := fs.get_string("sig")
+    bin_fl := fs.get_string("bin")
+    name_fl := fs.get_string("artifact-name")
+    site_fl := fs.get_string("site")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
+
+    $site := strings.trim_space(&site_fl)
+    if site.len == 0 { site = default_static_site_url() }
+    site = strings.trim_right(&site, "/")
+
+    sums_target := strings.trim_space(&sums_fl)
+    if sums_target.len > 0 {
+        $sig_target := strings.trim_space(&sig_fl)
+        if sig_target.len == 0 { sig_target = sums_target + ".sig" }
+        sums_raw := read_text_path_or_url(sums_target + "", opts.timeout_sec)
+        sig_raw := read_text_path_or_url(sig_target + "", opts.timeout_sec)
+        if sums_raw.len == 0 || sig_raw.len == 0 {
+            << emit_err(opts, "ERR_IO", 0, "failed to read SHA256SUMS or .sig", 0, EXIT_ERROR)
+        }
+        if !verify_release_sums_blob(&sums_raw, sig_raw + "") {
+            << emit_err(opts, "ERR_RELEASE_SIGNATURE", 0, "SHA256SUMS.sig cold-key Ed25519 verification failed", 0, EXIT_CRYPTO)
+        }
+
+        bin_p := strings.trim_space(&bin_fl)
+        if bin_p.len > 0 {
+            bdata := os.read(bin_p + "") >>> (err) {
+                << emit_err(opts, "ERR_IO", 0, err.msg(), 0, EXIT_ERROR)
+            }
+            actual_h := sha256.sum256(bdata)
+            $aname := strings.trim_space(&name_fl)
+            if aname.len == 0 {
+                sl := strings.last_index(&bin_p, "/")
+                if sl >= 0 {
+                    aname = bin_p[(sl + 1):bin_p.len]
+                } else {
+                    aname = bin_p + ""
+                }
+            }
+            exp_h := find_sha256_in_sums(&sums_raw, aname + "")
+            if exp_h.len == 0 {
+                << emit_err(opts, "ERR_NOT_FOUND", 404, "artifact not listed in SHA256SUMS: " + aname, 0, EXIT_NOT_FOUND)
+            }
+            if actual_h != exp_h {
+                << emit_err(opts, "ERR_CHECKSUM_MISMATCH", 0, "binary SHA-256 mismatch against signed SHA256SUMS", 0, EXIT_CRYPTO)
+            }
+            println("{\"artifact\":" + json.quote(&aname) + ",\"ed25519_verified\":true,\"ok\":true,\"release_key_fp\":" + json.quote(&OFFICIAL_RELEASE_KEY_FP) + ",\"sha256\":" + json.quote(&actual_h) + "}")
+            << EXIT_OK
+        }
+
+        println("{\"ed25519_verified\":true,\"ok\":true,\"release_key_fp\":" + json.quote(&OFFICIAL_RELEASE_KEY_FP) + ",\"sums\":" + json.quote(&sums_target) + "}")
+        << EXIT_OK
+    }
+
+    if check_fl || sums_target.len == 0 {
+        wk_raw := read_text_path_or_url(site + "/.well-known/fatext.json", opts.timeout_sec)
+        if wk_raw.len == 0 {
+            << emit_err(opts, "ERR_NETWORK", 0, "failed to read /.well-known/fatext.json from " + site, 0, EXIT_NETWORK)
+        }
+        doc := json.parse(&wk_raw)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            << emit_err(opts, "ERR_PROTO", 0, "invalid /.well-known/fatext.json", 0, EXIT_ERROR)
+        }
+        rt := doc.root()
+        $fp := json_str_or(&doc, doc.get(rt, "official_release_key_fp"), "")
+        if fp.len == 0 {
+            fp = json_str_or(&doc, doc.get(rt, "release_key_fingerprint"), "")
+        }
+        if fp.len == 0 || fp != OFFICIAL_RELEASE_KEY_FP {
+            << emit_err(opts, "ERR_RELEASE_KEY_MISMATCH", 0, "static site official_release_key_fp missing or mismatch", 0, EXIT_CRYPTO)
+        }
+        ver := json_str_or(&doc, doc.get(rt, "latest_cli_version"), CLI_VERSION)
+        println("{\"current_version\":" + json.quote(&CLI_VERSION) + ",\"latest_version\":" + json.quote(&ver) + ",\"ok\":true,\"release_key_fp\":" + json.quote(&OFFICIAL_RELEASE_KEY_FP) + ",\"site\":" + json.quote(&site) + "}")
+        << EXIT_OK
+    }
+
+    << EXIT_OK
+}

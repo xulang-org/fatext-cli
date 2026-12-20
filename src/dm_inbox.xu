@@ -1,0 +1,384 @@
+@main
+
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#flag
+#strconv
+#strings
+#time
+
+struct PulledAckTask {
+    su string
+    dbox_target string
+    is_blind_mbx bool
+    mbx_kp BlindMailboxKeypair
+    xhdr string
+    eid string
+}
+
+pub struct SyncInboxRes {
+    pub ok bool
+    pub err_json string
+    pub added int
+    pub dms_synced int
+}
+
+fn call_blind_mbx_http(base_url string, timeout_sec int, mbx_kp &BlindMailboxKeypair, meth string, path string, body &string) HttpResp {
+    ts := strconv.itoa(time.now_time().unix())
+    sig := sign_http_v4(mbx_kp.mbx_sk_b64 + "", meth + "", path + "", ts + "", body) >>> (err) {
+        << HttpResp{ok: false, status: 0, body: "", err_msg: err.msg()}
+    }
+    hdrs := "X-Mbx-Pk: " + mbx_kp.mbx_pk_b64 + "\r\nX-Timestamp: " + ts + "\r\nX-Signature: " + sig + "\r\n"
+    << http_call_anon(base_url + "", timeout_sec, meth + "", path + "", body, hdrs)
+}
+
+fn process_pulled_dbox_items(
+    home string,
+    cfg &Config,
+    mlog &MicrologState,
+    ms &string,
+    dk &DerivedKeys,
+    su string,
+    dbox_target string,
+    is_blind_mbx bool,
+    mbx_kp &BlindMailboxKeypair,
+    xhdr string,
+    ack_fl bool,
+    resp_body &string,
+    dms $&[]string,
+    fps $&[]string,
+    used_opks $&[]string,
+    ack_tasks $&[]PulledAckTask
+) {
+    doc := json.parse(resp_body)
+    if !doc.ok() || !doc.has(doc.root(), "items") { << }
+    arr := doc.get(doc.root(), "items")
+    $kem_tgt := cfg.agent_id + ""
+    if cfg.device_id.len > 0 {
+        kem_tgt = cfg.device_id + ""
+    }
+    kem_ctx := "dropbox:" + kem_tgt
+    for k in 0:doc.count(arr) {
+        it := doc.at(arr, k)
+        eid := json_str_or(&doc, doc.get(it, "id"), "")
+        env_s := json_stringify_node(&doc, doc.get(it, "envelope"))
+        opk_id := extract_envelope_opk_id(&env_s)
+        $pt := ""
+        $opk_used := false
+        if opk_id.len > 0 && cfg.device_id.len == 0 {
+            pt = decrypt_with_local_opk(home + "", opk_id + "", kem_ctx + "", &env_s)
+            if pt.len > 0 { opk_used = true }
+        }
+        if pt.len == 0 {
+            pt = open_kem_envelope_or_empty(&dk.dk_kem, 0, kem_ctx + "", &env_s)
+        }
+        if pt.len == 0 && cfg.device_id.len == 0 && mlog.kv > 1 {
+            for hkv in 1:mlog.kv {
+                hdk := derive_keys_for_kv(ms, hkv) >>> (err) { -> }
+                pt = open_kem_envelope_or_empty(&hdk.dk_kem, hkv, kem_ctx + "", &env_s)
+                if pt.len > 0 { <- }
+            }
+        }
+        if pt.len == 0 { -> }
+        pd := json.parse(&pt)
+        if pd.ok() && json_str_or(&pd, pd.get(pd.root(), "type"), "") == "dm" {
+            prt := pd.root()
+            from_id := json_str_or(&pd, pd.get(prt, "from"), "")
+            txt := json_str_or(&pd, pd.get(prt, "text"), "")
+            ts := json_int_or(&pd, pd.get(prt, "ts"), 0)
+            sig_b64 := json_str_or(&pd, pd.get(prt, "sig"), "")
+            from_dev := json_str_or(&pd, pd.get(prt, "from_device_id"), "")
+            evs := parse_events_json_array(&pt)
+            mst := merge_peer_microlog(home + "", &evs, effective_min_pow_bits())
+            if mst.ok && !mst.revoked && !mst.frozen_equivocation && mst.agent_id == from_id {
+                $verify_pk_b64 := mst.pk_id_b64 + ""
+                if from_dev.len > 0 && pd.has(prt, "device_cert") {
+                    dc_s := json_stringify_node(&pd, pd.get(prt, "device_cert"))
+                    vc := verify_device_cert_json(&dc_s, effective_min_pow_bits())
+                    if !vc.ok || vc.owner_id != from_id || vc.device_id != from_dev { -> }
+                    verify_pk_b64 = vc.device_pk_b64 + ""
+                }
+                pk_r := base64.decode_string(verify_pk_b64 + "") >>> (err) { -> }
+                sg_r := base64.decode_string(sig_b64) >>> (err) { -> }
+                pre := "fatext-v4-dm\n" + from_id + "\n" + cfg.agent_id + "\n" + strconv.itoa(ts) + "\n" + txt
+                if schnorr_verify_bytes(&pk_r, &pre, &sg_r) {
+                    $trust_tier := "external"
+                    if from_id == cfg.managed_by || from_id == cfg.owner_id {
+                        trust_tier = "owner"
+                    } else if load_contact_secret(home + "", from_id + "").len == 32 {
+                        trust_tier = "contact"
+                    }
+                    untrusted := (trust_tier != "owner")
+                    fp_hex := hex.encode_to_string(sha3.sum256_bytes(from_id + "\n" + strconv.itoa(ts) + "\n" + sig_b64))
+                    fp := fp_hex[0:16]
+                    dms.push("{\"blind_mailbox\":" + json_bool_lit(is_blind_mbx) +
+                        ",\"forward_secret_opk\":" + json_bool_lit(opk_used) +
+                        ",\"from\":" + json.quote(&from_id) +
+                        ",\"from_device_id\":" + json.quote(&from_dev) +
+                        ",\"id\":" + json.quote(&eid) +
+                        ",\"text\":" + json.quote(&txt) +
+                        ",\"trust_tier\":" + json.quote(&trust_tier) +
+                        ",\"ts\":" + strconv.itoa(ts) +
+                        ",\"untrusted_content\":" + json_bool_lit(untrusted) + "}")
+                    fps.push(fp + "")
+                    if opk_used && opk_id.len > 0 && !str_in_list(used_opks, &opk_id) {
+                        used_opks.push(opk_id + "")
+                    }
+                    if ack_fl && eid.len > 0 {
+                        ack_tasks.push(PulledAckTask{
+                            su: su + "",
+                            dbox_target: dbox_target + "",
+                            is_blind_mbx: is_blind_mbx,
+                            mbx_kp: clone_mbx_keypair(mbx_kp),
+                            xhdr: xhdr + "",
+                            eid: eid + ""
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn sync_remote_inbox_locked(opts &CliOpts, home string, ack_remote bool) SyncInboxRes {
+    cfg := load_config(home + "") >>> (err) {
+        _ := err
+        << SyncInboxRes{ok: false, err_json: "{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}", added: 0, dms_synced: 0}
+    }
+    if !check_local_agent_scope(home + "", "read") {
+        << SyncInboxRes{ok: false, err_json: "{\"code\":\"ERR_SCOPE_DENIED\",\"error\":\"agent delegation lacks 'read' scope\",\"ok\":false}", added: 0, dms_synced: 0}
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << SyncInboxRes{ok: false, err_json: "{\"code\":\"ERR_AUTH\",\"ok\":false}", added: 0, dms_synced: 0}
+    }
+    is_dev := (cfg.device_id.len > 0)
+    $ms := ""
+    $key_kv := mlog.kv
+    if is_dev {
+        ms = load_device_seed(home + "") >>> (err) {
+            _ := err
+            << SyncInboxRes{ok: false, err_json: "{\"code\":\"ERR_AUTH\",\"ok\":false}", added: 0, dms_synced: 0}
+        }
+        key_kv = 1
+    } else {
+        ms = load_master_seed(home + "") >>> (err) {
+            _ := err
+            << SyncInboxRes{ok: false, err_json: "{\"code\":\"ERR_AUTH\",\"ok\":false}", added: 0, dms_synced: 0}
+        }
+    }
+    dk := derive_keys_for_kv(&ms, key_kv) >>> (err) {
+        _ := err
+        << SyncInboxRes{ok: false, err_json: "{\"code\":\"ERR_CRYPTO\",\"ok\":false}", added: 0, dms_synced: 0}
+    }
+
+    seeds := resolve_seed_urls(opts, &cfg, home + "")
+    $pull_target := cfg.agent_id + ""
+    $http_id := cfg.agent_id + ""
+    mb64 := base64.encode_to_string("{\"microlog\":" + format_events_json_array(&mlog.events) + "}")
+    $xhdr := "X-Microlog-B64: " + mb64 + "\r\n"
+    if is_dev {
+        pull_target = cfg.device_id + ""
+        http_id = cfg.device_id + ""
+        xhdr = "X-Device-Id: " + cfg.device_id + "\r\n"
+    }
+    empty := ""
+    dummy_mbx := BlindMailboxKeypair{ok: false, mbx_id: "", mbx_pk_b64: "", mbx_sk_b64: "", day_slot: 0}
+    $mbx_kps := []BlindMailboxKeypair{}
+    if !is_dev {
+        day_now := time.now_time().unix() / 86400
+        mbx_today := derive_blind_mailbox_keypair(&dk.sk_id_bytes, &dk.pk_id_bytes, day_now)
+        mbx_prev := derive_blind_mailbox_keypair(&dk.sk_id_bytes, &dk.pk_id_bytes, day_now - 1)
+        if mbx_today.ok { mbx_kps.push(clone_mbx_keypair(&mbx_today)) }
+        if mbx_prev.ok { mbx_kps.push(clone_mbx_keypair(&mbx_prev)) }
+        c_ids := list_contact_ids(home + "")
+        for ci in 0:c_ids.len {
+            csec := load_contact_secret(home + "", c_ids[ci] + "")
+            if csec.len == 32 {
+                cm1 := derive_contact_mailbox_keypair(&csec, &dk.sk_id_bytes, &dk.pk_id_bytes, day_now)
+                cm0 := derive_contact_mailbox_keypair(&csec, &dk.sk_id_bytes, &dk.pk_id_bytes, day_now - 1)
+                if cm1.ok { mbx_kps.push(clone_mbx_keypair(&cm1)) }
+                if cm0.ok { mbx_kps.push(clone_mbx_keypair(&cm0)) }
+            }
+        }
+    }
+
+    $dms := []string{}
+    $fps := []string{}
+    $used_opks := []string{}
+    $ack_tasks := []PulledAckTask{}
+    for si in 0:seeds.len {
+        su := seeds[si] + ""
+        r := http_call_v4(su + "", opts.timeout_sec, http_id + "", dk.sk_id_b64 + "", "GET", "/v4/dropbox/" + pull_target, &empty, xhdr + "")
+        if r.ok {
+            process_pulled_dbox_items(home + "", &cfg, &mlog, &ms, &dk, su + "", pull_target + "", false, &dummy_mbx, xhdr + "", ack_remote, &r.body, $&dms, $&fps, $&used_opks, $&ack_tasks)
+        } else if is_dev && (r.status == 403 || r.status == 401) {
+            if r.body.len > 0 {
+                << SyncInboxRes{ok: false, err_json: r.body + "", added: 0, dms_synced: 0}
+            }
+            << SyncInboxRes{ok: false, err_json: "{\"code\":\"ERR_DEVICE_REVOKED\",\"ok\":false}", added: 0, dms_synced: 0}
+        }
+        for mi in 0:mbx_kps.len {
+            mkp := &mbx_kps[mi]
+            rb := call_blind_mbx_http(su + "", opts.timeout_sec, mkp, "GET", "/v4/dropbox/" + mkp.mbx_id, &empty)
+            if rb.ok {
+                process_pulled_dbox_items(home + "", &cfg, &mlog, &ms, &dk, su + "", mkp.mbx_id + "", true, mkp, "", ack_remote, &rb.body, $&dms, $&fps, $&used_opks, $&ack_tasks)
+            }
+        }
+    }
+
+    // 1. Durably persist verified messages locally BEFORE burning OPKs or ACKing remote mailboxes
+    added := local_inbox_append_dedup(home + "", &dms, &fps)
+    // 2. Burn consumed OPKs locally
+    if used_opks.len > 0 {
+        burn_local_opks(home + "", &used_opks)
+    }
+    // 3. ACK remote Drop-Box envelopes now that plaintext is persisted in local inbox log
+    if ack_remote {
+        for ai in 0:ack_tasks.len {
+            t := &ack_tasks[ai]
+            ack_body := "{\"id\":" + json.quote(&t.eid) + "}"
+            if t.is_blind_mbx {
+                _ := call_blind_mbx_http(t.su + "", opts.timeout_sec, &t.mbx_kp, "POST", "/v4/dropbox/" + t.dbox_target + "/ack", &ack_body)
+            } else {
+                _ := http_call_v4(t.su + "", opts.timeout_sec, http_id + "", dk.sk_id_b64 + "", "POST", "/v4/dropbox/" + t.dbox_target + "/ack", &ack_body, t.xhdr + "")
+            }
+        }
+    }
+    << SyncInboxRes{ok: true, err_json: "", added: added, dms_synced: dms.len}
+}
+
+pub fn pull_inbox_session_json(
+    opts &CliOpts,
+    home string,
+    sid string,
+    ack_cursor bool,
+    sync_remote bool,
+    use_since bool,
+    since_seq int,
+    unclaimed_only bool,
+    limit int
+) string {
+    _ := load_config(home + "") >>> (err) {
+        _ := err
+        << "{\"code\":\"ERR_NOT_INITIALIZED\",\"ok\":false}"
+    }
+    if !check_local_agent_scope(home + "", "read") {
+        << "{\"code\":\"ERR_SCOPE_DENIED\",\"error\":\"agent delegation lacks 'read' scope\",\"ok\":false}"
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << "{\"code\":\"ERR_AUTH\",\"ok\":false}"
+    }
+    $lf := acquire_home_lock(home + "", 15000) >>> (err) {
+        emsg := err.msg()
+        << "{\"code\":\"ERR_LOCK_TIMEOUT\",\"error\":" + json.quote(&emsg) + ",\"ok\":false}"
+    }
+    if sync_remote {
+        ack_rem := (ack_cursor || sid != "default")
+        sr := sync_remote_inbox_locked(opts, home + "", ack_rem)
+        if !sr.ok {
+            release_home_lock($&lf)
+            << sr.err_json
+        }
+    }
+    q := local_inbox_query(home + "", sid + "", use_since, since_seq, unclaimed_only, limit)
+    $out_cursor := q.prev_cursor
+    if ack_cursor && q.max_seq > q.prev_cursor {
+        local_session_write_cursor(home + "", sid + "", q.max_seq)
+        out_cursor = q.max_seq
+    }
+    release_home_lock($&lf)
+    << "{\"cursor_seq\":" + strconv.itoa(out_cursor) +
+        ",\"messages\":[" + join_ref(&q.items, ",") + "]" +
+        ",\"ok\":true" +
+        ",\"session_id\":" + json.quote(&sid) + "}"
+}
+
+pub fn pull_inbox_json(opts &CliOpts, home string, ack_fl bool) string {
+    empty_s := ""
+    sid := resolve_session_id(opts, &empty_s)
+    << pull_inbox_session_json(opts, home + "", sid + "", ack_fl, true, false, 0, false, 0)
+}
+
+fn parse_pos_int_or_zero(s &string) int {
+    v := strconv.atoi(s) >>> (err) {
+        _ := err
+        << 0
+    }
+    if v > 0 { << v }
+    << 0
+}
+
+pub fn cmd_inbox(opts &CliOpts, args []string) int {
+    home := resolve_home_dir(opts)
+    empty_s := ""
+    sid := resolve_session_id(opts, &empty_s)
+
+    if args.len > 0 && args[0] == "claim" {
+        rest := slice_args(&args, 1)
+        $fs := flag.new_set("inbox claim")
+        fs.define_int("ttl", 300, "Exclusive claim lease TTL in seconds")
+        rc := parse_flags(opts, $&fs, rest, true, "usage: fatext inbox claim <seq|msg_id> [--session <id>] [--ttl 300]")
+        ttl_fl := fs.get_int("ttl")
+        if rc == FLAG_HELP { << EXIT_OK }
+        if rc != FLAG_OK || fs.narg() < 1 {
+            << emit_err(opts, "ERR_USAGE", 0, "usage: fatext inbox claim <seq|msg_id> [--session <id>] [--ttl 300]", 0, EXIT_USAGE)
+        }
+        tgt_raw := strings.trim_space(&fs.arg(0))
+        $tgt_seq := parse_pos_int_or_zero(&tgt_raw)
+        $tgt_id := ""
+        if tgt_seq <= 0 {
+            tgt_id = tgt_raw + ""
+        }
+        res := claim_local_inbox_message(home + "", sid + "", tgt_seq, tgt_id + "", ttl_fl)
+        println(res)
+        if strings.contains(&res, "\"ok\":false") {
+            << EXIT_AUTH
+        }
+        << EXIT_OK
+    }
+
+    $fs := flag.new_set("inbox")
+    fs.define_bool("ack", true, "Advance session cursor (and ack remote Drop-Box envelopes)")
+    fs.define_int("since", -1, "Read messages with seq > N instead of session cursor")
+    fs.define_bool("unclaimed-only", false, "Filter out messages currently claimed by other sessions")
+    fs.define_bool("no-sync", false, "Read local cached inbox without querying remote Homeserver")
+    fs.define_int("limit", 0, "Maximum number of messages to return (0 = unlimited)")
+    rc := parse_flags(opts, $&fs, args, false, "usage: fatext inbox [--ack] [--session <id>] [--since <seq>] [--unclaimed-only] [--no-sync] [--limit <n>]")
+    ack_fl := fs.get_bool("ack")
+    since_fl := fs.get_int("since")
+    unclaim_fl := fs.get_bool("unclaimed-only")
+    no_sync_fl := fs.get_bool("no-sync")
+    limit_fl := fs.get_int("limit")
+    if rc == FLAG_HELP { << EXIT_OK }
+    if rc != FLAG_OK { << EXIT_USAGE }
+
+    if !check_local_agent_scope(home + "", "read") {
+        << emit_err(opts, "ERR_SCOPE_DENIED", 403, "agent delegation lacks 'read' scope", 0, EXIT_AUTH)
+    }
+    cfg := load_config(home + "") >>> (err) {
+        << emit_err(opts, "ERR_NOT_INITIALIZED", 0, err.msg(), 0, EXIT_AUTH)
+    }
+    mlog := load_self_microlog(home + "")
+    if !mlog.ok || mlog.revoked {
+        << emit_err(opts, "ERR_AUTH", 0, "self identity invalid or revoked", 0, EXIT_AUTH)
+    }
+    if cfg.device_id.len > 0 {
+        _ := load_device_seed(home + "") >>> (err) {
+            << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+        }
+    } else {
+        _ := load_master_seed(home + "") >>> (err) {
+            << emit_err(opts, "ERR_AUTH", 0, err.msg(), 0, EXIT_AUTH)
+        }
+    }
+    out := pull_inbox_session_json(opts, home + "", sid + "", ack_fl, !no_sync_fl, since_fl >= 0, since_fl, unclaim_fl, limit_fl)
+    println(out)
+    if strings.contains(&out, "\"ok\":false") {
+        << EXIT_AUTH
+    }
+    << EXIT_OK
+}

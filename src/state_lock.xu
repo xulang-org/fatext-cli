@@ -1,0 +1,87 @@
+@main
+
+#errors
+#os
+#strconv
+#time
+
+fn close_file_quiet(f $&os.File) {
+    _ := f.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+fn try_lock_loop(lp string, max_ms int, waited_ms int) os.File {
+    << os.open_lock(lp + "", false) >>> (err) {
+        _ := err
+        if waited_ms >= max_ms {
+            >> errors.new("timed out waiting for home lock: " + lp)
+        }
+        time.sleep(20000000)
+        << try_lock_loop(lp + "", max_ms, waited_ms + 20)
+    }
+}
+
+pub fn acquire_home_lock(home string, timeout_ms int) os.File {
+    mkdir_all_quiet(home + "")
+    chmod_quiet(home + "", 448)
+    lp := home + "/.state.lock"
+    $max_ms := timeout_ms
+    if max_ms <= 0 { max_ms = 15000 }
+    f := try_lock_loop(lp + "", max_ms, 0) >>>
+    chmod_quiet(lp + "", 384)
+    << f
+}
+
+pub fn release_home_lock(lf $&os.File) {
+    close_file_quiet(lf)
+}
+
+pub fn write_atomic_file(p string, content string, mode int) int {
+    tmp := p + ".tmp." + strconv.itoa(os.getpid()) + "." + strconv.itoa(time.now_time().unix_nano())
+    $f := os.create(tmp + "") >>>
+    _ := f.write(content) >>> (err) {
+        close_file_quiet($&f)
+        remove_quiet(tmp + "")
+        >> err
+    }
+    _ := f.sync() >>> (err) {
+        close_file_quiet($&f)
+        remove_quiet(tmp + "")
+        >> err
+    }
+    _ := f.close() >>> (err) {
+        remove_quiet(tmp + "")
+        >> err
+    }
+    chmod_quiet(tmp + "", mode)
+    _ := os.rename(tmp + "", p + "") >>> (err) {
+        remove_quiet(tmp + "")
+        >> err
+    }
+    chmod_quiet(p + "", mode)
+    << 0
+}
+
+pub fn write_atomic_quiet(p string, content string, mode int) {
+    _ := write_atomic_file(p + "", content, mode) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn append_line_fsync(p string, line string) int {
+    $f := os.open_append(p + "") >>>
+    _ := f.write(line + "\n") >>> (err) {
+        close_file_quiet($&f)
+        >> err
+    }
+    _ := f.sync() >>> (err) {
+        close_file_quiet($&f)
+        >> err
+    }
+    _ := f.close() >>>
+    chmod_quiet(p + "", 384)
+    << 0
+}

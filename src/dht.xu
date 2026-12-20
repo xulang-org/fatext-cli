@@ -1,0 +1,229 @@
+@main
+
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#encoding/json
+#errors
+#flag
+#net
+#os
+#strconv
+#strings
+#time
+
+pub fn dht_subnet_bucket_key(endpoint_or_url string) string {
+    $s := strings.trim_space(&endpoint_or_url)
+    hp := sch_http()
+    hsp := sch_https()
+    if strings.has_prefix(&s, hsp + "") {
+        s = s[hsp.len:s.len]
+    } else if strings.has_prefix(&s, hp + "") {
+        s = s[hp.len:s.len]
+    }
+    sl := strings.index_of(&s, "/")
+    if sl >= 0 { s = s[0:sl] }
+    $host := s + ""
+    if strings.has_prefix(&s, "[") {
+        rb := strings.index_of(&s, "]")
+        if rb > 1 { host = s[1:rb] }
+    } else {
+        col := strings.last_index(&s, ":")
+        if col > 0 && strings.index_of(&s, ":") == col {
+            host = s[0:col]
+        }
+    }
+    ip := net.parse_ip(&host)
+    if ip.len > 0 {
+        v4 := net.ip_to4(&ip)
+        if v4.len == 4 {
+            << "v4:" + strconv.itoa(v4[0] & 255) + "." + strconv.itoa(v4[1] & 255) + "." + strconv.itoa(v4[2] & 255) + ".0/24"
+        }
+        if ip.len == 16 {
+            p6 := ip[0:6]
+            << "v6:" + hex.encode_to_string(p6) + "/48"
+        }
+    }
+    << "dns:" + strings.to_lower(&host)
+}
+
+pub fn filter_subnet_diverse_endpoints(endpoints &[]string, max_per_subnet int) []string {
+    $cap := max_per_subnet
+    if cap < 1 { cap = 1 }
+    $sub_keys := []string{}
+    $sub_cnts := []int{}
+    $out := []string{}
+    for i in 0:endpoints.len {
+        ep := strings.trim_space(&endpoints[i])
+        if ep.len == 0 { -> }
+        sk := dht_subnet_bucket_key(ep + "")
+        $k_idx := -1
+        for j in 0:sub_keys.len {
+            if sub_keys[j] == sk { k_idx = j }
+        }
+        if k_idx < 0 {
+            sub_keys.push(sk)
+            sub_cnts.push(1)
+            out.push(ep)
+        } else if sub_cnts[k_idx] < cap {
+            sub_cnts[k_idx] += 1
+            out.push(ep)
+        }
+    }
+    << out
+}
+
+pub fn dht_node_key_hex(agent_id string) string {
+    << hex.encode_to_string(sha3.sum256_bytes("fatext-v4-dht-node\n" + agent_id))
+}
+
+pub fn dht_reach_key_hex(agent_id string) string {
+    << hex.encode_to_string(sha3.sum256_bytes("reach\n" + agent_id))
+}
+
+pub fn dht_tomb_key_hex(agent_id string) string {
+    << hex.encode_to_string(sha3.sum256_bytes("tomb\n" + agent_id))
+}
+
+pub fn dht_topic_key_hex(topic string) string {
+    << hex.encode_to_string(sha3.sum256_bytes("topic\n" + topic))
+}
+
+pub fn dht_xor_distance_hex(k1_hex &string, k2_hex &string) string {
+    b1 := hex.decode_string(k1_hex + "") >>> (err) { << "" }
+    b2 := hex.decode_string(k2_hex + "") >>> (err) { << "" }
+    if b1.len != 32 || b2.len != 32 { << "" }
+    $out := make_string(32)
+    for i in 0:32 {
+        out[i] = (b1[i] & 255) ^ (b2[i] & 255)
+    }
+    << hex.encode_to_string(out)
+}
+
+pub struct ReachDescriptor {
+    pub ok bool
+    pub agent_id string
+    pub kv int
+    pub pk_id_b64 string
+    pub ek_kem_b64 string
+    pub udp_endpoints []string
+    pub home_relays []string
+    pub issued_at int
+    pub expires_at int
+    pub microlog []string
+    pub raw_json string
+}
+
+pub fn build_reach_descriptor_json(
+    cfg &Config,
+    mlog &MicrologState,
+    sk_bytes &string,
+    udp_eps &[]string,
+    home_relays &[]string,
+    ttl_sec int
+) string {
+    now := time.now_time().unix()
+    $ttl := ttl_sec
+    if ttl <= 0 || ttl > 1800 { ttl = 1800 }
+    exp := now + ttl
+    udp_j := format_str_array_json(udp_eps)
+    rel_j := format_str_array_json(home_relays)
+    mlog_j := format_events_json_array(&mlog.events)
+
+    unsigned := "{\"agent_id\":" + json.quote(&cfg.agent_id) +
+        ",\"ek_kem\":" + json.quote(&mlog.ek_kem_b64) +
+        ",\"expires_at\":" + strconv.itoa(exp) +
+        ",\"home_relays\":" + rel_j +
+        ",\"issued_at\":" + strconv.itoa(now) +
+        ",\"kv\":" + strconv.itoa(mlog.kv) +
+        ",\"microlog\":" + mlog_j +
+        ",\"pk_id\":" + json.quote(&mlog.pk_id_b64) +
+        ",\"type\":\"reach\"" +
+        ",\"udp_endpoints\":" + udp_j +
+        ",\"v\":4}"
+    pre := "fatext-v4-dht-reach\n" + unsigned
+    sig_raw := schnorr_sign_bytes(sk_bytes, &pre) >>>
+    sig := base64.encode_to_string(sig_raw)
+    << "{\"agent_id\":" + json.quote(&cfg.agent_id) +
+        ",\"ek_kem\":" + json.quote(&mlog.ek_kem_b64) +
+        ",\"expires_at\":" + strconv.itoa(exp) +
+        ",\"home_relays\":" + rel_j +
+        ",\"issued_at\":" + strconv.itoa(now) +
+        ",\"kv\":" + strconv.itoa(mlog.kv) +
+        ",\"microlog\":" + mlog_j +
+        ",\"pk_id\":" + json.quote(&mlog.pk_id_b64) +
+        ",\"sig\":" + json.quote(&sig) +
+        ",\"type\":\"reach\"" +
+        ",\"udp_endpoints\":" + udp_j +
+        ",\"v\":4}"
+}
+
+pub fn verify_reach_descriptor(raw_json &string, min_pow_bits int) ReachDescriptor {
+    fail_rd := ReachDescriptor{
+        ok: false, agent_id: "", kv: 0, pk_id_b64: "", ek_kem_b64: "",
+        udp_endpoints: []string{}, home_relays: []string{},
+        issued_at: 0, expires_at: 0, microlog: []string{}, raw_json: ""
+    }
+    if raw_json.len == 0 || raw_json.len > 32768 { << fail_rd }
+    doc := json.parse(raw_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << fail_rd }
+    rt := doc.root()
+    if json_int_or(&doc, doc.get(rt, "v"), 0) != 4 { << fail_rd }
+    if json_str_or(&doc, doc.get(rt, "type"), "") != "reach" { << fail_rd }
+    aid := json_str_or(&doc, doc.get(rt, "agent_id"), "")
+    evs := parse_events_json_array(raw_json)
+    st := verify_microlog_chain(&evs, min_pow_bits)
+    if !st.ok || st.revoked || st.agent_id != aid { << fail_rd }
+
+    kv := json_int_or(&doc, doc.get(rt, "kv"), 0)
+    pk_b64 := json_str_or(&doc, doc.get(rt, "pk_id"), "")
+    ek_b64 := json_str_or(&doc, doc.get(rt, "ek_kem"), "")
+    if kv != st.kv || pk_b64 != st.pk_id_b64 || ek_b64 != st.ek_kem_b64 { << fail_rd }
+
+    iss := json_int_or(&doc, doc.get(rt, "issued_at"), 0)
+    exp := json_int_or(&doc, doc.get(rt, "expires_at"), 0)
+    now := time.now_time().unix()
+    if exp <= iss || exp < now - 60 { << fail_rd }
+
+    udps := json_str_list(&doc, doc.get(rt, "udp_endpoints"))
+    rels := json_str_list(&doc, doc.get(rt, "home_relays"))
+    sig_b64 := json_str_or(&doc, doc.get(rt, "sig"), "")
+
+    unsigned := "{\"agent_id\":" + json.quote(&aid) +
+        ",\"ek_kem\":" + json.quote(&ek_b64) +
+        ",\"expires_at\":" + strconv.itoa(exp) +
+        ",\"home_relays\":" + format_str_array_json(&rels) +
+        ",\"issued_at\":" + strconv.itoa(iss) +
+        ",\"kv\":" + strconv.itoa(kv) +
+        ",\"microlog\":" + format_events_json_array(&st.events) +
+        ",\"pk_id\":" + json.quote(&pk_b64) +
+        ",\"type\":\"reach\"" +
+        ",\"udp_endpoints\":" + format_str_array_json(&udps) +
+        ",\"v\":4}"
+    pk_raw := base64.decode_string(pk_b64 + "") >>> (err) { << fail_rd }
+    sig_raw := base64.decode_string(sig_b64) >>> (err) { << fail_rd }
+    pre := "fatext-v4-dht-reach\n" + unsigned
+    if !schnorr_verify_bytes(&pk_raw, &pre, &sig_raw) { << fail_rd }
+
+    << ReachDescriptor{
+        ok: true, agent_id: aid, kv: kv, pk_id_b64: pk_b64, ek_kem_b64: ek_b64,
+        udp_endpoints: udps, home_relays: rels,
+        issued_at: iss, expires_at: exp, microlog: clone_str_list(&st.events), raw_json: raw_json + ""
+    }
+}
+
+pub fn clone_reach_descriptor(r &ReachDescriptor) ReachDescriptor {
+    << ReachDescriptor{
+        ok: r.ok,
+        agent_id: r.agent_id + "",
+        kv: r.kv,
+        pk_id_b64: r.pk_id_b64 + "",
+        ek_kem_b64: r.ek_kem_b64 + "",
+        udp_endpoints: clone_str_list(&r.udp_endpoints),
+        home_relays: clone_str_list(&r.home_relays),
+        issued_at: r.issued_at,
+        expires_at: r.expires_at,
+        microlog: clone_str_list(&r.microlog),
+        raw_json: r.raw_json + ""
+    }
+}

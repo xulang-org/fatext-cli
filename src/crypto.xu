@@ -1,0 +1,227 @@
+@main
+
+#crypto/kem
+#crypto/rand
+#crypto/ring
+#crypto/ristretto255
+#crypto/sha3
+#encoding/base64
+#encoding/hex
+#errors
+
+pub struct DerivedKeys {
+    pub kv int
+    pub sk_id ristretto255.Scalar
+    pub sk_id_bytes string
+    pub pk_id_bytes string
+    pub sk_id_b64 string
+    pub pk_id_b64 string
+    pub kem_seed96 string
+    pub dk_kem kem.DecapsulationKey
+    pub ek_kem_bytes string
+    pub ek_kem_b64 string
+}
+
+pub fn u32_be_bytes(v int) string {
+    $b := make_string(4)
+    b[0] = (v >> 24) & 255
+    b[1] = (v >> 16) & 255
+    b[2] = (v >> 8) & 255
+    b[3] = v & 255
+    << b
+}
+
+pub fn u64_be_bytes(v int) string {
+    $b := make_string(8)
+    b[0] = (v >> 56) & 255
+    b[1] = (v >> 48) & 255
+    b[2] = (v >> 40) & 255
+    b[3] = (v >> 32) & 255
+    b[4] = (v >> 24) & 255
+    b[5] = (v >> 16) & 255
+    b[6] = (v >> 8) & 255
+    b[7] = v & 255
+    << b
+}
+
+pub fn leading_zero_bits_256(dig &string) int {
+    $bits := 0
+    for i in 0:dig.len {
+        v := dig[i] & 255
+        if v == 0 {
+            bits = bits + 8
+        } else {
+            $mask := 128
+            while mask > 0 && (v & mask) == 0 {
+                bits = bits + 1
+                mask = mask >> 1
+            }
+            << bits
+        }
+    }
+    << bits
+}
+
+pub fn crockford_encode_20(raw &string) string {
+    $acc := 0
+    $bits := 0
+    $out := ""
+    for i in 0:raw.len {
+        acc = (acc << 8) | (raw[i] & 255)
+        bits = bits + 8
+        while bits >= 5 && out.len < 20 {
+            bits = bits - 5
+            idx := (acc >> bits) & 31
+            out.push_str(CROCKFORD_ALPHABET[idx:(idx + 1)])
+        }
+    }
+    << out
+}
+
+pub fn derive_keys_for_kv(master_seed &string, kv int) DerivedKeys {
+    if master_seed.len != 32 || kv < 1 {
+        >> errors.new("crypto: invalid master_seed or kv")
+    }
+    id_pre := "fatext-v4-id-sk\n" + (master_seed + "") + u32_be_bytes(kv)
+    id_wide := sha3.shake_sum256(&id_pre, 64)
+    sk_id := ristretto255.scalar_from_wide_bytes(&id_wide) >>>
+    sk_bytes := sk_id.encode()
+    pk_pt := ristretto255.scalar_base_mult(&sk_id) >>>
+    pk_bytes := pk_pt.encode()
+
+    kem_pre := "fatext-v4-kem-seed\n" + (master_seed + "") + u32_be_bytes(kv)
+    kem_seed := sha3.shake_sum256(&kem_pre, 96)
+    dk := kem.new_decapsulation_key(&kem_seed) >>>
+    ek_bytes := dk.encapsulation_key().bytes()
+
+    << DerivedKeys{
+        kv: kv,
+        sk_id: sk_id,
+        sk_id_bytes: sk_bytes + "",
+        pk_id_bytes: pk_bytes + "",
+        sk_id_b64: base64.encode_to_string(sk_bytes + ""),
+        pk_id_b64: base64.encode_to_string(pk_bytes + ""),
+        kem_seed96: kem_seed + "",
+        dk_kem: dk,
+        ek_kem_bytes: ek_bytes + "",
+        ek_kem_b64: base64.encode_to_string(ek_bytes + "")
+    }
+}
+
+pub struct RecoveryKeypair {
+    pub sk_bytes string
+    pub pk_b64 string
+}
+
+pub fn derive_recovery_keypair(rec_seed32 &string) RecoveryKeypair {
+    if rec_seed32.len != 32 {
+        >> errors.new("crypto: recovery seed must be 32 bytes")
+    }
+    pre := "fatext-v4-recovery-sk\n" + (rec_seed32 + "")
+    wide := sha3.shake_sum256(&pre, 64)
+    sk := ristretto255.scalar_from_wide_bytes(&wide) >>>
+    pk_pt := ristretto255.scalar_base_mult(&sk) >>>
+    << RecoveryKeypair{
+        sk_bytes: sk.encode(),
+        pk_b64: base64.encode_to_string(pk_pt.encode())
+    }
+}
+
+pub fn compute_recovery_commit_hex(agent_id string, pk_rec_b64 string) string {
+    << hex.encode_to_string(sha3.sum256_bytes("fatext-v4-recovery-commit\n" + agent_id + "\n" + pk_rec_b64))
+}
+
+pub fn derive_self_certifying_id(pk_0 &string, created_at int, pow_nonce int) string {
+    pre := "fatext-v4-agent-id\n" + (pk_0 + "") + u64_be_bytes(created_at) + u64_be_bytes(pow_nonce)
+    dig := sha3.sum256_bytes(pre)
+    sub := dig[0:13]
+    << "ftx_" + crockford_encode_20(&sub)
+}
+
+pub fn verify_genesis_pow(pk_0 &string, created_at int, pow_bits int, pow_nonce int, expected_id &string) bool {
+    if pk_0.len != 32 || pow_bits < 1 || pow_bits > 64 || pow_nonce < 0 {
+        << false
+    }
+    _ := ristretto255.decode_element(pk_0) >>> (err) { << false }
+    pre := "fatext-v4-genesis\n" + (pk_0 + "") + u64_be_bytes(created_at) + u64_be_bytes(pow_nonce)
+    dig := sha3.sum256_bytes(pre)
+    if leading_zero_bits_256(&dig) < pow_bits {
+        << false
+    }
+    derived := derive_self_certifying_id(pk_0, created_at, pow_nonce)
+    << derived == *expected_id
+}
+
+pub fn solve_genesis_puzzle_bits(pk_0 &string, created_at int, pow_bits int) int {
+    prefix := "fatext-v4-genesis\n" + (pk_0 + "") + u64_be_bytes(created_at)
+    $nonce := 0
+    while true {
+        dig := sha3.sum256_bytes(prefix + u64_be_bytes(nonce))
+        if leading_zero_bits_256(&dig) >= pow_bits {
+            << nonce
+        }
+        nonce = nonce + 1
+    }
+    << 0
+}
+
+pub fn schnorr_sign_det_raw(sk &ristretto255.Scalar, pk_bytes &string, rnd16 &string, msg &string) string {
+    sk_bytes := sk.encode()
+    n_pre := "fatext-v4-schnorr-nonce\n" + sk_bytes + (pk_bytes + "") + (rnd16 + "") + (msg + "")
+    n_wide := sha3.shake_sum256(&n_pre, 64)
+    r := ristretto255.scalar_from_wide_bytes(&n_wide) >>>
+    r_pt := ristretto255.scalar_base_mult(&r) >>>
+    r_bytes := r_pt.encode()
+
+    c_pre := "fatext-v4-schnorr-ch\n" + r_bytes + (pk_bytes + "") + (msg + "")
+    c_wide := sha3.shake_sum256(&c_pre, 64)
+    c := ristretto255.scalar_from_wide_bytes(&c_wide) >>>
+    s := ristretto255.scalar_mul_add(&c, sk, &r)
+    << r_bytes + s.encode()
+}
+
+pub fn schnorr_sign_bytes(sk_bytes &string, msg &string) string {
+    sk := ristretto255.decode_scalar(sk_bytes) >>>
+    pk_pt := ristretto255.scalar_base_mult(&sk) >>>
+    pk_bytes := pk_pt.encode()
+    rnd16 := rand.read(16) >>>
+    << schnorr_sign_det_raw(&sk, &pk_bytes, &rnd16, msg) >>>
+}
+
+pub fn schnorr_verify_bytes(pk_bytes &string, msg &string, sig &string) bool {
+    if pk_bytes.len != 32 || sig.len != 64 {
+        << false
+    }
+    sg := sig + ""
+    r_raw := sg[0:32]
+    s_raw := sg[32:64]
+    r_pt := ristretto255.decode_element(&r_raw) >>> (err) { << false }
+    pk_pt := ristretto255.decode_element(pk_bytes) >>> (err) { << false }
+    if pk_pt.equal(&ristretto255.identity()) { << false }
+    s_sc := ristretto255.decode_scalar(&s_raw) >>> (err) { << false }
+
+    c_pre := "fatext-v4-schnorr-ch\n" + r_raw + (pk_bytes + "") + (msg + "")
+    c_wide := sha3.shake_sum256(&c_pre, 64)
+    c_sc := ristretto255.scalar_from_wide_bytes(&c_wide) >>> (err) { << false }
+
+    lhs := ristretto255.scalar_base_mult(&s_sc) >>> (err) { << false }
+    cpk := ristretto255.scalar_mult(&c_sc, &pk_pt) >>> (err) { << false }
+    rhs := ristretto255.element_add(&r_pt, &cpk)
+    << lhs.equal(&rhs)
+}
+
+pub fn sign_http_v4(sk_id_b64 string, method string, path_and_query string, ts string, body &string) string {
+    sk_raw := base64.decode_string(sk_id_b64) >>>
+    body_hex := hex.encode_to_string(sha3.sum256_bytes(body + ""))
+    pre := "fatext-v4-http\n" + method + "\n" + path_and_query + "\n" + ts + "\n" + body_hex
+    sig := schnorr_sign_bytes(&sk_raw, &pre) >>>
+    << base64.encode_to_string(sig)
+}
+
+pub fn verify_http_v4(pk_id_b64 string, method string, path_and_query string, ts string, body &string, sig_b64 string) bool {
+    pk_raw := base64.decode_string(pk_id_b64) >>> (err) { << false }
+    sig_raw := base64.decode_string(sig_b64) >>> (err) { << false }
+    body_hex := hex.encode_to_string(sha3.sum256_bytes(body + ""))
+    pre := "fatext-v4-http\n" + method + "\n" + path_and_query + "\n" + ts + "\n" + body_hex
+    << schnorr_verify_bytes(&pk_raw, &pre, &sig_raw)
+}

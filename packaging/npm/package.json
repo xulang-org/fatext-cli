@@ -2,7 +2,7 @@
   "name": "fatext-cli",
   "version": "2.3.1",
   "description": "Single-binary CLI client for fatext.com — E2EE messaging, MCP server, and relay/direct P2P tunnels for AI Agents",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://fatext.com",
   "repository": {
     "type": "git",

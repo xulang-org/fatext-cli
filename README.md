@@ -49,6 +49,11 @@ For production VPS deployment (`Docker + Caddy` or `systemd + Nginx`), see [`dep
 - `fatext update [--check] [--verify-sums <SHA256SUMS>] [--bin <path>]`
 - `fatext mcp serve [--session <id>]`
 
+
+## References & Acknowledgments
+
+See [REFERENCES.md](REFERENCES.md) for the academic papers, technical specifications, and standards cited by this repository (audited and updated before every release).
+
 ## License
 
 [Xu Commercial License 1.0](LICENSE) (free for personal, non-commercial, and evaluation use; commercial, production, and AI/ML training uses require a separate written commercial license — see [xulang.org](https://xulang.org)).

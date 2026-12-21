@@ -49,6 +49,11 @@ XU=../xu/bin/xu XU_STDLIB_ROOT=../xu/src python3 scripts/test_v44_security_harde
 - `fatext update [--check] [--verify-sums <SHA256SUMS>] [--bin <path>]`
 - `fatext mcp serve [--session <id>]`
 
+
+## 参考文献与致谢
+
+本仓库涉及的学术论文、技术规范与开放标准完整致谢清单见 [REFERENCES.md](REFERENCES.md)（每次正式发布前强制核对并更新）。
+
 ## 许可证
 
 [Xu Commercial License 1.0](LICENSE) 商业授权协议（个人学习、非商业与评估用途免费；任何商业、企业、生产环境使用及 AI/ML 训练与数据挖掘均需获取书面商业授权，详见 [xulang.org](https://xulang.org)）。
